@@ -4,8 +4,8 @@
 #
 #   stage.sh put <run> <file> [<name>]  upload one finished output as <name> (default: the
 #                                       file's name), skipped when already staged unchanged
-#   stage.sh has <run> <name>           exit 0 when <name> is staged with its checksum
-#   stage.sh seal <run>                 write the run's SHA256SUMS and print its sha256
+#   stage.sh has <run> <name>           exit 0 when <name> is staged with its BLAKE3 hash
+#   stage.sh seal <run>                 write the run's BLAKE3SUMS and print its BLAKE3 hash
 #   stage.sh watch [<flag>]             wait for a Spot interruption notice, then create
 #                                       <flag> (default /run/cloudlease-interrupted) and exit
 #
@@ -13,12 +13,12 @@
 # STAGE_CONCURRENCY (32 parallel part uploads).
 #
 # Requests are unsigned: the bucket takes them only through the machines VPC's S3 endpoint.
-# Needs AWS CLI v2. A file over 24 GiB is uploaded as <name>.part-0000, -0001, ... so no object
+# Needs AWS CLI v2, and b3sum for put and seal. A file over 24 GiB is uploaded as <name>.part-0000, -0001, ... so no object
 # reaches CloudFront's 30 GB limit, and pull.sh joins the parts again
 set -euo pipefail
 
 readonly max_part_bytes=$((24 * 1024 * 1024 * 1024))
-readonly sums=SHA256SUMS
+readonly sums=BLAKE3SUMS
 readonly assemble=ASSEMBLE
 
 bucket=${STAGE_BUCKET:?STAGE_BUCKET is required}
@@ -44,6 +44,17 @@ if [[ -z ${AWS_CONFIG_FILE:-} ]]; then
 		"${STAGE_CONCURRENCY:-32}" >"$AWS_CONFIG_FILE"
 	export AWS_CONFIG_FILE
 fi
+
+# put and seal hash; has and watch work without b3sum
+need_b3sum() {
+	command -v b3sum >/dev/null ||
+		die "needs b3sum to hash; install it with 'sudo apt-get install b3sum' (Ubuntu 22.04 or later) or 'cargo install b3sum'"
+}
+
+# prints the BLAKE3 hash of a file, or of standard input for -
+b3() {
+	b3sum --no-names "$1"
+}
 
 s3() {
 	aws --region "$region" --endpoint-url "https://s3.$region.amazonaws.com" --no-sign-request "$@"
@@ -72,21 +83,26 @@ meta() {
 	[[ $value == None ]] || printf '%s' "$value"
 }
 
+# a whole file is hashed in place, where b3sum maps it and uses every core; a range is streamed
 hash_range() {
-	tail -c +$(($2 + 1)) "$1" | head -c "$3" | sha256sum | cut -d ' ' -f 1
+	if (($2 == 0 && $3 == $(stat -c %s "$1"))); then
+		b3 "$1"
+	else
+		tail -c +$(($2 + 1)) "$1" | head -c "$3" | b3 -
+	fi
 }
 
 # uploads bytes [offset, offset+length) of a file unless the object already holds them
 upload_range() {
 	local file=$1 offset=$2 length=$3 object=$4 metadata=$5 hash
 	hash=$(hash_range "$file" "$offset" "$length")
-	if [[ $(meta "$object" sha256) == "$hash" ]]; then
+	if [[ $(meta "$object" blake3) == "$hash" ]]; then
 		echo "already staged: $object"
 		return
 	fi
 	tail -c +$((offset + 1)) "$file" | head -c "$length" |
 		s3 s3 cp - "s3://$bucket/$object" --expected-size "$length" \
-			--metadata "sha256=$hash$metadata" --only-show-errors
+			--metadata "blake3=$hash$metadata" --only-show-errors
 	echo "staged: $object"
 }
 
@@ -95,6 +111,7 @@ put() {
 	check_run "$run"
 	check_name "$name"
 	[[ -f $file ]] || die "not a file: $file"
+	need_b3sum
 
 	local size
 	size=$(stat -c %s "$file")
@@ -105,24 +122,25 @@ put() {
 
 	local parts=$(((size + part_bytes - 1) / part_bytes)) whole index offset
 	((parts <= 9999)) || die "$file needs more than 9999 parts"
-	whole=$(sha256sum "$file" | cut -d ' ' -f 1)
+	whole=$(b3 "$file")
 	for ((index = 0; index < parts; index++)); do
 		offset=$((index * part_bytes))
 		upload_range "$file" "$offset" $((size - offset < part_bytes ? size - offset : part_bytes)) \
 			"$(key "$run" "$(printf '%s.part-%04d' "$name" "$index")")" \
-			",whole-sha256=$whole,whole-parts=$parts"
+			",whole-blake3=$whole,whole-parts=$parts"
 	done
 }
 
 has() {
 	check_run "$1"
 	check_name "$2"
-	[[ $(meta "$(key "$1" "$2")" sha256) =~ ^[0-9a-f]{64}$ ]]
+	[[ $(meta "$(key "$1" "$2")" blake3) =~ ^[0-9a-f]{64}$ ]]
 }
 
 seal() {
 	local run=$1
 	check_run "$run"
+	need_b3sum
 	local root
 	root=$(key "$run" "")
 
@@ -138,15 +156,15 @@ seal() {
 	for object in $keys; do
 		name=${object#"$root"}
 		[[ $name == "$sums" || $name == "$assemble" ]] && continue
-		hash=$(meta "$object" sha256)
-		[[ $hash =~ ^[0-9a-f]{64}$ ]] || die "$object has no sha256; stage it with stage.sh put"
+		hash=$(meta "$object" blake3)
+		[[ $hash =~ ^[0-9a-f]{64}$ ]] || die "$object has no blake3 hash; stage it with stage.sh put"
 		printf '%s  %s\n' "$hash" "$name" >>"$work/sums"
 		if [[ $name =~ ^(.+)\.part-[0-9]{4}$ ]]; then
 			base=${BASH_REMATCH[1]}
-			whole=$(meta "$object" whole-sha256)
+			whole=$(meta "$object" whole-blake3)
 			parts=$(meta "$object" whole-parts)
 			[[ $whole =~ ^[0-9a-f]{64}$ && $parts =~ ^[1-9][0-9]*$ ]] ||
-				die "$object is a part without its file's sha256; stage it with stage.sh put"
+				die "$object is a part without its file's blake3 hash; stage it with stage.sh put"
 			printf '%s  %s  %s\n' "$whole" "$base" "$parts" >>"$work/wholes"
 		fi
 	done
@@ -162,14 +180,14 @@ seal() {
 	done <"$work/assemble"
 
 	if [[ -s $work/assemble ]]; then
-		hash=$(sha256sum "$work/assemble" | cut -d ' ' -f 1)
-		s3 s3 cp "$work/assemble" "s3://$bucket/$root$assemble" --metadata "sha256=$hash" --only-show-errors
+		hash=$(b3 "$work/assemble")
+		s3 s3 cp "$work/assemble" "s3://$bucket/$root$assemble" --metadata "blake3=$hash" --only-show-errors
 		printf '%s  %s\n' "$hash" "$assemble" >>"$work/sums"
 	fi
 	LC_ALL=C sort -k 2 "$work/sums" -o "$work/sums"
-	hash=$(sha256sum "$work/sums" | cut -d ' ' -f 1)
-	# written last: pull.sh treats a run without SHA256SUMS as still running
-	s3 s3 cp "$work/sums" "s3://$bucket/$root$sums" --metadata "sha256=$hash" --only-show-errors
+	hash=$(b3 "$work/sums")
+	# written last: pull.sh treats a run without BLAKE3SUMS as still running
+	s3 s3 cp "$work/sums" "s3://$bucket/$root$sums" --metadata "blake3=$hash" --only-show-errors
 	rm -rf "$work"
 	echo "$hash"
 }

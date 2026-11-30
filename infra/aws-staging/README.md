@@ -70,9 +70,9 @@ Reads and listing are there so a replacement Spot machine can see what an interr
 already staged and carry on, rather than staging everything again.
 
 A machine can still overwrite a staged object, so nothing in the bucket is trusted on its own:
-`stage.sh seal` prints the sha256 of the run's `SHA256SUMS`, the job reports it through its
-own channel (its homebased output, say), and `pull.sh` checks the manifest against it when
-`STAGE_SUMS_SHA256` is set and every file against the manifest always.
+`stage.sh seal` prints the BLAKE3 hash of the run's `BLAKE3SUMS`, the job reports it through
+its own channel (its homebased output, say), and `pull.sh` checks the manifest against it when
+`STAGE_SUMS_BLAKE3` is set and every file against the manifest always.
 
 ## Limits
 
@@ -121,11 +121,38 @@ pricing plan shows as pay-as-you-go, with no flat-rate plan attached.
 To rotate the signer, make a new key pair, point `signer_public_key_file` at it and apply: the
 new public key is created and trusted before the old one is removed.
 
+## Hashing with BLAKE3
+
+Every checksum is BLAKE3, computed by `b3sum`: object metadata, the `BLAKE3SUMS` manifest,
+`ASSEMBLE` and the hash `seal` prints. `b3sum` maps a file on disk and hashes it on every core,
+so a pack of hundreds of GB hashes at about disk speed rather than on the one core `sha256sum`
+uses. Only a split file's parts, streamed from their offsets, hash on one core.
+
+`stage.sh put` and `seal` and `pull.sh` need it; `stage.sh has`, `stage.sh watch` and
+`pull.sh sign` do not. Without it they stop before touching the bucket and say how to get it.
+Ubuntu 22.04 and later package it in universe, which Canonical's EC2 images enable:
+
+```sh
+sudo apt-get install -y b3sum   # Ubuntu 22.04 or later
+cargo install b3sum --locked    # anywhere with a Rust toolchain
+```
+
+The formats, for any other client that stages or pulls a run:
+
+- every object `put` writes carries `blake3=<64 hex>` metadata, the hash of its bytes; a part
+  of a split file also carries `whole-blake3=<64 hex>` (the whole file's) and
+  `whole-parts=<N>`
+- `BLAKE3SUMS` has one `<64 hex>  <name>` line per object, sorted by name with `LC_ALL=C`,
+  `ASSEMBLE` among them when the run has split files. It is written last; its presence is the
+  seal
+- `ASSEMBLE` has one `<64 hex>  <name>  <parts>` line per split file: the joined file's hash and
+  how many `<name>.part-NNNN` objects make it
+
 ## Staging from a machine
 
 `stage.sh` needs AWS CLI v2, which Canonical's Ubuntu images do not include
-(`snap install aws-cli --classic` installs it). Ship `stage.sh` as a boot file and set the
-three variables from `terraform output machine_env`:
+(`snap install aws-cli --classic` installs it), and `b3sum` (above). Ship `stage.sh` as a boot
+file and set the three variables from `terraform output machine_env`:
 
 ```sh
 export STAGE_BUCKET=cloudlease-staging-123456789012-us-east-1 STAGE_REGION=us-east-1 STAGE_PREFIX=staging/
@@ -138,22 +165,22 @@ for shard in $(shards_to_build); do
   stage.sh put "$RUN" "/scratch/out/$shard" "$shard"
   rm "/scratch/out/$shard"
 done
-stage.sh seal "$RUN"                            # once every shard is staged; prints the sha256
+stage.sh seal "$RUN"                            # once every shard is staged; prints its hash
 ```
 
 - `put` uploads a finished file (multipart, 32 parts in parallel; `STAGE_CONCURRENCY` changes
-  it) with its sha256 in the object's metadata, and skips one already staged unchanged, so a
-  replacement machine can rerun the same loop.
+  it) with its BLAKE3 hash in the object's metadata, and skips one already staged unchanged, so
+  a replacement machine can rerun the same loop.
 - `has` answers whether a name is staged, from that metadata.
-- `seal` lists the run, writes `SHA256SUMS` (and `ASSEMBLE` for split files) last, and prints
-  the manifest's sha256. Seal only once every shard is staged; `pull.sh` takes a run without
-  `SHA256SUMS` as not finished.
+- `seal` lists the run, writes `BLAKE3SUMS` (and `ASSEMBLE` for split files) last, and prints
+  the manifest's BLAKE3 hash. Seal only once every shard is staged; `pull.sh` takes a run
+  without `BLAKE3SUMS` as not finished.
 - `watch` polls the instance metadata (IMDSv2) for `spot/instance-action` every 5 seconds and
   creates its flag file once EC2 posts the notice. In the two minutes left, let the uploads in
   flight finish and start no new shard. Anything unfinished is built again by the replacement
   machine that the lease's `interrupted` release leads homebased to start.
 
-Names are `/`-separated segments of letters, digits, `.`, `_` and `-`; `SHA256SUMS`, `ASSEMBLE`
+Names are `/`-separated segments of letters, digits, `.`, `_` and `-`; `BLAKE3SUMS`, `ASSEMBLE`
 and names ending in `.part-NNNN` are reserved. A run's objects live under
 `staging/<run>/<name>`.
 
@@ -162,22 +189,24 @@ and names ending in `.part-NNNN` are reserved. A run's objects live under
 ```sh
 export STAGE_DOMAIN=d111111abcdef8.cloudfront.net STAGE_KEY_PAIR_ID=K2JCJMDEHXQW5F
 export STAGE_PRIVATE_KEY=~/.config/cloudlease/staging-signer.key
-export STAGE_SUMS_SHA256=<what stage.sh seal printed>
+export STAGE_SUMS_BLAKE3=<what stage.sh seal printed>
 
 infra/aws-staging/pull.sh "$RUN" /data/pmc-pack
 ```
 
 It signs one custom policy covering `https://<domain>/staging/<run>/*` for 6 hours
-(`STAGE_URL_HOURS`) with SHA-256, fetches `SHA256SUMS`, downloads 8 objects at a time
-(`STAGE_JOBS`), resuming partial ones, moves each into place only once its sha256 matches,
-then joins split files and checks them whole. A failed pull leaves the good files in place;
+(`STAGE_URL_HOURS`) with SHA-256 (CloudFront's signature algorithm), fetches `BLAKE3SUMS`,
+downloads 8 objects at a time (`STAGE_JOBS`), resuming partial ones, moves each into place
+only once its BLAKE3 hash matches, then joins split files and checks them whole. It needs
+`b3sum` (above) as well as `curl` and `openssl`. A failed pull leaves the good files in place;
 rerun it to fetch the rest. `pull.sh sign <run>` prints the signed query string alone, to
 append to `https://<domain>/staging/<run>/<name>?` for `curl` or a browser.
 
 ## Tests
 
 `infra/aws-staging/test.sh` (`just test-staging`) stages a run with `stage.sh` into a fake S3,
-pulls it with `pull.sh` from a local HTTP server, and checks the round trip, the split and
-join, reruns, refusal of tampered objects and an unsealed run, and that the URL signature
-verifies with the public key. It touches no AWS account. What only a live apply can confirm is
+pulls it with `pull.sh` from a local HTTP server, and checks the round trip, the BLAKE3
+metadata, manifest and `ASSEMBLE`, the split and join, reruns, refusal of tampered objects, a
+wrong manifest, a wrongly joined file and an unsealed run, that both scripts refuse to run
+without `b3sum`, and that the URL signature verifies with the public key. It needs `b3sum`. It touches no AWS account. What only a live apply can confirm is
 listed under the deploy runbook's staging test.
