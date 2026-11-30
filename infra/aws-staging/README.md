@@ -158,9 +158,9 @@ stage.sh watch /run/cloudlease-interrupted &   # flags EC2's two-minute Spot not
 for shard in $(shards_to_build); do
   stage.sh has "$shard" && continue            # staged before an interruption
   if [[ -e /run/cloudlease-interrupted ]]; then
-    echo "Spot notice: stopping; a replacement machine resumes the run" >&2
-    exit 75                                    # never seal an unfinished run
-  fi
+    echo "Spot notice: waiting for EC2 to take the machine" >&2
+    sleep infinity                             # an exit is final: homebased reruns only
+  fi                                           # a job whose machine was lost
   build "$shard" >"/scratch/out/$shard"
   stage.sh put "/scratch/out/$shard" "$shard"
   rm "/scratch/out/$shard"                     # only once its upload succeeded
@@ -172,7 +172,9 @@ stage.sh seal                                  # prints the sha256 to report
 - `put` uploads a finished file (multipart, 32 parts in parallel; `STAGE_CONCURRENCY` changes
   it) with its sha256 in the object's metadata, and skips one already staged unchanged, so a
   replacement machine can rerun the same loop. A file over 24 GiB goes up as parts, each
-  read with `dd` by exact byte range; a restaged file drops parts it no longer has.
+  read with `dd` by exact byte range. A restaged file first drops the parts (or the whole
+  object) it no longer has, so a machine stopped partway never leaves a name that `has`
+  accepts and `seal` rejects.
 - `has` answers whether a name is staged in full: the object, or every part of one file.
 - `seal` lists the run, checks every split file's parts are all there and from one file,
   writes `SHA256SUMS` (and `ASSEMBLE` for split files) last, and prints the manifest's
@@ -180,8 +182,9 @@ stage.sh seal                                  # prints the sha256 to report
   as not finished.
 - `watch` polls the instance metadata (IMDSv2) for `spot/instance-action` every 5 seconds and
   creates its flag file once EC2 posts the notice. In the two minutes left, let the upload in
-  flight finish and start no new shard. The job then fails, homebased reruns it on a
-  replacement machine (`--job-retries`), and that machine skips every shard already staged.
+  flight finish, start no new shard, and wait rather than exit: homebased reruns a job on a
+  replacement machine (`--job-retries`) only when its machine is lost, and takes a job that
+  exits, even with an error, as finished. The replacement skips every shard already staged.
 
 Names are `/`-separated segments of letters, digits, `.`, `_` and `-`; `SHA256SUMS`, `ASSEMBLE`
 and names ending in `.part-NNNN` are reserved. A run's objects live under
@@ -201,9 +204,10 @@ It signs one custom policy covering `https://<domain>/staging/<run>/*` for 6 hou
 (`STAGE_URL_HOURS`) with SHA-256, fetches `SHA256SUMS`, refuses names that would leave the
 output directory or nest inside one another, downloads 8 objects at a time (`STAGE_JOBS`)
 into `<out-dir>/.pull`, resuming partial ones, moves each into place only once its sha256
-matches, then joins split files and checks them whole. A rerun checks every file already in
-the output against the manifest and fetches again any that does not match, so a failed or
-interrupted pull is finished by running it again.
+matches, then joins split files and checks them whole. It follows no symlink inside the
+output directory. A rerun checks every file already in the output against the manifest and
+replaces any that does not match once its new copy checks out, so a failed or interrupted
+pull is finished by running it again.
 
 `pull.sh sign <run>` prints the signed query string alone, to append to
 `https://<domain>/staging/<run>/<name>?` for `curl` or a browser.

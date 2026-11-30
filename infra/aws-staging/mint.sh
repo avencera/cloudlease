@@ -53,6 +53,10 @@ env=$(printf 'STAGE_BUCKET=%s\nSTAGE_REGION=%s\nSTAGE_PREFIX=%s\nSTAGE_RUN=%s\nA
 if [[ $out == - ]]; then
 	printf '%s\n' "$env"
 else
-	printf '%s\n' "$env" >"$out"
+	# a new file, so an existing one's looser mode never carries over to the credentials
+	tmp=$(mktemp "$out.XXXXXX")
+	trap 'rm -f "$tmp"' EXIT
+	printf '%s\n' "$env" >"$tmp"
+	mv -f "$tmp" "$out"
 fi
 echo "mint.sh: credentials for run $run expire $expires" >&2

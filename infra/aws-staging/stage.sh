@@ -125,21 +125,23 @@ put() {
 
 	local size
 	size=$(stat -c %s "$file")
+	# the old shape goes first, so a machine stopped partway leaves a name has refuses, never
+	# one has accepts and seal rejects
 	if ((size <= part_bytes)); then
-		upload_range "$file" 0 "$size" "$root$name"
 		remove_stale "$name" yes 0
+		upload_range "$file" 0 "$size" "$root$name"
 		return
 	fi
 
 	local parts=$(((size + part_bytes - 1) / part_bytes)) whole index offset
 	((parts <= 9999)) || die "$file needs more than 9999 parts"
 	whole=$(sha256sum "$file" | cut -d ' ' -f 1)
+	remove_stale "$name" no "$parts"
 	for ((index = 0; index < parts; index++)); do
 		offset=$((index * part_bytes))
 		upload_range "$file" "$offset" $((size - offset < part_bytes ? size - offset : part_bytes)) \
 			"$(part_key "$name" "$index")" "$whole" "$parts"
 	done
-	remove_stale "$name" no "$parts"
 }
 
 # a name is staged whole, or as every part of one file
@@ -183,6 +185,8 @@ seal() {
 	while read -r whole base parts; do
 		[[ $(awk -v b="$base" '$2 == b' "$work/assemble" | wc -l) -eq 1 ]] ||
 			die "$base was staged from different files; stage it again"
+		[[ $(awk -v b="$base" '$2 == b' "$work/sums" | wc -l) -eq 0 ]] ||
+			die "$base is staged both whole and as parts; stage it again"
 		[[ $(awk -v b="$base" 'index($2, b ".part-") == 1 && length($2) == length(b) + 10' "$work/sums" | wc -l) -eq $parts ]] ||
 			die "$base has missing parts; stage it again"
 	done <"$work/assemble"
