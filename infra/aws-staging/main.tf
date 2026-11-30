@@ -1,7 +1,7 @@
 data "aws_partition" "current" {}
 
 locals {
-  bucket_name = coalesce(var.bucket_name, "cloudlease-staging-${var.aws_account_id}-${var.aws_region}")
+  bucket_name = "cloudlease-staging-${var.aws_account_id}-${var.aws_region}"
   bucket_arn  = "arn:${data.aws_partition.current.partition}:s3:::${local.bucket_name}"
   staged_arn  = "${local.bucket_arn}/${var.staging_prefix}*"
 
@@ -71,10 +71,11 @@ resource "aws_s3_bucket_lifecycle_configuration" "staging" {
 }
 
 # Routes the machines' S3 traffic over the VPC instead of their public addresses, and is what
-# the bucket policy names: a request that arrives through it can only come from an instance in
-# the machines VPC. EC2 to same-region S3 is free either way. The endpoint policy stays AWS's
-# default full access, since a machine already reaches every bucket over its internet route
-# and a narrower one would only break reads such as the us-east-1 open-data buckets
+# mint.sh's session policies name: a run's credentials work only on requests through it, so
+# from an instance in the machines VPC. EC2 to same-region S3 is free either way. The endpoint
+# policy stays AWS's default full access, since a machine already reaches every bucket over
+# its internet route and a narrower one would only break reads such as the us-east-1
+# open-data buckets
 resource "aws_vpc_endpoint" "s3" {
   vpc_id            = var.vpc_id
   service_name      = "com.amazonaws.${var.aws_region}.s3"
@@ -84,60 +85,10 @@ resource "aws_vpc_endpoint" "s3" {
   tags = merge(local.common_tags, { Name = "cloudlease-staging-s3" })
 }
 
+# Machines stage with temporary credentials mint.sh makes per run, whose session policy holds
+# their scope (one run's prefix, through the endpoint above only), so this policy grants
+# nothing to them and nothing to any other principal but the distribution
 data "aws_iam_policy_document" "staging" {
-  # Machines hold no AWS credentials, so they send unsigned requests, and the endpoint stands
-  # in for a principal: S3 counts a grant limited to one aws:SourceVpce as non-public, so the
-  # public access block above still holds. A key taken off a machine would be useless
-  # elsewhere because there is no key. Read and list let a replacement Spot machine see which
-  # shards a lost one already staged; nothing here deletes, and nothing reaches past the
-  # staging prefix
-  statement {
-    sid    = "MachinesStageThroughEndpoint"
-    effect = "Allow"
-    actions = [
-      "s3:AbortMultipartUpload",
-      "s3:GetObject",
-      "s3:ListMultipartUploadParts",
-      "s3:PutObject",
-    ]
-    resources = [local.staged_arn]
-
-    principals {
-      type        = "*"
-      identifiers = ["*"]
-    }
-
-    condition {
-      test     = "StringEquals"
-      variable = "aws:SourceVpce"
-      values   = [aws_vpc_endpoint.s3.id]
-    }
-  }
-
-  statement {
-    sid       = "MachinesListStagingThroughEndpoint"
-    effect    = "Allow"
-    actions   = ["s3:ListBucket"]
-    resources = [local.bucket_arn]
-
-    principals {
-      type        = "*"
-      identifiers = ["*"]
-    }
-
-    condition {
-      test     = "StringEquals"
-      variable = "aws:SourceVpce"
-      values   = [aws_vpc_endpoint.s3.id]
-    }
-
-    condition {
-      test     = "StringLike"
-      variable = "s3:prefix"
-      values   = ["${var.staging_prefix}*"]
-    }
-  }
-
   statement {
     sid       = "DistributionReadsStaging"
     effect    = "Allow"

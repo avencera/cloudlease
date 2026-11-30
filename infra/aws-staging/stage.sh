@@ -1,40 +1,44 @@
 #!/usr/bin/env bash
-# Stages a run's outputs in the cloudlease staging bucket from an AWS machine, for pull.sh to
+# Stages one run's outputs in the cloudlease staging bucket from an AWS machine, for pull.sh to
 # fetch through CloudFront.
 #
-#   stage.sh put <run> <file> [<name>]  upload one finished output as <name> (default: the
-#                                       file's name), skipped when already staged unchanged
-#   stage.sh has <run> <name>           exit 0 when <name> is staged with its checksum
-#   stage.sh seal <run>                 write the run's SHA256SUMS and print its sha256
-#   stage.sh watch [<flag>]             wait for a Spot interruption notice, then create
-#                                       <flag> (default /run/cloudlease-interrupted) and exit
+#   stage.sh put <file> [<name>]  upload one finished output as <name> (default: the file's
+#                                 name), skipped when it is already staged unchanged
+#   stage.sh has <name>           exit 0 when <name> is staged in full
+#   stage.sh seal                 write the run's SHA256SUMS and print its sha256
+#   stage.sh watch [<flag>]       wait for a Spot interruption notice, then create <flag>
+#                                 (default /run/cloudlease-interrupted) and exit
 #
-# Environment: STAGE_BUCKET (required), STAGE_REGION (us-east-1), STAGE_PREFIX (staging/),
+# Environment: the lines mint.sh writes, which homebased hands a pool's machines with
+# --env-file: STAGE_BUCKET, STAGE_REGION, STAGE_PREFIX, STAGE_RUN and the run's temporary
+# AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN, which reach only
+# <prefix><run>/ and only through the machines VPC's S3 endpoint. Optional:
 # STAGE_CONCURRENCY (32 parallel part uploads).
 #
-# Requests are unsigned: the bucket takes them only through the machines VPC's S3 endpoint.
-# Needs AWS CLI v2. A file over 24 GiB is uploaded as <name>.part-0000, -0001, ... so no object
-# reaches CloudFront's 30 GB limit, and pull.sh joins the parts again
+# Needs AWS CLI v2. A file over 24 GiB is uploaded as <name>.part-0000, -0001, ... so pulls
+# resume part by part and no object comes near CloudFront's 50 GB response limit; pull.sh
+# joins the parts again
 set -euo pipefail
 
 readonly max_part_bytes=$((24 * 1024 * 1024 * 1024))
 readonly sums=SHA256SUMS
 readonly assemble=ASSEMBLE
 
-bucket=${STAGE_BUCKET:?STAGE_BUCKET is required}
-region=${STAGE_REGION:-us-east-1}
-prefix=${STAGE_PREFIX:-staging/}
-# smaller parts only exercise the split in tests
-part_bytes=${STAGE_PART_BYTES:-$max_part_bytes}
-
 die() {
 	echo "stage.sh: $*" >&2
 	exit 1
 }
 
-if ((part_bytes < 1 || part_bytes > max_part_bytes)); then
-	die "STAGE_PART_BYTES must be 1 to $max_part_bytes"
-fi
+bucket=${STAGE_BUCKET:?STAGE_BUCKET is required}
+region=${STAGE_REGION:-us-east-1}
+prefix=${STAGE_PREFIX:-staging/}
+run=${STAGE_RUN:?STAGE_RUN is required}
+# smaller parts only exercise the split in tests
+part_bytes=${STAGE_PART_BYTES:-$max_part_bytes}
+
+((part_bytes >= 1 && part_bytes <= max_part_bytes)) || die "STAGE_PART_BYTES must be 1 to $max_part_bytes"
+[[ $run =~ ^[A-Za-z0-9_-][A-Za-z0-9._-]*$ ]] || die "STAGE_RUN must be letters, digits, '.', '_' and '-': $run"
+readonly root=$prefix$run/
 
 # the transfer settings go in a config of their own so a machine's ~/.aws stays untouched
 if [[ -z ${AWS_CONFIG_FILE:-} ]]; then
@@ -45,12 +49,9 @@ if [[ -z ${AWS_CONFIG_FILE:-} ]]; then
 	export AWS_CONFIG_FILE
 fi
 
+# the regional endpoint resolves to the addresses the gateway endpoint routes
 s3() {
-	aws --region "$region" --endpoint-url "https://s3.$region.amazonaws.com" --no-sign-request "$@"
-}
-
-check_run() {
-	[[ $1 =~ ^[A-Za-z0-9_-][A-Za-z0-9._-]*$ ]] || die "run must be letters, digits, '.', '_' and '-': $1"
+	aws --region "$region" --endpoint-url "https://s3.$region.amazonaws.com" "$@"
 }
 
 # names become URL paths and local paths on the puller, so only plain segments are allowed
@@ -61,10 +62,6 @@ check_name() {
 	[[ ! $1 =~ \.part-[0-9]{4}$ ]] || die "names ending in .part-NNNN are reserved for split files: $1"
 }
 
-key() {
-	printf '%s%s/%s' "$prefix" "$1" "$2"
-}
-
 # prints a staged object's metadata field, or nothing when the object or field is absent
 meta() {
 	local value
@@ -72,34 +69,65 @@ meta() {
 	[[ $value == None ]] || printf '%s' "$value"
 }
 
-hash_range() {
-	tail -c +$(($2 + 1)) "$1" | head -c "$3" | sha256sum | cut -d ' ' -f 1
+# prints the keys under a prefix, one per line
+keys() {
+	local listed
+	listed=$(s3 s3api list-objects-v2 --bucket "$bucket" --prefix "$1" --query 'Contents[].Key' --output text)
+	[[ $listed == None ]] || tr '\t' '\n' <<<"$listed" | sed '/^$/d'
 }
 
-# uploads bytes [offset, offset+length) of a file unless the object already holds them
+# bytes [offset, offset+length) of a file; dd reads exactly that many, where tail | head
+# could die of SIGPIPE once head has its share
+range() {
+	dd if="$1" iflag=skip_bytes,count_bytes skip="$2" count="$3" bs=4M status=none
+}
+
+part_key() {
+	printf '%s%s.part-%04d' "$root" "$1" "$2"
+}
+
+# uploads a range unless the object already holds the same bytes with the same metadata
 upload_range() {
-	local file=$1 offset=$2 length=$3 object=$4 metadata=$5 hash
-	hash=$(hash_range "$file" "$offset" "$length")
-	if [[ $(meta "$object" sha256) == "$hash" ]]; then
+	local file=$1 offset=$2 length=$3 object=$4 whole=${5:-} parts=${6:-} hash metadata
+	hash=$(range "$file" "$offset" "$length" | sha256sum | cut -d ' ' -f 1)
+	if [[ $(meta "$object" sha256) == "$hash" && $(meta "$object" whole-sha256) == "$whole" &&
+		$(meta "$object" whole-parts) == "$parts" ]]; then
 		echo "already staged: $object"
 		return
 	fi
-	tail -c +$((offset + 1)) "$file" | head -c "$length" |
-		s3 s3 cp - "s3://$bucket/$object" --expected-size "$length" \
-			--metadata "sha256=$hash$metadata" --only-show-errors
+	metadata=sha256=$hash
+	[[ -z $whole ]] || metadata+=,whole-sha256=$whole,whole-parts=$parts
+	range "$file" "$offset" "$length" |
+		s3 s3 cp - "s3://$bucket/$object" --expected-size "$length" --metadata "$metadata" --only-show-errors
 	echo "staged: $object"
 }
 
+# removes the shape a name was staged in before, so a file staged whole and then split, or
+# split into more parts than now, leaves nothing stale for seal to trip on
+remove_stale() {
+	local name=$1 keep_whole=$2 parts=$3 object index
+	if [[ $keep_whole == no && -n $(meta "$root$name" sha256) ]]; then
+		s3 s3api delete-object --bucket "$bucket" --key "$root$name" >/dev/null
+	fi
+	while IFS= read -r object; do
+		[[ $object =~ \.part-([0-9]{4})$ ]] || continue
+		index=$((10#${BASH_REMATCH[1]}))
+		if ((index >= parts)); then
+			s3 s3api delete-object --bucket "$bucket" --key "$object" >/dev/null
+		fi
+	done < <(keys "$root$name.part-")
+}
+
 put() {
-	local run=$1 file=$2 name=${3:-$(basename "$2")}
-	check_run "$run"
+	local file=$1 name=${2:-$(basename "$1")}
 	check_name "$name"
 	[[ -f $file ]] || die "not a file: $file"
 
 	local size
 	size=$(stat -c %s "$file")
 	if ((size <= part_bytes)); then
-		upload_range "$file" 0 "$size" "$(key "$run" "$name")" ""
+		upload_range "$file" 0 "$size" "$root$name"
+		remove_stale "$name" yes 0
 		return
 	fi
 
@@ -109,33 +137,30 @@ put() {
 	for ((index = 0; index < parts; index++)); do
 		offset=$((index * part_bytes))
 		upload_range "$file" "$offset" $((size - offset < part_bytes ? size - offset : part_bytes)) \
-			"$(key "$run" "$(printf '%s.part-%04d' "$name" "$index")")" \
-			",whole-sha256=$whole,whole-parts=$parts"
+			"$(part_key "$name" "$index")" "$whole" "$parts"
+	done
+	remove_stale "$name" no "$parts"
+}
+
+# a name is staged whole, or as every part of one file
+has() {
+	local name=$1 whole parts index
+	check_name "$name"
+	[[ $(meta "$root$name" sha256) =~ ^[0-9a-f]{64}$ ]] && return 0
+	whole=$(meta "$(part_key "$name" 0)" whole-sha256)
+	parts=$(meta "$(part_key "$name" 0)" whole-parts)
+	[[ $whole =~ ^[0-9a-f]{64}$ && $parts =~ ^[1-9][0-9]*$ ]] || return 1
+	for ((index = 1; index < parts; index++)); do
+		[[ $(meta "$(part_key "$name" "$index")" whole-sha256) == "$whole" ]] || return 1
 	done
 }
 
-has() {
-	check_run "$1"
-	check_name "$2"
-	[[ $(meta "$(key "$1" "$2")" sha256) =~ ^[0-9a-f]{64}$ ]]
-}
-
 seal() {
-	local run=$1
-	check_run "$run"
-	local root
-	root=$(key "$run" "")
-
-	local keys
-	keys=$(s3 s3api list-objects-v2 --bucket "$bucket" --prefix "$root" --query 'Contents[].Key' --output text)
-	[[ -n $keys && $keys != None ]] || die "nothing staged under $root"
-
-	local work
+	local work object name hash whole parts base
 	work=$(mktemp -d)
-	local object name hash whole parts base
 	: >"$work/sums"
 	: >"$work/wholes"
-	for object in $keys; do
+	while IFS= read -r object; do
 		name=${object#"$root"}
 		[[ $name == "$sums" || $name == "$assemble" ]] && continue
 		hash=$(meta "$object" sha256)
@@ -149,7 +174,8 @@ seal() {
 				die "$object is a part without its file's sha256; stage it with stage.sh put"
 			printf '%s  %s  %s\n' "$whole" "$base" "$parts" >>"$work/wholes"
 		fi
-	done
+	done < <(keys "$root")
+	[[ -s $work/sums ]] || die "nothing staged under $root"
 
 	# every part of a split file must come from the same file, and all of them must be there
 	sort -u "$work/wholes" >"$work/assemble"
@@ -157,7 +183,7 @@ seal() {
 	while read -r whole base parts; do
 		[[ $(awk -v b="$base" '$2 == b' "$work/assemble" | wc -l) -eq 1 ]] ||
 			die "$base was staged from different files; stage it again"
-		[[ $(grep -cE "  ${base//./\\.}\.part-[0-9]{4}$" "$work/sums") -eq $parts ]] ||
+		[[ $(awk -v b="$base" 'index($2, b ".part-") == 1 && length($2) == length(b) + 10' "$work/sums" | wc -l) -eq $parts ]] ||
 			die "$base has missing parts; stage it again"
 	done <"$work/assemble"
 
@@ -168,7 +194,7 @@ seal() {
 	fi
 	LC_ALL=C sort -k 2 "$work/sums" -o "$work/sums"
 	hash=$(sha256sum "$work/sums" | cut -d ' ' -f 1)
-	# written last: pull.sh treats a run without SHA256SUMS as still running
+	# written last: pull.sh takes a run without SHA256SUMS as unfinished
 	s3 s3 cp "$work/sums" "s3://$bucket/$root$sums" --metadata "sha256=$hash" --only-show-errors
 	rm -rf "$work"
 	echo "$hash"
@@ -194,9 +220,9 @@ watch() {
 }
 
 case ${1:-} in
-put) (($# == 3 || $# == 4)) || die "usage: stage.sh put <run> <file> [<name>]"; put "$2" "$3" "${4:-}" ;;
-has) (($# == 3)) || die "usage: stage.sh has <run> <name>"; has "$2" "$3" ;;
-seal) (($# == 2)) || die "usage: stage.sh seal <run>"; seal "$2" ;;
+put) (($# == 2 || $# == 3)) || die "usage: stage.sh put <file> [<name>]"; put "$2" "${3:-}" ;;
+has) (($# == 2)) || die "usage: stage.sh has <name>"; has "$2" ;;
+seal) (($# == 1)) || die "usage: stage.sh seal"; seal ;;
 watch) (($# <= 2)) || die "usage: stage.sh watch [<flag>]"; watch "${2:-}" ;;
 *) die "usage: stage.sh put|has|seal|watch ..." ;;
 esac

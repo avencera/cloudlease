@@ -15,21 +15,22 @@ Terraform creates. Never subscribe this distribution to a CloudFront flat-rate p
 the free flat-rate plan caps transfer at 100 GB a month.
 
 It needs `infra/aws-machines` applied first, and changes nothing there: no IAM user, role,
-boundary or launch template, and the machines Worker's key gains nothing.
+boundary or launch template, and the machines Worker's key gains nothing. Machines stage with
+temporary credentials that `mint.sh` makes for one run at a time.
 
 ## What it creates
 
-- one S3 bucket, `cloudlease-staging-<account>-<region>` by default:
+- one S3 bucket, `cloudlease-staging-<account>-<region>`:
   - every public access block on, ACLs disabled (bucket owner owns every object), SSE-S3
     encryption, versioning off
   - a lifecycle rule that deletes every object 7 days after it was written
     (`expiration_days`) and aborts a multipart upload 1 day after it began, so outputs nobody
     pulled, and parts a lost machine left, never bill for long
-  - a bucket policy, below, that also refuses any request without TLS
+  - a bucket policy that lets only this distribution read, and refuses any request without TLS
 - one S3 gateway endpoint in the machines VPC, on its route table: the machines' S3 traffic
-  goes over it instead of their public addresses. It is free, and it is what the bucket
-  policy trusts. Its policy is AWS's default full access, since a machine already reaches any
-  bucket over its internet route
+  goes over it instead of their public addresses. It is free, and a run's credentials work
+  only through it. Its policy is AWS's default full access, since a machine already reaches
+  any bucket over its internet route
 - one CloudFront distribution, pay-as-you-go, `PriceClass_100`, HTTPS only, `GET` and `HEAD`
   only, caching disabled (every pull is a one-off, and range requests pass to S3), and only
   URLs signed by the trusted key group are served
@@ -42,44 +43,45 @@ boundary or launch template, and the machines Worker's key gains nothing.
 
 | Who | May | Where |
 | --- | --- | --- |
-| a request through the machines VPC's S3 endpoint | `PutObject`, `GetObject`, `AbortMultipartUpload`, `ListMultipartUploadParts` | objects under `staging/` |
-| the same | `ListBucket` with a prefix under `staging/` | the bucket |
+| one run's credentials, through the machines VPC's S3 endpoint only | `PutObject`, `GetObject`, `DeleteObject`, `AbortMultipartUpload`, `ListMultipartUploadParts` | objects under `staging/<run>/` |
+| the same | `ListBucket` with a prefix under `staging/<run>/` | the bucket |
 | this distribution (`AWS:SourceArn`) | `GetObject` | objects under `staging/` |
 | anyone without TLS | nothing (explicit deny) | the bucket |
 
-Nothing may delete an object or touch the bucket's settings except the account's own
-administrators; the lifecycle rule does the deleting.
+Machines hold no standing AWS credentials. Before a run, `mint.sh` (on the Mac mini, as its
+default profile) calls `GetFederationToken` with a session policy that is the first two rows
+above, for 12 hours by default (at most 36). The credentials are the default profile's
+permissions cut down to that policy, and they reach the pool's machines in homebased's
+`--env-file`, which travels over homebased's own connection and never through cloudlease, the
+instance's user data or its metadata service. So:
 
-Machines have no AWS credentials, and none are added. Their requests are unsigned, and the
-bucket policy grants them to any principal whose request arrives through the endpoint
-(`aws:SourceVpce`). Only an instance in the machines VPC can send a request through it, and
-S3 counts a grant pinned to one endpoint as non-public, so the public access block still holds
-(S3 refuses a public policy outright, so an apply would fail rather than expose the bucket).
-This is narrower than an instance profile in one way and wider in another:
+- A copy taken off a machine works only from inside the machines VPC, only on that run's
+  prefix, and only until it expires.
+- One run cannot read, list or overwrite another run's outputs.
+- The machines Worker's key gains nothing: an instance it launches gets no credentials, and
+  without them the bucket refuses it.
+- No IAM changes: no user, role, instance profile or `iam:PassRole`, so the Worker's boundary
+  stays EC2 only and nothing needs `infraops-admin`.
 
-- There is no key to steal. Role credentials read from a machine's metadata service work from
-  anywhere; an unsigned grant works only from inside the VPC.
-- Every machine in the VPC may stage, read and list under `staging/`, not just those of one
-  class. Every machine runs a client's own jobs, and the staging bucket holds nothing else, so
-  this costs nothing an instance profile on every class would not.
-- No `iam:PassRole`: an instance profile would need the Worker's boundary, which denies every
-  call outside EC2 and KMS, widened by an administrator in `infra/aws-operator`, and a second
-  launch template.
+Signed requests are needed anyway: S3 refuses anonymous multipart uploads, and every upload
+over 8 MB is multipart.
 
 Reads and listing are there so a replacement Spot machine can see what an interrupted one
-already staged and carry on, rather than staging everything again.
+already staged and carry on, and deletes so a restaged file can drop parts it no longer has.
+The lifecycle rule removes everything else.
 
-A machine can still overwrite a staged object, so nothing in the bucket is trusted on its own:
-`stage.sh seal` prints the sha256 of the run's `SHA256SUMS`, the job reports it through its
-own channel (its homebased output, say), and `pull.sh` checks the manifest against it when
-`STAGE_SUMS_SHA256` is set and every file against the manifest always.
+A machine of the run can still overwrite that run's objects, so nothing in the bucket is
+trusted on its own: `stage.sh seal` prints the sha256 of the run's `SHA256SUMS`, the job
+reports it through its own channel (its homebased output, say), and `pull.sh` checks the
+manifest against it when `STAGE_SUMS_SHA256` is set and every file against the manifest
+always.
 
 ## Limits
 
-- **30 GB per object.** CloudFront serves no single object over 30 GB. `stage.sh put` splits a
-  file over 24 GiB into `<name>.part-0000`, `-0001`, … streamed straight from the file (no
-  extra disk), and `pull.sh` joins and checks them. Staging shards as they finish keeps every
-  object small anyway.
+- **Object size.** CloudFront caches GET responses up to 50 GB. `stage.sh put` splits a file
+  over 24 GiB into `<name>.part-0000`, `-0001`, … read straight from the file (no extra
+  disk), so no object comes near that and a failed pull resumes part by part; `pull.sh` joins
+  and checks them. Staging shards as they finish keeps every object small anyway.
 - **Same region.** The bucket must be in the machines' region; a cross-region upload is paid
   transfer and would not pass through the gateway endpoint.
 - **1 TB a month.** Past it CloudFront bills about $0.085 per GB. The allowance is shared by
@@ -108,7 +110,7 @@ cp terraform.tfvars.example terraform.tfvars   # account, region, VPC, route tab
 terraform init
 terraform plan -out=staging.plan               # read it: only adds
 terraform apply staging.plan                   # the distribution takes a few minutes
-terraform output -json machine_env
+terraform output -json mint_env
 terraform output -json pull_env
 ```
 
@@ -121,37 +123,65 @@ pricing plan shows as pay-as-you-go, with no flat-rate plan attached.
 To rotate the signer, make a new key pair, point `signer_public_key_file` at it and apply: the
 new public key is created and trusted before the old one is removed.
 
+## Credentials for a run
+
+On the Mac mini, with the default profile and `mint_env`'s four variables exported:
+
+```sh
+infra/aws-staging/mint.sh "$RUN" ~/.config/cloudlease/stage-"$RUN".env   # mode 600
+```
+
+or from `code`, so the credentials go straight into a file there:
+
+```sh
+(umask 077; ssh main "cd ~/code/cloudlease && STAGE_BUCKET=… STAGE_REGION=us-east-1 \
+  STAGE_PREFIX=staging/ STAGE_VPC_ENDPOINT=vpce-… infra/aws-staging/mint.sh $RUN -" \
+  >~/.config/cloudlease/stage-"$RUN".env)
+```
+
+The file holds `STAGE_BUCKET`, `STAGE_REGION`, `STAGE_PREFIX`, `STAGE_RUN` and the temporary
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. Give it to the pool:
+`homebased pool create … --env-file ~/.config/cloudlease/stage-"$RUN".env`. Delete it after
+the run; the credentials expire on their own.
+
 ## Staging from a machine
 
 `stage.sh` needs AWS CLI v2, which Canonical's Ubuntu images do not include
-(`snap install aws-cli --classic` installs it). Ship `stage.sh` as a boot file and set the
-three variables from `terraform output machine_env`:
+(`snap install aws-cli --classic` installs it). Ship `stage.sh` with the job and run a loop
+like this, with the env file's variables in the environment:
 
 ```sh
-export STAGE_BUCKET=cloudlease-staging-123456789012-us-east-1 STAGE_REGION=us-east-1 STAGE_PREFIX=staging/
+#!/usr/bin/env bash
+set -euo pipefail   # any failed build or upload stops the job before rm or seal
 
 stage.sh watch /run/cloudlease-interrupted &   # flags EC2's two-minute Spot notice
 for shard in $(shards_to_build); do
-  stage.sh has "$RUN" "$shard" && continue      # staged before an interruption
-  [ -e /run/cloudlease-interrupted ] && break   # no new work in the last two minutes
+  stage.sh has "$shard" && continue            # staged before an interruption
+  if [[ -e /run/cloudlease-interrupted ]]; then
+    echo "Spot notice: stopping; a replacement machine resumes the run" >&2
+    exit 75                                    # never seal an unfinished run
+  fi
   build "$shard" >"/scratch/out/$shard"
-  stage.sh put "$RUN" "/scratch/out/$shard" "$shard"
-  rm "/scratch/out/$shard"
+  stage.sh put "/scratch/out/$shard" "$shard"
+  rm "/scratch/out/$shard"                     # only once its upload succeeded
 done
-stage.sh seal "$RUN"                            # once every shard is staged; prints the sha256
+for shard in $(shards_to_build); do stage.sh has "$shard"; done   # every shard, or fail
+stage.sh seal                                  # prints the sha256 to report
 ```
 
 - `put` uploads a finished file (multipart, 32 parts in parallel; `STAGE_CONCURRENCY` changes
   it) with its sha256 in the object's metadata, and skips one already staged unchanged, so a
-  replacement machine can rerun the same loop.
-- `has` answers whether a name is staged, from that metadata.
-- `seal` lists the run, writes `SHA256SUMS` (and `ASSEMBLE` for split files) last, and prints
-  the manifest's sha256. Seal only once every shard is staged; `pull.sh` takes a run without
-  `SHA256SUMS` as not finished.
+  replacement machine can rerun the same loop. A file over 24 GiB goes up as parts, each
+  read with `dd` by exact byte range; a restaged file drops parts it no longer has.
+- `has` answers whether a name is staged in full: the object, or every part of one file.
+- `seal` lists the run, checks every split file's parts are all there and from one file,
+  writes `SHA256SUMS` (and `ASSEMBLE` for split files) last, and prints the manifest's
+  sha256. Seal only once every shard is staged; `pull.sh` takes a run without `SHA256SUMS`
+  as not finished.
 - `watch` polls the instance metadata (IMDSv2) for `spot/instance-action` every 5 seconds and
-  creates its flag file once EC2 posts the notice. In the two minutes left, let the uploads in
-  flight finish and start no new shard. Anything unfinished is built again by the replacement
-  machine that the lease's `interrupted` release leads homebased to start.
+  creates its flag file once EC2 posts the notice. In the two minutes left, let the upload in
+  flight finish and start no new shard. The job then fails, homebased reruns it on a
+  replacement machine (`--job-retries`), and that machine skips every shard already staged.
 
 Names are `/`-separated segments of letters, digits, `.`, `_` and `-`; `SHA256SUMS`, `ASSEMBLE`
 and names ending in `.part-NNNN` are reserved. A run's objects live under
@@ -168,16 +198,21 @@ infra/aws-staging/pull.sh "$RUN" /data/pmc-pack
 ```
 
 It signs one custom policy covering `https://<domain>/staging/<run>/*` for 6 hours
-(`STAGE_URL_HOURS`) with SHA-256, fetches `SHA256SUMS`, downloads 8 objects at a time
-(`STAGE_JOBS`), resuming partial ones, moves each into place only once its sha256 matches,
-then joins split files and checks them whole. A failed pull leaves the good files in place;
-rerun it to fetch the rest. `pull.sh sign <run>` prints the signed query string alone, to
-append to `https://<domain>/staging/<run>/<name>?` for `curl` or a browser.
+(`STAGE_URL_HOURS`) with SHA-256, fetches `SHA256SUMS`, refuses names that would leave the
+output directory or nest inside one another, downloads 8 objects at a time (`STAGE_JOBS`)
+into `<out-dir>/.pull`, resuming partial ones, moves each into place only once its sha256
+matches, then joins split files and checks them whole. A rerun checks every file already in
+the output against the manifest and fetches again any that does not match, so a failed or
+interrupted pull is finished by running it again.
+
+`pull.sh sign <run>` prints the signed query string alone, to append to
+`https://<domain>/staging/<run>/<name>?` for `curl` or a browser.
 
 ## Tests
 
-`infra/aws-staging/test.sh` (`just test-staging`) stages a run with `stage.sh` into a fake S3,
-pulls it with `pull.sh` from a local HTTP server, and checks the round trip, the split and
-join, reruns, refusal of tampered objects and an unsealed run, and that the URL signature
-verifies with the public key. It touches no AWS account. What only a live apply can confirm is
-listed under the deploy runbook's staging test.
+`infra/aws-staging/test.sh` (`just test-staging`) mints a run's credentials against a fake STS
+and checks their session policy, stages the run with `stage.sh` into a fake S3, pulls it with
+`pull.sh` from a local HTTP server, and checks the round trip, the split and join, restaging,
+reruns over damaged files, refusal of tampered objects, colliding names and an unsealed run,
+and that the URL signature verifies with the public key. It touches no AWS account. What only
+a live apply can confirm is listed under the deploy runbook's staging test.

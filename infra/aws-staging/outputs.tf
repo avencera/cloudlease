@@ -1,9 +1,10 @@
-output "machine_env" {
-  description = "Environment stage.sh reads on a machine"
+output "mint_env" {
+  description = "Environment mint.sh reads to make a run's staging credentials"
   value = {
-    STAGE_BUCKET = aws_s3_bucket.staging.id
-    STAGE_REGION = var.aws_region
-    STAGE_PREFIX = var.staging_prefix
+    STAGE_BUCKET       = aws_s3_bucket.staging.id
+    STAGE_REGION       = var.aws_region
+    STAGE_PREFIX       = var.staging_prefix
+    STAGE_VPC_ENDPOINT = aws_vpc_endpoint.s3.id
   }
 }
 
@@ -19,9 +20,4 @@ output "pull_env" {
 output "distribution_id" {
   description = "The CloudFront distribution, for checking that it has no flat-rate pricing plan"
   value       = aws_cloudfront_distribution.staging.id
-}
-
-output "vpc_endpoint_id" {
-  description = "The S3 gateway endpoint the bucket policy names"
-  value       = aws_vpc_endpoint.s3.id
 }
