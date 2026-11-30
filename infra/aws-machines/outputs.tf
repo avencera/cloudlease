@@ -35,3 +35,12 @@ output "class_fields" {
     ]
   }
 }
+
+output "staging_network" {
+  description = "The VPC and route table infra/aws-staging attaches its S3 gateway endpoint to"
+  value = {
+    region         = var.aws_region
+    vpc_id         = aws_vpc.machines.id
+    route_table_id = aws_route_table.machines.id
+  }
+}

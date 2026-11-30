@@ -6,8 +6,12 @@ availability_zones = ["us-east-1a", "us-east-1b", "us-east-1c"]
 #   --query Parameter.Value --output text
 ami_id = "ami-0123456789abcdef0"
 
-allowed_instance_type_patterns = ["c7a.*", "c8a.*", "m7a.*", "c7i.*"]
-max_root_volume_gib            = 200
+# c6id, m6id and i4i bring local NVMe scratch; c8a has none, so a large-scratch c8a class
+# needs a large, provisioned gp3 root volume instead
+allowed_instance_type_patterns   = ["c7a.*", "c8a.*", "m7a.*", "c7i.*", "c6id.*", "m6id.*", "i4i.*"]
+max_root_volume_gib              = 1500
+max_root_volume_iops             = 16000
+max_root_volume_throughput_mibps = 1000
 
 # terraform -chdir=../aws-operator output -json boundary_arns
 permissions_boundary_arn = "arn:aws:iam::123456789012:policy/boundaries/cloudlease-machines"

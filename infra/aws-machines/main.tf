@@ -320,6 +320,27 @@ data "aws_iam_policy_document" "launch" {
       variable = "ec2:VolumeSize"
       values   = [tostring(var.max_root_volume_gib)]
     }
+
+    # whether a fleet's RunInstances carries these keys is unconfirmed, so a missing key passes
+    # rather than refusing every launch; when present they cap what provisioned performance a
+    # leaked key could buy, and io1/io2 never launch at all
+    condition {
+      test     = "StringEqualsIfExists"
+      variable = "ec2:VolumeType"
+      values   = ["gp3"]
+    }
+
+    condition {
+      test     = "NumericLessThanEqualsIfExists"
+      variable = "ec2:VolumeIops"
+      values   = [tostring(var.max_root_volume_iops)]
+    }
+
+    condition {
+      test     = "NumericLessThanEqualsIfExists"
+      variable = "ec2:VolumeThroughput"
+      values   = [tostring(var.max_root_volume_throughput_mibps)]
+    }
   }
 
   statement {
