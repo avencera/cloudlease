@@ -63,6 +63,8 @@ case "$1 $2" in
 	echo "${keys:-None}"
 	;;
 "s3api delete-object")
+	# a machine stopped before it could clear an old shape
+	[[ -z ${FAKE_FAIL_DELETE:-} ]] || { echo "fake aws: interrupted" >&2; exit 255; }
 	rm -f "$FAKE_S3/$4/$6" "$FAKE_META/$4/$6"
 	;;
 *) echo "fake aws: unsupported: $*" >&2; exit 2 ;;
@@ -88,6 +90,10 @@ export PATH=$work/bin:$PATH FAKE_S3=$work/s3 FAKE_META=$work/meta
 export STAGE_BUCKET=bucket STAGE_REGION=us-east-1 STAGE_PREFIX=staging/ STAGE_VPC_ENDPOINT=vpce-0123456789abcdef0
 "$here/mint.sh" run-1 "$work/run-1.env" 2>/dev/null
 [[ $(stat -c %a "$work/run-1.env") == 600 ]] || fail "the env file should be mode 600"
+printf 'old\n' >"$work/loose.env"
+chmod 644 "$work/loose.env"
+"$here/mint.sh" run-1 "$work/loose.env" 2>/dev/null
+[[ $(stat -c %a "$work/loose.env") == 600 ]] || fail "minting over a 644 file should leave it mode 600"
 if ! grep -qx 'STAGE_RUN=run-1' "$work/run-1.env" || ! grep -qx 'AWS_SESSION_TOKEN=fake-token' "$work/run-1.env"; then
 	fail "the env file should carry the run and its session token"
 fi
@@ -143,6 +149,27 @@ head -c 900 /dev/urandom >"$work/src/c.bin"
 "$stage" put "$work/src/c.bin" >/dev/null
 [[ -f $staged/c.bin && ! -e $staged/c.bin.part-0000 ]] || fail "a file staged whole should drop its old parts"
 
+# a machine stopped mid-restage never leaves a name has accepts and seal then rejects: here a
+# three-part file shrinks to two parts, and the machine stops before it clears the third
+head -c 2500000 /dev/urandom >"$work/src/shrink.bin"
+STAGE_RUN=run-4 "$stage" put "$work/src/shrink.bin" >/dev/null
+cp "$work/src/shrink.bin" "$work/shrink-staged.bin"
+head -c 1500000 /dev/urandom >"$work/src/shrink.bin"
+! STAGE_RUN=run-4 FAKE_FAIL_DELETE=1 "$stage" put "$work/src/shrink.bin" >/dev/null 2>&1 ||
+	fail "a restage stopped mid-way should fail"
+if STAGE_RUN=run-4 "$stage" has shrink.bin; then
+	shrink_sha=$(STAGE_RUN=run-4 "$stage" seal 2>/dev/null) ||
+		fail "seal should accept a name that has accepts after an interrupted restage"
+else
+	fail "an interrupted restage that cleared nothing should leave the old file whole"
+fi
+head -c 900 /dev/urandom >"$work/src/whole.bin"
+STAGE_RUN=run-5 "$stage" put "$work/src/big.bin" whole.bin >/dev/null
+! STAGE_RUN=run-5 FAKE_FAIL_DELETE=1 "$stage" put "$work/src/whole.bin" >/dev/null 2>&1 ||
+	fail "a restage stopped mid-way should fail"
+[[ ! -e $work/s3/bucket/staging/run-5/whole.bin ]] ||
+	fail "a file staged whole after being split should go up only once its old parts are gone"
+
 sums_sha=$("$stage" seal)
 [[ $sums_sha == "$(sha256sum "$staged/SHA256SUMS" | cut -d ' ' -f 1)" ]] ||
 	fail "seal should print the sha256 of the SHA256SUMS it staged"
@@ -178,6 +205,25 @@ printf 'x' >>"$out/big.bin"
 STAGE_SUMS_SHA256=$sums_sha "$pull" run-1 "$out" >/dev/null 2>&1 || fail "a rerun should repair damaged files"
 same "rerun over damaged files"
 [[ ! -e $out/big.bin.part-0000 ]] || fail "a rerun should remove the parts it joined"
+
+# a symlink inside the output is never followed: the file it leads to stays as it was
+mkdir -p "$work/linked" "$work/outside"
+printf 'keep' >"$work/outside/b.bin"
+ln -s "$work/outside" "$work/linked/sub"
+! STAGE_SUMS_SHA256=$sums_sha "$pull" run-1 "$work/linked" >/dev/null 2>&1 ||
+	fail "a pull through a symlinked directory should fail"
+[[ $(cat "$work/outside/b.bin") == keep ]] || fail "a pull should never touch a file outside its output"
+
+# a destination that cannot be replaced fails the pull rather than going missing
+mkdir -p "$work/blocked/a.bin/inside"
+! STAGE_SUMS_SHA256=$sums_sha "$pull" run-1 "$work/blocked" >/dev/null 2>&1 ||
+	fail "a pull whose file cannot land should fail"
+
+# a run whose only file is split pulls again with nothing left to fetch
+STAGE_SUMS_SHA256=$shrink_sha "$pull" run-4 "$work/only-split" >/dev/null
+cmp -s "$work/shrink-staged.bin" "$work/only-split/shrink.bin" || fail "the split file should arrive whole"
+STAGE_SUMS_SHA256=$shrink_sha "$pull" run-4 "$work/only-split" >/dev/null ||
+	fail "a second pull of an already joined run should succeed"
 
 ! STAGE_SUMS_SHA256=$(printf '0%.0s' {1..64}) "$pull" run-1 "$work/wrong-sums" 2>/dev/null ||
 	fail "a SHA256SUMS other than the sealed one should be refused"

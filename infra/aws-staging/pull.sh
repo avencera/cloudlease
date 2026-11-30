@@ -12,7 +12,7 @@
 # STAGE_JOBS (8) parallel downloads.
 #
 # The manifests and partial downloads live in <out-dir>/.pull. Needs bash, curl, openssl,
-# realpath and sha256sum. CloudFront checks the signature, so these pulls count against its
+# and sha256sum. CloudFront checks the signature, so these pulls count against its
 # always-free 1 TB a month rather than paid S3 egress
 set -euo pipefail
 
@@ -69,24 +69,32 @@ hash_of() {
 	sha256sum "$1" | cut -d ' ' -f 1
 }
 
-# makes a file's directory inside the output tree, refusing one a symlink leads out of it
+# makes a file's directories one level at a time and refuses a symlink on the way or as the
+# file itself, before anything reads, writes or replaces it, so nothing outside the output
+# tree is touched
 make_parent() {
-	local dir
-	dir=$(dirname "$1")
-	mkdir -p "$dir"
-	dir=$(realpath -e "$dir")
-	[[ $dir == "$out_real" || $dir == "$out_real"/* ]] || die "$1 leaves $out through a symlink"
+	local rest=${1#"$out"/} dir=$out
+	[[ $1 == "$out"/* ]] || die "$1 is outside $out"
+	while [[ $rest == */* ]]; do
+		dir=$dir/${rest%%/*} rest=${rest#*/}
+		[[ ! -L $dir ]] || die "$dir is a symlink; refusing to follow it out of $out"
+		# another download may make the same directory at the same moment
+		mkdir "$dir" 2>/dev/null || true
+		[[ -d $dir ]] || die "$dir is not a directory"
+	done
+	[[ ! -L $1 ]] || die "$1 is a symlink; refusing to follow it out of $out"
 }
 
 # downloads one object into place once its sha256 matches; the partial lives in .pull under
-# the object's line number, so names that nest or share a prefix never collide mid-download
+# the object's line number, so names that nest or share a prefix never collide mid-download.
+# A file already there that does not match stays until its replacement checks out
 fetch() {
 	local index=$1 expected=$2 name=$3 dest=$4 partial
 	partial=$out/$state/$index.partial
+	make_parent "$dest"
 	if [[ -f $dest ]]; then
-		[[ $(hash_of "$dest") == "$expected" ]] && return
+		[[ $(hash_of "$dest") == "$expected" ]] && return 0
 		echo "pull.sh: $dest does not match its sha256; fetching it again" >&2
-		rm -f "$dest"
 	fi
 	curl -fsS --retry 8 --retry-all-errors --retry-delay 2 -C - -o "$partial" \
 		"$origin/$prefix$run/$name?$query"
@@ -95,17 +103,16 @@ fetch() {
 		echo "pull.sh: $name does not match its sha256; rerun to fetch it again" >&2
 		return 1
 	fi
-	make_parent "$dest"
 	mv -T "$partial" "$dest"
 	echo "pulled: $name"
 }
 
 pull() {
-	run=$1 out=$2
+	run=$1 out=${2%/}
 	check_run "$run"
-	mkdir -p "$out/$state"
-	[[ ! -L $out/$state ]] || die "$out/$state is a symlink"
-	out_real=$(realpath -e "$out")
+	[[ -n $out ]] || die "the output directory must not be /"
+	mkdir -p "$out"
+	make_parent "$out/$state/x"
 	query=$(sign "$run")
 
 	# a run is sealed once SHA256SUMS exists, and only names in it are ever fetched
@@ -143,10 +150,6 @@ pull() {
 			fi
 			[[ -z ${names[$base]:-} && -z ${wholes[$base]:-} ]] || die "$base is both a file and a joined file"
 			wholes[$base]="$whole $parts"
-			# a joined file that still checks out needs none of its parts
-			if [[ -f $out/$base && $(hash_of "$out/$base") == "$whole" ]]; then
-				joined[$base]=yes
-			fi
 		done <"$out/$state/$assemble"
 	fi
 
@@ -159,8 +162,17 @@ pull() {
 		done
 	done
 
+	# a joined file that still checks out needs none of its parts
+	for base in "${!wholes[@]}"; do
+		make_parent "$out/$base"
+		read -r whole parts <<<"${wholes[$base]}"
+		if [[ -f $out/$base && $(hash_of "$out/$base") == "$whole" ]]; then
+			joined[$base]=yes
+		fi
+	done
+
 	export -f fetch hash_of make_parent die
-	export out out_real run query origin prefix state
+	export out run query origin prefix state
 	# shellcheck disable=SC2016 # xargs' arguments are expanded by the inner bash
 	for name in "${!names[@]}"; do
 		[[ $name == "$assemble" ]] && continue
@@ -169,7 +181,7 @@ pull() {
 		fi
 		printf '%s %s %s\n' "${lines[$name]}" "${names[$name]}" "$name"
 	done |
-		xargs -P "$jobs" -n 3 bash -c 'fetch "$1" "$2" "$3" "$out/$3"' _ ||
+		xargs -r -P "$jobs" -n 3 bash -c 'set -euo pipefail; fetch "$1" "$2" "$3" "$out/$3"' _ ||
 		die "some downloads failed; rerun to resume them"
 
 	local index_part partial
@@ -184,7 +196,6 @@ pull() {
 			cat "$out/$name" >>"$partial"
 		done
 		[[ $(hash_of "$partial") == "$whole" ]] || die "$base does not match its sha256 once joined"
-		rm -f "$out/$base"
 		make_parent "$out/$base"
 		mv -T "$partial" "$out/$base"
 		for ((index_part = 0; index_part < parts; index_part++)); do
