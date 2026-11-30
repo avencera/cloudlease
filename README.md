@@ -14,6 +14,11 @@ existed, such as leftovers from a crashed create.
 | `cloudlease-provider` | The `CloudProvider` trait, the reaper, the sweep executor, the DigitalOcean, phoenixNAP, Latitude.sh and AWS adapters, and the `IngressPolicy` firewall extension | any, given an HTTP transport |
 | `cloudlease-worker` | workers-rs glue: owner alarms, holding storage, the capacity gate, the sweep driver, and building the DigitalOcean, phoenixNAP, Latitude.sh and AWS adapters from bindings | Cloudflare Workers (`worker =0.8.5`) |
 
+`infra/` holds the AWS side as Terraform: `aws-machines` (the machines Worker's network, launch
+template and IAM user), `aws-operator` (permissions boundaries and the operator's IAM grants)
+and `aws-staging` (a private S3 bucket and a signed CloudFront distribution that machines stage
+outputs through).
+
 The app declares its own Durable Object classes and wraps the handlers in
 `cloudlease-worker`, so it keeps its own class names, bindings and settings.
 `tests/worker` is a minimal example.
@@ -109,6 +114,7 @@ just fmt          # check formatting (just fmt-write applies it)
 just clippy       # native and wasm32, warnings as errors
 just test         # Rust unit and integration tests
 just test-worker  # builds tests/worker and apps/machines and runs their miniflare suites
+just test-staging # stages and pulls a run through fakes with the infra/aws-staging scripts
 just check        # all of the above
 ```
 

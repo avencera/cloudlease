@@ -1,0 +1,10 @@
+aws_account_id = "123456789012"
+aws_region     = "us-east-1"
+
+# terraform -chdir=../aws-machines output -json staging_network
+vpc_id         = "vpc-0123456789abcdef0"
+route_table_id = "rtb-0123456789abcdef0"
+
+# openssl genrsa -out ~/.config/cloudlease/staging-signer.key 2048
+# openssl rsa -pubout -in ~/.config/cloudlease/staging-signer.key -out ~/.config/cloudlease/staging-signer.pub.pem
+signer_public_key_file = "~/.config/cloudlease/staging-signer.pub.pem"
