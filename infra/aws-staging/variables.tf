@@ -38,20 +38,6 @@ variable "route_table_id" {
   }
 }
 
-variable "bucket_name" {
-  description = "Staging bucket name; null names it cloudlease-staging-<account>-<region>"
-  type        = string
-  default     = null
-
-  validation {
-    condition = var.bucket_name == null || (
-      can(regex("^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$", var.bucket_name)) &&
-      !strcontains(var.bucket_name, "--")
-    )
-    error_message = "bucket_name must be 3 to 63 lowercase letters, digits and single hyphens"
-  }
-}
-
 variable "staging_prefix" {
   description = "Key prefix machines may write under and the distribution may read; runs live below it"
   type        = string

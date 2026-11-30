@@ -11,12 +11,14 @@
 # checked too; STAGE_PREFIX (staging/); STAGE_URL_HOURS (6), how long the signature works;
 # STAGE_JOBS (8) parallel downloads.
 #
-# Needs bash, curl, openssl and sha256sum. CloudFront checks the signature, so these pulls
-# count against its always-free 1 TB a month rather than paid S3 egress
+# The manifests and partial downloads live in <out-dir>/.pull. Needs bash, curl, openssl,
+# realpath and sha256sum. CloudFront checks the signature, so these pulls count against its
+# always-free 1 TB a month rather than paid S3 egress
 set -euo pipefail
 
 readonly sums=SHA256SUMS
 readonly assemble=ASSEMBLE
+readonly state=.pull
 
 die() {
 	echo "pull.sh: $*" >&2
@@ -40,6 +42,12 @@ check_run() {
 	[[ $1 =~ ^[A-Za-z0-9_-][A-Za-z0-9._-]*$ ]] || die "run must be letters, digits, '.', '_' and '-': $1"
 }
 
+# the bucket's contents are not trusted to name safe paths
+valid_name() {
+	[[ $1 =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ && /$1/ != */./* && /$1/ != */../* &&
+		$1 != "$state" && $1 != "$state"/* ]]
+}
+
 # CloudFront's URL-safe base64
 url_base64() {
 	base64 -w 0 | tr '+=/' '-_~'
@@ -57,77 +65,133 @@ sign() {
 		"$key_pair_id"
 }
 
-# downloads one object to <path>.partial, resuming a partial one, and moves it into place only
-# once its sha256 matches
+hash_of() {
+	sha256sum "$1" | cut -d ' ' -f 1
+}
+
+# makes a file's directory inside the output tree, refusing one a symlink leads out of it
+make_parent() {
+	local dir
+	dir=$(dirname "$1")
+	mkdir -p "$dir"
+	dir=$(realpath -e "$dir")
+	[[ $dir == "$out_real" || $dir == "$out_real"/* ]] || die "$1 leaves $out through a symlink"
+}
+
+# downloads one object into place once its sha256 matches; the partial lives in .pull under
+# the object's line number, so names that nest or share a prefix never collide mid-download
 fetch() {
-	local name=$1 expected=$2 path=$out/$1
-	[[ -f $path ]] && return
-	# a joined file's parts are deleted once it checks out
-	[[ $name =~ ^(.+)\.part-[0-9]{4}$ && -f $out/${BASH_REMATCH[1]} ]] && return
-	mkdir -p "$(dirname "$path")"
-	curl -fsS --retry 8 --retry-all-errors --retry-delay 2 -C - -o "$path.partial" \
+	local index=$1 expected=$2 name=$3 dest=$4 partial
+	partial=$out/$state/$index.partial
+	if [[ -f $dest ]]; then
+		[[ $(hash_of "$dest") == "$expected" ]] && return
+		echo "pull.sh: $dest does not match its sha256; fetching it again" >&2
+		rm -f "$dest"
+	fi
+	curl -fsS --retry 8 --retry-all-errors --retry-delay 2 -C - -o "$partial" \
 		"$origin/$prefix$run/$name?$query"
-	if [[ $(sha256sum "$path.partial" | cut -d ' ' -f 1) != "$expected" ]]; then
-		rm -f "$path.partial"
-		echo "pull.sh: $name does not match its sha256; it was removed, rerun to fetch it again" >&2
+	if [[ $(hash_of "$partial") != "$expected" ]]; then
+		rm -f "$partial"
+		echo "pull.sh: $name does not match its sha256; rerun to fetch it again" >&2
 		return 1
 	fi
-	mv "$path.partial" "$path"
+	make_parent "$dest"
+	mv -T "$partial" "$dest"
 	echo "pulled: $name"
 }
 
 pull() {
 	run=$1 out=$2
 	check_run "$run"
-	mkdir -p "$out"
+	mkdir -p "$out/$state"
+	[[ ! -L $out/$state ]] || die "$out/$state is a symlink"
+	out_real=$(realpath -e "$out")
 	query=$(sign "$run")
 
 	# a run is sealed once SHA256SUMS exists, and only names in it are ever fetched
-	curl -fsS --retry 8 --retry-all-errors --retry-delay 2 -o "$out/$sums.partial" \
+	curl -fsS --retry 8 --retry-all-errors --retry-delay 2 -o "$out/$state/$sums.partial" \
 		"$origin/$prefix$run/$sums?$query" ||
 		die "no $sums for run $run: it is not sealed yet, or the run name is wrong"
-	if [[ -n ${STAGE_SUMS_SHA256:-} &&
-		$(sha256sum "$out/$sums.partial" | cut -d ' ' -f 1) != "$STAGE_SUMS_SHA256" ]]; then
+	if [[ -n ${STAGE_SUMS_SHA256:-} && $(hash_of "$out/$state/$sums.partial") != "$STAGE_SUMS_SHA256" ]]; then
 		die "$sums does not match STAGE_SUMS_SHA256"
 	fi
-	mv "$out/$sums.partial" "$out/$sums"
+	mv -T "$out/$state/$sums.partial" "$out/$state/$sums"
 
-	# the bucket's contents are not trusted to name safe paths
-	local line name
+	local line hash name has_assemble=no line_number=0
+	declare -A names=() lines=()
 	while IFS= read -r line; do
-		[[ $line =~ ^[0-9a-f]{64}\ \ ([A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*)$ ]] || die "bad $sums line: $line"
-		name=${BASH_REMATCH[1]}
-		[[ /$name/ != */./* && /$name/ != */../* ]] || die "bad $sums name: $name"
-	done <"$out/$sums"
+		line_number=$((line_number + 1))
+		[[ $line =~ ^([0-9a-f]{64})\ \ (.+)$ ]] || die "bad $sums line: $line"
+		hash=${BASH_REMATCH[1]} name=${BASH_REMATCH[2]}
+		if ! valid_name "$name" || [[ $name == "$sums" ]]; then
+			die "bad $sums name: $name"
+		fi
+		[[ -z ${names[$name]:-} ]] || die "$name is listed twice in $sums"
+		names[$name]=$hash
+		lines[$name]=$line_number
+		[[ $name == "$assemble" ]] && has_assemble=yes
+	done <"$out/$state/$sums"
 
-	export -f fetch
-	export out run query origin prefix
-	# shellcheck disable=SC2016 # expanded by the inner bash, from xargs' arguments
-	awk '{ print $1, $2 }' "$out/$sums" |
-		xargs -P "$jobs" -n 2 bash -c 'fetch "$2" "$1"' _ ||
+	# ASSEMBLE counts only when this run's SHA256SUMS lists it, and is checked against it
+	declare -A wholes=() joined=()
+	local whole base parts
+	if [[ $has_assemble == yes ]]; then
+		fetch "${lines[$assemble]}" "${names[$assemble]}" "$assemble" "$out/$state/$assemble" >/dev/null
+		while read -r whole base parts; do
+			if ! [[ $whole =~ ^[0-9a-f]{64}$ && $parts =~ ^[1-9][0-9]{0,3}$ ]] || ! valid_name "$base"; then
+				die "bad $assemble line: $whole $base $parts"
+			fi
+			[[ -z ${names[$base]:-} && -z ${wholes[$base]:-} ]] || die "$base is both a file and a joined file"
+			wholes[$base]="$whole $parts"
+			# a joined file that still checks out needs none of its parts
+			if [[ -f $out/$base && $(hash_of "$out/$base") == "$whole" ]]; then
+				joined[$base]=yes
+			fi
+		done <"$out/$state/$assemble"
+	fi
+
+	# a name may not also be a directory of another, or one would land inside the other
+	local path
+	for path in "${!names[@]}" "${!wholes[@]}"; do
+		while [[ $path == */* ]]; do
+			path=${path%/*}
+			[[ -z ${names[$path]:-} && -z ${wholes[$path]:-} ]] || die "$path is both a file and a directory"
+		done
+	done
+
+	export -f fetch hash_of make_parent die
+	export out out_real run query origin prefix state
+	# shellcheck disable=SC2016 # xargs' arguments are expanded by the inner bash
+	for name in "${!names[@]}"; do
+		[[ $name == "$assemble" ]] && continue
+		if [[ $name =~ ^(.+)\.part-[0-9]{4}$ && -n ${joined[${BASH_REMATCH[1]}]:-} ]]; then
+			continue
+		fi
+		printf '%s %s %s\n' "${lines[$name]}" "${names[$name]}" "$name"
+	done |
+		xargs -P "$jobs" -n 3 bash -c 'fetch "$1" "$2" "$3" "$out/$3"' _ ||
 		die "some downloads failed; rerun to resume them"
 
-	if [[ -f $out/$assemble ]]; then
-		local whole base parts index path
-		while read -r whole base parts; do
-			[[ $whole =~ ^[0-9a-f]{64}$ && $base =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ &&
-				/$base/ != */./* && /$base/ != */../* && $parts =~ ^[1-9][0-9]{0,3}$ ]] ||
-				die "bad $assemble line: $whole $base $parts"
-			path=$out/$base
-			[[ -f $path ]] && continue
-			: >"$path.partial"
-			for ((index = 0; index < parts; index++)); do
-				cat "$(printf '%s.part-%04d' "$path" "$index")" >>"$path.partial"
-			done
-			[[ $(sha256sum "$path.partial" | cut -d ' ' -f 1) == "$whole" ]] ||
-				die "$base does not match its sha256 once joined"
-			mv "$path.partial" "$path"
-			for ((index = 0; index < parts; index++)); do
-				rm -f "$(printf '%s.part-%04d' "$path" "$index")"
-			done
-			echo "joined: $base"
-		done <"$out/$assemble"
-	fi
+	local index_part partial
+	for base in "${!wholes[@]}"; do
+		[[ -n ${joined[$base]:-} ]] && continue
+		read -r whole parts <<<"${wholes[$base]}"
+		partial=$out/$state/join.partial
+		: >"$partial"
+		for ((index_part = 0; index_part < parts; index_part++)); do
+			name=$(printf '%s.part-%04d' "$base" "$index_part")
+			[[ -n ${names[$name]:-} ]] || die "$base lacks $name in $sums"
+			cat "$out/$name" >>"$partial"
+		done
+		[[ $(hash_of "$partial") == "$whole" ]] || die "$base does not match its sha256 once joined"
+		rm -f "$out/$base"
+		make_parent "$out/$base"
+		mv -T "$partial" "$out/$base"
+		for ((index_part = 0; index_part < parts; index_part++)); do
+			rm -f "$(printf '%s.part-%04d' "$out/$base" "$index_part")"
+		done
+		echo "joined: $base"
+	done
 
 	echo "run $run pulled to $out"
 }

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Stages a run with stage.sh into a fake S3 (an `aws` stand-in over a directory), pulls it with
-# pull.sh from a local HTTP server over that directory, and checks the files, the split and
-# join, the rerun paths, the refusal of tampered objects and the URL signature. Needs bash,
-# python3, openssl and curl; touches no AWS account
+# Mints a run's credentials with mint.sh against a fake STS, stages the run with stage.sh into
+# a fake S3 (an `aws` stand-in over a directory), pulls it with pull.sh from a local HTTP server
+# over that directory, and checks the round trip, restaging, reruns, refusals and the URL
+# signature. Needs bash, python3, openssl and curl; touches no AWS account
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -21,19 +21,28 @@ fail() {
 
 mkdir -p "$work/bin" "$work/s3/bucket" "$work/meta" "$work/src/sub"
 
-# the subset of AWS CLI v2 stage.sh calls, over $FAKE_S3/<bucket>/<key> with metadata beside it
+# the subset of AWS CLI v2 the scripts call, over $FAKE_S3/<bucket>/<key> with metadata beside
+# it; a call without the minted session token is refused, as S3 would refuse it
 cat >"$work/bin/aws" <<'FAKE'
 #!/usr/bin/env bash
 set -euo pipefail
 args=()
+policy=
 while (($#)); do
 	case $1 in
-	--region | --endpoint-url | --expected-size | --output) shift 2 ;;
-	--no-sign-request | --only-show-errors) shift ;;
+	--policy) policy=$2; shift 2 ;;
+	--region | --endpoint-url | --expected-size | --output | --name | --duration-seconds | --query) shift 2 ;;
+	--only-show-errors) shift ;;
 	*) args+=("$1"); shift ;;
 	esac
 done
 set -- "${args[@]}"
+if [[ "$1 $2" == "sts get-federation-token" ]]; then
+	printf '%s' "$policy" >"$FAKE_META/session-policy.json"
+	printf 'ASIAFAKE\tfake-secret\tfake-token\t2026-12-01T06:00:00Z\n'
+	exit 0
+fi
+[[ ${AWS_SESSION_TOKEN:-} == fake-token ]] || { echo "AccessDenied" >&2; exit 254; }
 case "$1 $2" in
 "s3 cp")
 	src=$3 dest=${4#s3://} metadata=
@@ -43,45 +52,102 @@ case "$1 $2" in
 	tr ',' '\n' <<<"$metadata" >"$FAKE_META/$dest"
 	;;
 "s3api head-object")
-	object=$4/$6 field=${8#Metadata.}
-	field=${field//\"/}
+	object=$4/$6
 	[[ -f $FAKE_S3/$object ]] || { echo "Not Found" >&2; exit 254; }
+	field=$(sed -n 's/.*Metadata\.\"\([^"]*\)\".*/\1/p' <<<"$FAKE_QUERY")
 	value=$(sed -n "s/^$field=//p" "$FAKE_META/$object")
 	echo "${value:-None}"
 	;;
 "s3api list-objects-v2")
-	keys=$(cd "$FAKE_S3/$4" && find "${6%/}" -type f 2>/dev/null | LC_ALL=C sort | paste -sd '\t')
+	keys=$(cd "$FAKE_S3/$4" && find . -type f -path "./$6*" 2>/dev/null | sed 's|^\./||' | LC_ALL=C sort | paste -sd '\t')
 	echo "${keys:-None}"
+	;;
+"s3api delete-object")
+	rm -f "$FAKE_S3/$4/$6" "$FAKE_META/$4/$6"
 	;;
 *) echo "fake aws: unsupported: $*" >&2; exit 2 ;;
 esac
 FAKE
-chmod +x "$work/bin/aws"
+# head-object's query names the metadata field; the fake reads it from the raw arguments
+cat >"$work/bin/aws-wrapper" <<'WRAP'
+#!/usr/bin/env bash
+query=
+prev=
+for arg in "$@"; do
+	[[ $prev == --query ]] && query=$arg
+	prev=$arg
+done
+FAKE_QUERY=$query exec "$(dirname "$0")/aws-fake" "$@"
+WRAP
+mv "$work/bin/aws" "$work/bin/aws-fake"
+mv "$work/bin/aws-wrapper" "$work/bin/aws"
+chmod +x "$work/bin/aws" "$work/bin/aws-fake"
 export PATH=$work/bin:$PATH FAKE_S3=$work/s3 FAKE_META=$work/meta
-export STAGE_BUCKET=bucket STAGE_PART_BYTES=1000
+
+# mint: the session policy reaches one run's prefix, through the endpoint only
+export STAGE_BUCKET=bucket STAGE_REGION=us-east-1 STAGE_PREFIX=staging/ STAGE_VPC_ENDPOINT=vpce-0123456789abcdef0
+"$here/mint.sh" run-1 "$work/run-1.env" 2>/dev/null
+[[ $(stat -c %a "$work/run-1.env") == 600 ]] || fail "the env file should be mode 600"
+if ! grep -qx 'STAGE_RUN=run-1' "$work/run-1.env" || ! grep -qx 'AWS_SESSION_TOKEN=fake-token' "$work/run-1.env"; then
+	fail "the env file should carry the run and its session token"
+fi
+python3 -I - "$work/meta/session-policy.json" <<'PY' || fail "the session policy should be scoped to the run and the endpoint"
+import json, sys
+policy = json.load(open(sys.argv[1]))
+objects, listing = policy["Statement"]
+assert objects["Resource"] == "arn:aws:s3:::bucket/staging/run-1/*", objects
+assert "s3:DeleteBucket" not in objects["Action"] and "s3:*" not in objects["Action"], objects
+assert objects["Condition"]["StringEquals"]["aws:SourceVpce"] == "vpce-0123456789abcdef0", objects
+assert listing["Resource"] == "arn:aws:s3:::bucket", listing
+assert listing["Condition"]["StringLike"]["s3:prefix"] == "staging/run-1/*", listing
+assert listing["Condition"]["StringEquals"]["aws:SourceVpce"] == "vpce-0123456789abcdef0", listing
+PY
+! "$here/mint.sh" '../run' "$work/bad.env" 2>/dev/null || fail "mint should refuse a run name with a slash"
+
+set -a
+# shellcheck source=/dev/null
+. "$work/run-1.env"
+set +a
+export STAGE_PART_BYTES=1000000
 
 head -c 700 /dev/urandom >"$work/src/a.bin"
 head -c 300 /dev/urandom >"$work/src/sub/b.bin"
-head -c 2500 /dev/urandom >"$work/src/big.bin"
+head -c 2500000 /dev/urandom >"$work/src/big.bin"
+head -c 1500000 /dev/urandom >"$work/src/c.bin"
 
 stage=$here/stage.sh
-"$stage" put run-1 "$work/src/a.bin" >/dev/null
-"$stage" put run-1 "$work/src/sub/b.bin" sub/b.bin >/dev/null
-"$stage" put run-1 "$work/src/big.bin" >/dev/null
-[[ -f $work/s3/bucket/staging/run-1/big.bin.part-0002 && ! -e $work/s3/bucket/staging/run-1/big.bin.part-0003 ]] ||
-	fail "a 2500 byte file with 1000 byte parts should stage as three parts"
-[[ $("$stage" put run-1 "$work/src/a.bin") == "already staged: staging/run-1/a.bin" ]] ||
+staged=$work/s3/bucket/staging/run-1
+"$stage" put "$work/src/a.bin" >/dev/null
+"$stage" put "$work/src/sub/b.bin" sub/b.bin >/dev/null
+"$stage" put "$work/src/big.bin" >/dev/null
+[[ -f $staged/big.bin.part-0002 && ! -e $staged/big.bin.part-0003 && ! -e $staged/big.bin ]] ||
+	fail "a 2.5 MB file with 1 MB parts should stage as three parts"
+[[ $(stat -c %s "$staged/big.bin.part-0001") -eq 1000000 && $(stat -c %s "$staged/big.bin.part-0002") -eq 500000 ]] ||
+	fail "each part should hold exactly its range"
+[[ $("$stage" put "$work/src/a.bin") == "already staged: staging/run-1/a.bin" ]] ||
 	fail "staging an unchanged file again should skip it"
-"$stage" has run-1 sub/b.bin || fail "has should find a staged name"
-! "$stage" has run-1 missing.bin || fail "has should not find an unstaged name"
-! "$stage" put run-1 "$work/src/a.bin" ../escape 2>/dev/null || fail "a '..' name should be refused"
-! "$stage" put run-1 "$work/src/a.bin" SHA256SUMS 2>/dev/null || fail "the seal's name should be refused"
+"$stage" has sub/b.bin || fail "has should find a staged name"
+"$stage" has big.bin || fail "has should find a file staged as parts"
+! "$stage" has missing.bin || fail "has should not find an unstaged name"
+! "$stage" put "$work/src/a.bin" ../escape 2>/dev/null || fail "a '..' name should be refused"
+! "$stage" put "$work/src/a.bin" SHA256SUMS 2>/dev/null || fail "the seal's name should be refused"
+! AWS_SESSION_TOKEN='' "$stage" put "$work/src/c.bin" 2>/dev/null || fail "a put without the run's credentials should fail"
 
-sums_sha=$("$stage" seal run-1)
-[[ $sums_sha == "$(sha256sum "$work/s3/bucket/staging/run-1/SHA256SUMS" | cut -d ' ' -f 1)" ]] ||
+# restaging: a split file that shrinks drops its extra parts, and one staged whole after being
+# split drops all of them
+"$stage" put "$work/src/c.bin" >/dev/null
+head -c 1500000 /dev/urandom >"$work/src/big.bin"
+"$stage" put "$work/src/big.bin" >/dev/null
+[[ -f $staged/big.bin.part-0001 && ! -e $staged/big.bin.part-0002 ]] || fail "a shrunk split file should drop its stale part"
+head -c 900 /dev/urandom >"$work/src/c.bin"
+"$stage" put "$work/src/c.bin" >/dev/null
+[[ -f $staged/c.bin && ! -e $staged/c.bin.part-0000 ]] || fail "a file staged whole should drop its old parts"
+
+sums_sha=$("$stage" seal)
+[[ $sums_sha == "$(sha256sum "$staged/SHA256SUMS" | cut -d ' ' -f 1)" ]] ||
 	fail "seal should print the sha256 of the SHA256SUMS it staged"
-[[ $(wc -l <"$work/s3/bucket/staging/run-1/SHA256SUMS") -eq 6 ]] ||
-	fail "SHA256SUMS should list a.bin, sub/b.bin, three parts and ASSEMBLE"
+[[ $(wc -l <"$staged/SHA256SUMS") -eq 6 ]] ||
+	fail "SHA256SUMS should list a.bin, sub/b.bin, c.bin, two parts and ASSEMBLE"
 
 port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 python3 -I -m http.server "$port" --bind 127.0.0.1 --directory "$work/s3/bucket" >/dev/null 2>&1 &
@@ -93,22 +159,46 @@ openssl rsa -pubout -in "$work/signer.key" -out "$work/signer.pub.pem" 2>/dev/nu
 export STAGE_DOMAIN=d111111abcdef8.cloudfront.net STAGE_KEY_PAIR_ID=K2JCJMDEHXQW5F
 export STAGE_PRIVATE_KEY=$work/signer.key STAGE_ORIGIN=http://127.0.0.1:$port
 pull=$here/pull.sh
+out=$work/out
 
-STAGE_SUMS_SHA256=$sums_sha "$pull" run-1 "$work/out" >/dev/null
-for name in a.bin sub/b.bin big.bin; do
-	cmp -s "$work/src/$name" "$work/out/$name" || fail "$name should arrive byte for byte"
-done
-[[ ! -e $work/out/big.bin.part-0000 ]] || fail "parts should be removed once joined"
-STAGE_SUMS_SHA256=$sums_sha "$pull" run-1 "$work/out" >/dev/null || fail "a rerun should succeed"
-[[ ! -e $work/out/big.bin.part-0000 ]] || fail "a rerun should not fetch a joined file's parts again"
+same() {
+	for name in a.bin sub/b.bin big.bin c.bin; do
+		cmp -s "$work/src/$name" "$out/$name" || fail "$name should arrive byte for byte ($1)"
+	done
+}
+
+STAGE_SUMS_SHA256=$sums_sha "$pull" run-1 "$out" >/dev/null
+same "first pull"
+[[ ! -e $out/big.bin.part-0000 && ! -e $out/ASSEMBLE && ! -e $out/SHA256SUMS ]] ||
+	fail "only the run's files should be left in the output"
+
+# reruns check what is already there: a damaged file and a damaged joined file come back
+printf 'x' >>"$out/a.bin"
+printf 'x' >>"$out/big.bin"
+STAGE_SUMS_SHA256=$sums_sha "$pull" run-1 "$out" >/dev/null 2>&1 || fail "a rerun should repair damaged files"
+same "rerun over damaged files"
+[[ ! -e $out/big.bin.part-0000 ]] || fail "a rerun should remove the parts it joined"
 
 ! STAGE_SUMS_SHA256=$(printf '0%.0s' {1..64}) "$pull" run-1 "$work/wrong-sums" 2>/dev/null ||
 	fail "a SHA256SUMS other than the sealed one should be refused"
-printf 'tampered' >>"$work/s3/bucket/staging/run-1/sub/b.bin"
+! "$pull" run-2 "$work/unsealed" 2>/dev/null || fail "a run without SHA256SUMS should be refused"
+
+# a name that is also another's directory is refused before anything lands
+nested=$work/s3/bucket/staging/run-3
+mkdir -p "$nested/x"
+printf 'file' >"$nested/x"/y
+printf 'other' >"$work/x-file"
+{
+	printf '%s  x\n' "$(sha256sum "$work/x-file" | cut -d ' ' -f 1)"
+	printf '%s  x/y\n' "$(sha256sum "$nested/x/y" | cut -d ' ' -f 1)"
+} >"$nested/SHA256SUMS"
+! "$pull" run-3 "$work/nested" 2>/dev/null || fail "a name that is also a directory should be refused"
+[[ ! -e $work/nested/x ]] || fail "nothing should land when names collide"
+
+printf 'tampered' >>"$staged/sub/b.bin"
 ! "$pull" run-1 "$work/tampered" >/dev/null 2>&1 || fail "a changed object should be refused"
 [[ ! -e $work/tampered/sub/b.bin && -f $work/tampered/a.bin ]] ||
 	fail "only the changed object should be missing after a refused pull"
-! "$pull" run-2 "$work/unsealed" 2>/dev/null || fail "a run without SHA256SUMS should be refused"
 
 # the signature must verify against the public key over the exact policy it carries
 query=$("$pull" sign run-1)
