@@ -23,6 +23,9 @@ export interface Instance {
   userData: string;
   rootDevice: string;
   rootVolumeGib: number;
+  // null when the override leaves gp3's baseline to EC2
+  rootIops: number | null;
+  rootThroughputMibps: number | null;
   rootEncrypted: boolean;
   httpTokens: string;
   spotType: string;
@@ -80,6 +83,8 @@ export class FakeEc2 {
       userData: "",
       rootDevice: "/dev/sda1",
       rootVolumeGib: 8,
+      rootIops: null,
+      rootThroughputMibps: null,
       rootEncrypted: true,
       httpTokens: "required",
       spotType: "one-time",
@@ -241,6 +246,8 @@ export class FakeEc2 {
         userData: atob(params.get(`${template}.LaunchTemplateSpecificationUserData`) ?? ""),
         rootDevice: params.get(`${device}.DeviceName`) ?? "",
         rootVolumeGib: Number(params.get(`${device}.Ebs.VolumeSize`)),
+        rootIops: optionalNumber(params.get(`${device}.Ebs.Iops`)),
+        rootThroughputMibps: optionalNumber(params.get(`${device}.Ebs.Throughput`)),
         rootEncrypted: params.get(`${device}.Ebs.Encrypted`) === "true",
         httpTokens: params.get(`${override}.MetadataOptions.HttpTokens`) ?? "optional",
         // an instant fleet's Spot request is always one-time
@@ -396,6 +403,10 @@ function invalidFleet(params: URLSearchParams, pools: Pool[]): string | undefine
 }
 
 // the tags of one TagSpecification resource type
+function optionalNumber(value: string | null): number | null {
+  return value === null ? null : Number(value);
+}
+
 function taggedAs(params: URLSearchParams, resourceType: string): Tag[] {
   for (let index = 1; params.has(`TagSpecification.${index}.ResourceType`); index += 1) {
     if (params.get(`TagSpecification.${index}.ResourceType`) === resourceType) {

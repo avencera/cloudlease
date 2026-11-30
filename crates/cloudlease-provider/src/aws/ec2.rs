@@ -548,6 +548,173 @@ pub struct LaunchTemplate {
     pub version: NonZeroU32,
 }
 
+/// The IOPS a gp3 volume gets when it provisions none, and the fewest it may provision
+pub const GP3_BASELINE_IOPS: u32 = 3_000;
+/// The most IOPS a gp3 volume may provision
+pub const GP3_MAX_IOPS: u32 = 80_000;
+/// The most IOPS a gp3 volume may provision per GiB of its size
+pub const GP3_MAX_IOPS_PER_GIB: u32 = 500;
+/// The throughput a gp3 volume gets when it provisions none, and the least it may provision,
+/// in MiB/s
+pub const GP3_BASELINE_THROUGHPUT_MIBPS: u32 = 125;
+/// The most throughput a gp3 volume may provision, in MiB/s
+pub const GP3_MAX_THROUGHPUT_MIBPS: u32 = 2_000;
+/// The provisioned IOPS each MiB/s of gp3 throughput needs, since EC2 allows at most
+/// 0.25 MiB/s per IOPS
+pub const GP3_IOPS_PER_MIBPS: u32 = 4;
+
+/// Why EC2 would refuse a gp3 volume's size and performance
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum Gp3Error {
+    /// The IOPS are outside gp3's range
+    #[error(
+        "gp3 IOPS must be from {GP3_BASELINE_IOPS} through {GP3_MAX_IOPS}, not {0}",
+        GP3_BASELINE_IOPS = GP3_BASELINE_IOPS,
+        GP3_MAX_IOPS = GP3_MAX_IOPS
+    )]
+    IopsOutOfRange(u32),
+    /// The throughput is outside gp3's range
+    #[error(
+        "gp3 throughput must be from {GP3_BASELINE_THROUGHPUT_MIBPS} through \
+         {GP3_MAX_THROUGHPUT_MIBPS} MiB/s, not {0}",
+        GP3_BASELINE_THROUGHPUT_MIBPS = GP3_BASELINE_THROUGHPUT_MIBPS,
+        GP3_MAX_THROUGHPUT_MIBPS = GP3_MAX_THROUGHPUT_MIBPS
+    )]
+    ThroughputOutOfRange(u32),
+    /// The throughput is above 0.25 MiB/s per provisioned IOPS
+    #[error(
+        "gp3 throughput of {throughput_mibps} MiB/s needs at least {needed_iops} IOPS, \
+         0.25 MiB/s per IOPS"
+    )]
+    ThroughputAboveIops {
+        /// The throughput asked for
+        throughput_mibps: u32,
+        /// The IOPS it needs
+        needed_iops: u32,
+    },
+    /// The IOPS are above 500 per GiB of the volume's size
+    #[error("a {size_gib} GiB gp3 volume may provision at most {max_iops} IOPS, 500 per GiB")]
+    IopsAboveSize {
+        /// The volume's size
+        size_gib: u16,
+        /// The most IOPS that size allows
+        max_iops: u32,
+    },
+}
+
+/// Provisioned gp3 IOPS and throughput, always set together
+///
+/// Both are sent whenever either is, so a request never leans on EC2's defaults for half of
+/// its performance, and the throughput is checked against the IOPS actually provisioned.
+/// IOPS above 3,000 with throughput left at 125 MiB/s, or the reverse, is still a valid
+/// pair: name the baseline value for the half that does not change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Gp3Performance {
+    iops: u32,
+    throughput_mibps: u32,
+}
+
+impl Gp3Performance {
+    /// Checks that each value is in gp3's range and the throughput is at most 0.25 MiB/s per
+    /// IOPS
+    ///
+    /// # Errors
+    ///
+    /// Returns the first limit the pair breaks.
+    pub const fn new(iops: u32, throughput_mibps: u32) -> Result<Self, Gp3Error> {
+        if iops < GP3_BASELINE_IOPS || iops > GP3_MAX_IOPS {
+            return Err(Gp3Error::IopsOutOfRange(iops));
+        }
+        if throughput_mibps < GP3_BASELINE_THROUGHPUT_MIBPS
+            || throughput_mibps > GP3_MAX_THROUGHPUT_MIBPS
+        {
+            return Err(Gp3Error::ThroughputOutOfRange(throughput_mibps));
+        }
+        // in range, so this cannot overflow
+        let needed_iops = throughput_mibps * GP3_IOPS_PER_MIBPS;
+        if iops < needed_iops {
+            return Err(Gp3Error::ThroughputAboveIops {
+                throughput_mibps,
+                needed_iops,
+            });
+        }
+
+        Ok(Self {
+            iops,
+            throughput_mibps,
+        })
+    }
+
+    /// Returns the provisioned IOPS
+    #[must_use]
+    pub const fn iops(self) -> u32 {
+        self.iops
+    }
+
+    /// Returns the provisioned throughput in MiB/s
+    #[must_use]
+    pub const fn throughput_mibps(self) -> u32 {
+        self.throughput_mibps
+    }
+}
+
+/// An encrypted gp3 root volume deleted with its instance: its size, and its provisioned
+/// performance when it asks for more than gp3's baseline of 3,000 IOPS and 125 MiB/s
+///
+/// gp3 allows up to 65,536 GiB, so every nonzero `u16` size is in range.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Gp3RootVolume {
+    size_gib: NonZeroU16,
+    performance: Option<Gp3Performance>,
+}
+
+impl Gp3RootVolume {
+    /// A volume at gp3's baseline performance, which sends no IOPS or throughput
+    #[must_use]
+    pub const fn baseline(size_gib: NonZeroU16) -> Self {
+        Self {
+            size_gib,
+            performance: None,
+        }
+    }
+
+    /// A volume with provisioned performance, which must be at most 500 IOPS per GiB of
+    /// its size
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Gp3Error::IopsAboveSize`] when the volume is too small for its IOPS.
+    pub fn provisioned(
+        size_gib: NonZeroU16,
+        performance: Gp3Performance,
+    ) -> Result<Self, Gp3Error> {
+        let max_iops = u32::from(size_gib.get()) * GP3_MAX_IOPS_PER_GIB;
+        if performance.iops > max_iops {
+            return Err(Gp3Error::IopsAboveSize {
+                size_gib: size_gib.get(),
+                max_iops,
+            });
+        }
+
+        Ok(Self {
+            size_gib,
+            performance: Some(performance),
+        })
+    }
+
+    /// Returns the size
+    #[must_use]
+    pub const fn size_gib(self) -> NonZeroU16 {
+        self.size_gib
+    }
+
+    /// Returns the provisioned performance, or `None` at gp3's baseline
+    #[must_use]
+    pub const fn performance(self) -> Option<Gp3Performance> {
+        self.performance
+    }
+}
+
 /// One Spot capacity pool: an instance type in one Availability Zone, with the subnet an
 /// instance is launched into there
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -586,8 +753,8 @@ pub struct CreateFleetRequest {
     pub image_id: AmiId,
     /// The AMI's root device name
     pub root_device_name: String,
-    /// The root volume size
-    pub root_volume_gib: NonZeroU16,
+    /// The root volume
+    pub root_volume: Gp3RootVolume,
     /// The most the instance may cost per hour in every pool; `None` caps it at the
     /// On-Demand price
     pub max_price: Option<SpotMaxPrice>,
@@ -1165,9 +1332,22 @@ fn create_fleet_parameters(request: &CreateFleetRequest) -> Vec<(String, String)
             query(&format!("{device}.Ebs.DeleteOnTermination"), "true"),
             query(
                 &format!("{device}.Ebs.VolumeSize"),
-                &request.root_volume_gib.to_string(),
+                &request.root_volume.size_gib().to_string(),
             ),
         ]);
+        // left out at the baseline, so EC2 applies its gp3 defaults
+        if let Some(performance) = request.root_volume.performance() {
+            parameters.extend([
+                query(
+                    &format!("{device}.Ebs.Iops"),
+                    &performance.iops().to_string(),
+                ),
+                query(
+                    &format!("{device}.Ebs.Throughput"),
+                    &performance.throughput_mibps().to_string(),
+                ),
+            ]);
+        }
         if let Some(max_price) = &request.max_price {
             parameters.push(query(&format!("{prefix}.MaxPrice"), max_price.as_str()));
         }
@@ -1207,8 +1387,9 @@ mod tests {
 
     use super::{
         AmiId, AvailabilityZone, AwsSpotInstanceRequestType, AwsTag, CreateFleetRequest,
-        CreateFleetResponse, Ec2, InstanceFilter, InstanceType, LaunchTemplate, LaunchTemplateId,
-        SpotMaxPrice, SpotPool, SubnetId, TcpIngress, UserData,
+        CreateFleetResponse, Ec2, Gp3Error, Gp3Performance, Gp3RootVolume, InstanceFilter,
+        InstanceType, LaunchTemplate, LaunchTemplateId, SpotMaxPrice, SpotPool, SubnetId,
+        TcpIngress, UserData,
     };
     use crate::{
         aws::client::tests::{FakeTransport, block_on, client, ok, status},
@@ -1265,7 +1446,7 @@ mod tests {
             ],
             image_id: AmiId::parse("ami-01234567").unwrap(),
             root_device_name: "/dev/sda1".to_owned(),
-            root_volume_gib: NonZeroU16::new(150).unwrap(),
+            root_volume: Gp3RootVolume::baseline(NonZeroU16::new(150).unwrap()),
             max_price: Some(SpotMaxPrice::parse("0.45").unwrap()),
             user_data: UserData::parse("#!/bin/sh").unwrap(),
             tags: vec![AwsTag::new("clm-managed", "true")],
@@ -1358,6 +1539,9 @@ mod tests {
         ] {
             assert!(body.contains(&expected), "{expected} missing from {body}");
         }
+        // a baseline volume leaves its performance to EC2's gp3 defaults
+        assert!(!body.contains("Ebs.Iops"), "{body}");
+        assert!(!body.contains("Ebs.Throughput"), "{body}");
         // a fleet cannot override the security group or the network interface
         assert!(!body.contains("SecurityGroup"), "{body}");
         assert!(!body.contains("NetworkInterface"), "{body}");
@@ -1377,6 +1561,78 @@ mod tests {
 
         assert_eq!(response, CreateFleetResponse::default());
         assert!(!transport.bodies()[0].contains("MaxPrice"));
+    }
+
+    #[test]
+    fn a_provisioned_root_volume_sends_its_iops_and_throughput_on_every_override() {
+        let transport = FakeTransport::with([ok(b"<CreateFleetResponse/>")]);
+        let client = client(transport.clone());
+        let performance = Gp3Performance::new(16_000, 1_000).unwrap();
+        let size = NonZeroU16::new(1_200).unwrap();
+
+        block_on(client.create_fleet(CreateFleetRequest {
+            root_volume: Gp3RootVolume::provisioned(size, performance).unwrap(),
+            ..fleet_request()
+        }))
+        .unwrap();
+
+        let body = &transport.bodies()[0];
+        for index in [1, 2] {
+            let device = format!("LaunchTemplateConfigs.1.Overrides.{index}.BlockDeviceMapping.1");
+            for expected in [
+                format!("{device}.Ebs.VolumeSize=1200"),
+                format!("{device}.Ebs.Iops=16000"),
+                format!("{device}.Ebs.Throughput=1000"),
+            ] {
+                assert!(body.contains(&expected), "{expected} missing from {body}");
+            }
+        }
+    }
+
+    #[test]
+    fn gp3_performance_is_refused_outside_what_ec2_accepts() {
+        let size = |gib: u16| NonZeroU16::new(gib).unwrap();
+        let volume = |gib: u16, iops: u32, throughput: u32| {
+            Gp3Performance::new(iops, throughput)
+                .and_then(|performance| Gp3RootVolume::provisioned(size(gib), performance))
+        };
+
+        // each limit at its edge
+        assert!(volume(160, 80_000, 2_000).is_ok());
+        assert!(volume(8, 4_000, 1_000).is_ok());
+        assert!(volume(6, 3_000, 125).is_ok());
+        assert_eq!(
+            volume(1_200, 2_999, 125),
+            Err(Gp3Error::IopsOutOfRange(2_999))
+        );
+        assert_eq!(
+            volume(1_200, 80_001, 125),
+            Err(Gp3Error::IopsOutOfRange(80_001))
+        );
+        assert_eq!(
+            volume(1_200, 16_000, 124),
+            Err(Gp3Error::ThroughputOutOfRange(124))
+        );
+        assert_eq!(
+            volume(1_200, 16_000, 2_001),
+            Err(Gp3Error::ThroughputOutOfRange(2_001))
+        );
+        // 1,000 MiB/s needs 4,000 IOPS
+        assert_eq!(
+            volume(1_200, 3_999, 1_000),
+            Err(Gp3Error::ThroughputAboveIops {
+                throughput_mibps: 1_000,
+                needed_iops: 4_000
+            })
+        );
+        // 16,000 IOPS needs 32 GiB
+        assert_eq!(
+            volume(31, 16_000, 1_000),
+            Err(Gp3Error::IopsAboveSize {
+                size_gib: 31,
+                max_iops: 15_500
+            })
+        );
     }
 
     #[test]

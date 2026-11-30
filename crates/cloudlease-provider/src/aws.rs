@@ -21,7 +21,7 @@ pub mod ingress;
 mod signing;
 mod xml;
 
-use std::{collections::BTreeMap, num::NonZeroU16};
+use std::collections::BTreeMap;
 
 use cloudlease_core::{
     ids::{Generation, OwnerId, ResourceId},
@@ -37,9 +37,11 @@ pub use ec2::{
     AwsInstanceType, AwsInstanceVolume, AwsSecurityGroup, AwsSecurityGroupIngress,
     AwsSpotInstanceRequest, AwsSpotInstanceRequestState, AwsSpotInstanceRequestType,
     AwsSpotInterruptionBehavior, AwsSubnet, AwsTag, CreateFleetRequest, CreateFleetResponse, Ec2,
-    FleetError, FleetInstances, FleetOverrides, InstanceFilter, InstanceName, InstanceType,
-    LaunchTemplate, LaunchTemplateId, MAX_USER_DATA_BYTES, NAME_TAG_KEY, SecurityGroupId,
-    SpotMaxPrice, SpotPool, SubnetId, TcpIngress, UserData, is_ambiguous_failure,
+    FleetError, FleetInstances, FleetOverrides, GP3_BASELINE_IOPS, GP3_BASELINE_THROUGHPUT_MIBPS,
+    GP3_IOPS_PER_MIBPS, GP3_MAX_IOPS, GP3_MAX_IOPS_PER_GIB, GP3_MAX_THROUGHPUT_MIBPS, Gp3Error,
+    Gp3Performance, Gp3RootVolume, InstanceFilter, InstanceName, InstanceType, LaunchTemplate,
+    LaunchTemplateId, MAX_USER_DATA_BYTES, NAME_TAG_KEY, SecurityGroupId, SpotMaxPrice, SpotPool,
+    SubnetId, TcpIngress, UserData, is_ambiguous_failure,
 };
 pub use ingress::{AwsIngress, SharedSecurityGroup};
 pub use signing::{AwsCredentials, AwsRegion};
@@ -154,8 +156,8 @@ pub struct AwsInstanceSpec {
     pub image_id: AmiId,
     /// The AMI's root device name, from [`Ec2::describe_image`]
     pub root_device_name: String,
-    /// The root volume size
-    pub root_volume_gib: NonZeroU16,
+    /// The root volume's size and performance
+    pub root_volume: Gp3RootVolume,
     /// The boot user data
     pub user_data: UserData,
     /// The caller's key for this launch, from which its client token is derived
@@ -287,7 +289,7 @@ impl<C: Ec2> Aws<C> {
             pools: spec.pools.as_slice().to_vec(),
             image_id: spec.image_id.clone(),
             root_device_name: spec.root_device_name.clone(),
-            root_volume_gib: spec.root_volume_gib,
+            root_volume: spec.root_volume,
             max_price: spec.max_price.clone(),
             user_data: spec.user_data.clone(),
             tags: tags.clone(),

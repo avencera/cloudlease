@@ -19,9 +19,10 @@ use cloudlease_provider::{
         AwsSecurityGroup, AwsSecurityGroupIngress, AwsSpotInstanceRequest,
         AwsSpotInstanceRequestState, AwsSpotInstanceRequestType, AwsSpotInterruptionBehavior,
         AwsSubnet, AwsTag, CreateFleetRequest, CreateFleetResponse, Ec2, FleetError,
-        FleetInstances, FleetOverrides, IdempotencyKey, InstanceFilter, InstanceName, InstanceType,
-        LaunchPools, LaunchTemplate, LaunchTemplateId, RegionalSpec, SecurityGroupId,
-        SharedSecurityGroup, SpotMaxPrice, SpotPool, SubnetId, TcpIngress, UserData,
+        FleetInstances, FleetOverrides, Gp3RootVolume, IdempotencyKey, InstanceFilter,
+        InstanceName, InstanceType, LaunchPools, LaunchTemplate, LaunchTemplateId, RegionalSpec,
+        SecurityGroupId, SharedSecurityGroup, SpotMaxPrice, SpotPool, SubnetId, TcpIngress,
+        UserData,
     },
     error::{ProviderError, ProviderErrorCode, ProviderResult},
     firewall::{IngressPolicy, SourceCidr},
@@ -485,7 +486,7 @@ fn spec(types: &[&str]) -> AwsInstanceSpec {
         },
         image_id: AmiId::parse("ami-01234567").unwrap(),
         root_device_name: "/dev/sda1".to_owned(),
-        root_volume_gib: NonZeroU16::new(50).unwrap(),
+        root_volume: Gp3RootVolume::baseline(NonZeroU16::new(50).unwrap()),
         user_data: UserData::parse("#cloud-config").unwrap(),
         idempotency_key: IdempotencyKey::parse("op-1").unwrap(),
         max_price: Some(SpotMaxPrice::parse("0.45").unwrap()),
@@ -582,7 +583,7 @@ fn create_offers_every_pool_in_one_fleet_and_repeats_idempotently() {
     assert_eq!(request.launch_template.id.as_str(), "lt-01234567");
     assert_eq!(request.launch_template.version.get(), 4);
     assert_eq!(request.image_id.as_str(), "ami-01234567");
-    assert_eq!(request.root_volume_gib.get(), 50);
+    assert_eq!(request.root_volume.size_gib().get(), 50);
     assert_eq!(
         request.max_price.as_ref().map(SpotMaxPrice::as_str),
         Some("0.45")

@@ -95,6 +95,9 @@ describe("AWS Spot machines in miniflare", () => {
       launchTemplate: "lt-0123456789abcdef0:3",
       rootDevice: "/dev/sda1",
       rootVolumeGib: 150,
+      // a class that provisions no IOPS or throughput leaves gp3's baseline to EC2
+      rootIops: null,
+      rootThroughputMibps: null,
       rootEncrypted: true,
       httpTokens: "required",
       // terminated on interruption, so EC2 never relaunches a machine whose lease ended

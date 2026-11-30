@@ -1371,7 +1371,7 @@ impl Provisioning<'_> {
                 launch_template: class.launch_template.clone(),
                 image_id: class.image_id.clone(),
                 root_device_name: class.root_device_name.clone(),
-                root_volume_gib: class.root_volume_gib,
+                root_volume: class.root_volume,
                 user_data: UserData::parse(user_data.as_str())?,
                 idempotency_key: IdempotencyKey::parse(self.lease.lease_id)?,
                 max_price: Some(class.spot_max_price.clone()),
