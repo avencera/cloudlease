@@ -199,14 +199,18 @@ It signs one custom policy covering `https://<domain>/staging/<run>/*` for 6 hou
 downloads 8 objects at a time (`STAGE_JOBS`), resuming partial ones, moves each into place
 only once its BLAKE3 hash matches, then joins split files and checks them whole. It needs
 `b3sum` (above) as well as `curl` and `openssl`. A failed pull leaves the good files in place;
-rerun it to fetch the rest. `pull.sh sign <run>` prints the signed query string alone, to
-append to `https://<domain>/staging/<run>/<name>?` for `curl` or a browser.
+rerun it to fetch the rest. A rerun hashes the files already in place again, joined ones
+against `ASSEMBLE`, and fetches any that no longer match. `pull.sh sign <run>` prints the signed
+query string alone, to append to `https://<domain>/staging/<run>/<name>?` for `curl` or a
+browser.
 
 ## Tests
 
 `infra/aws-staging/test.sh` (`just test-staging`) stages a run with `stage.sh` into a fake S3,
 pulls it with `pull.sh` from a local HTTP server, and checks the round trip, the BLAKE3
-metadata, manifest and `ASSEMBLE`, the split and join, reruns, refusal of tampered objects, a
-wrong manifest, a wrongly joined file and an unsealed run, that both scripts refuse to run
-without `b3sum`, and that the URL signature verifies with the public key. It needs `b3sum`. It touches no AWS account. What only a live apply can confirm is
-listed under the deploy runbook's staging test.
+metadata, manifest and `ASSEMBLE`, the split and join (with parts of megabytes, so a range read
+that closes its pipe early fails), a symlinked file, a rebuilt split file, reruns, refetching
+local files that changed, refusal of tampered objects, a wrong manifest, a wrongly joined file
+and an unsealed run, that both scripts refuse to run without `b3sum`, and that the URL
+signature verifies with the public key. It needs `b3sum` and touches no AWS account. What only
+a live apply can confirm is listed under the deploy runbook's staging test.

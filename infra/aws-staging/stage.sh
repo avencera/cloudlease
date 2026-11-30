@@ -83,26 +83,42 @@ meta() {
 	[[ $value == None ]] || printf '%s' "$value"
 }
 
+# prints bytes [offset, offset+length) of a file; tail | head would kill tail with SIGPIPE
+# before the end of the file, which pipefail turns into a failure
+read_range() {
+	dd if="$1" iflag=skip_bytes,count_bytes skip="$2" count="$3" bs=8M status=none
+}
+
+# prints a file's size, following a symlink as b3sum and dd do
+file_size() {
+	stat -L -c %s "$1"
+}
+
 # a whole file is hashed in place, where b3sum maps it and uses every core; a range is streamed
 hash_range() {
-	if (($2 == 0 && $3 == $(stat -c %s "$1"))); then
+	if (($2 == 0 && $3 == $(file_size "$1"))); then
 		b3 "$1"
 	else
-		tail -c +$(($2 + 1)) "$1" | head -c "$3" | b3 -
+		read_range "$1" "$2" "$3" | b3 -
 	fi
 }
 
-# uploads bytes [offset, offset+length) of a file unless the object already holds them
+# uploads bytes [offset, offset+length) of a file unless the object already holds them; a part
+# of a split file also names its whole file's hash and part count, and is uploaded again when
+# either differs, since a rebuilt file can share a part's bytes with the one staged before
 upload_range() {
-	local file=$1 offset=$2 length=$3 object=$4 metadata=$5 hash
+	local file=$1 offset=$2 length=$3 object=$4 whole=${5:-} parts=${6:-} hash metadata
 	hash=$(hash_range "$file" "$offset" "$length")
-	if [[ $(meta "$object" blake3) == "$hash" ]]; then
+	metadata=blake3=$hash
+	[[ -z $whole ]] || metadata+=,whole-blake3=$whole,whole-parts=$parts
+	if [[ $(meta "$object" blake3) == "$hash" ]] &&
+		[[ -z $whole || ($(meta "$object" whole-blake3) == "$whole" && $(meta "$object" whole-parts) == "$parts") ]]; then
 		echo "already staged: $object"
 		return
 	fi
-	tail -c +$((offset + 1)) "$file" | head -c "$length" |
+	read_range "$file" "$offset" "$length" |
 		s3 s3 cp - "s3://$bucket/$object" --expected-size "$length" \
-			--metadata "blake3=$hash$metadata" --only-show-errors
+			--metadata "$metadata" --only-show-errors
 	echo "staged: $object"
 }
 
@@ -114,9 +130,9 @@ put() {
 	need_b3sum
 
 	local size
-	size=$(stat -c %s "$file")
+	size=$(file_size "$file")
 	if ((size <= part_bytes)); then
-		upload_range "$file" 0 "$size" "$(key "$run" "$name")" ""
+		upload_range "$file" 0 "$size" "$(key "$run" "$name")"
 		return
 	fi
 
@@ -126,8 +142,7 @@ put() {
 	for ((index = 0; index < parts; index++)); do
 		offset=$((index * part_bytes))
 		upload_range "$file" "$offset" $((size - offset < part_bytes ? size - offset : part_bytes)) \
-			"$(key "$run" "$(printf '%s.part-%04d' "$name" "$index")")" \
-			",whole-blake3=$whole,whole-parts=$parts"
+			"$(key "$run" "$(printf '%s.part-%04d' "$name" "$index")")" "$whole" "$parts"
 	done
 }
 

@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 # Stages a run with stage.sh into a fake S3 (an `aws` stand-in over a directory), pulls it with
 # pull.sh from a local HTTP server over that directory, and checks the files, the split and
-# join, the rerun paths, the refusal of tampered objects, a missing b3sum and the URL
-# signature. Needs bash, python3, openssl, curl and b3sum; touches no AWS account
+# join, the rerun paths, the refusal of tampered objects and stale local files, a missing
+# b3sum and the URL signature. Needs bash, python3, openssl, curl and b3sum; touches no AWS account
 set -euo pipefail
+
+# a caller that ignores SIGPIPE would hide a pipe closed early in stage.sh, which kills the
+# script on a machine
+if [[ -z ${STAGE_TEST_SIGPIPE:-} ]]; then
+	exec env --default-signal=PIPE STAGE_TEST_SIGPIPE=1 "$0" "$@"
+fi
 
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
@@ -61,18 +67,23 @@ esac
 FAKE
 chmod +x "$work/bin/aws"
 export PATH=$work/bin:$PATH FAKE_S3=$work/s3 FAKE_META=$work/meta
-export STAGE_BUCKET=bucket STAGE_PART_BYTES=1000
+# megabytes left after a part, more than a pipe buffers, so reading a range from a stream that
+# ends early would fail
+export STAGE_BUCKET=bucket STAGE_PART_BYTES=4000000
 
 head -c 700 /dev/urandom >"$work/src/a.bin"
 head -c 300 /dev/urandom >"$work/src/sub/b.bin"
-head -c 2500 /dev/urandom >"$work/src/big.bin"
+head -c 10000000 /dev/urandom >"$work/src/big.bin"
+ln -s a.bin "$work/src/link.bin"
 
 stage=$here/stage.sh
 "$stage" put run-1 "$work/src/a.bin" >/dev/null
 "$stage" put run-1 "$work/src/sub/b.bin" sub/b.bin >/dev/null
 "$stage" put run-1 "$work/src/big.bin" >/dev/null
+"$stage" put run-1 "$work/src/link.bin" >/dev/null
 [[ -f $work/s3/bucket/staging/run-1/big.bin.part-0002 && ! -e $work/s3/bucket/staging/run-1/big.bin.part-0003 ]] ||
-	fail "a 2500 byte file with 1000 byte parts should stage as three parts"
+	fail "a 10 MB file with 4 MB parts should stage as three parts"
+cmp -s "$work/src/a.bin" "$work/s3/bucket/staging/run-1/link.bin" || fail "a symlink should stage its target's bytes"
 [[ $("$stage" put run-1 "$work/src/a.bin") == "already staged: staging/run-1/a.bin" ]] ||
 	fail "staging an unchanged file again should skip it"
 "$stage" has run-1 sub/b.bin || fail "has should find a staged name"
@@ -81,17 +92,27 @@ stage=$here/stage.sh
 ! "$stage" put run-1 "$work/src/a.bin" BLAKE3SUMS 2>/dev/null || fail "the seal's name should be refused"
 [[ $(<"$work/meta/bucket/staging/run-1/a.bin") == "blake3=$(b3 "$work/src/a.bin")" ]] ||
 	fail "a staged file should carry its blake3 hash"
-[[ $(<"$work/meta/bucket/staging/run-1/big.bin.part-0001") == "blake3=$(tail -c +1001 "$work/src/big.bin" | head -c 1000 | b3 -)
+[[ $(<"$work/meta/bucket/staging/run-1/big.bin.part-0001") == "blake3=$(dd if="$work/src/big.bin" bs=4000000 skip=1 count=1 status=none | b3 -)
 whole-blake3=$(b3 "$work/src/big.bin")
 whole-parts=3" ]] || fail "a part should carry its own hash, its file's and the part count"
 
 sums_b3=$("$stage" seal run-1)
 [[ $sums_b3 == "$(b3 "$work/s3/bucket/staging/run-1/BLAKE3SUMS")" ]] ||
 	fail "seal should print the blake3 hash of the BLAKE3SUMS it staged"
-[[ $(wc -l <"$work/s3/bucket/staging/run-1/BLAKE3SUMS") -eq 6 ]] ||
-	fail "BLAKE3SUMS should list a.bin, sub/b.bin, three parts and ASSEMBLE"
+[[ $(wc -l <"$work/s3/bucket/staging/run-1/BLAKE3SUMS") -eq 7 ]] ||
+	fail "BLAKE3SUMS should list a.bin, link.bin, sub/b.bin, three parts and ASSEMBLE"
 [[ $(<"$work/s3/bucket/staging/run-1/ASSEMBLE") == "$(b3 "$work/src/big.bin")  big.bin  3" ]] ||
 	fail "ASSEMBLE should hold big.bin's whole blake3 hash and part count"
+
+# a rebuilt file whose first part is unchanged must still restage that part, which names the
+# old whole hash
+cp "$work/src/big.bin" "$work/rebuilt.bin"
+"$stage" put run-5 "$work/rebuilt.bin" big.bin >/dev/null
+printf 'x' | dd of="$work/rebuilt.bin" bs=1 seek=9999999 conv=notrunc status=none
+"$stage" put run-5 "$work/rebuilt.bin" big.bin >/dev/null
+"$stage" seal run-5 >/dev/null || fail "a rebuilt split file should seal"
+[[ $(<"$work/s3/bucket/staging/run-5/ASSEMBLE") == "$(b3 "$work/rebuilt.bin")  big.bin  3" ]] ||
+	fail "a rebuilt split file should assemble to its new hash"
 
 port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 python3 -I -m http.server "$port" --bind 127.0.0.1 --directory "$work/s3/bucket" >/dev/null 2>&1 &
@@ -105,12 +126,19 @@ export STAGE_PRIVATE_KEY=$work/signer.key STAGE_ORIGIN=http://127.0.0.1:$port
 pull=$here/pull.sh
 
 STAGE_SUMS_BLAKE3=$sums_b3 "$pull" run-1 "$work/out" >/dev/null
-for name in a.bin sub/b.bin big.bin; do
-	cmp -s "$work/src/$name" "$work/out/$name" || fail "$name should arrive byte for byte"
-done
+check_out() {
+	for name in a.bin link.bin sub/b.bin big.bin; do
+		cmp -s "$work/src/$name" "$work/out/$name" || fail "$name should arrive byte for byte $1"
+	done
+}
+check_out ""
 [[ ! -e $work/out/big.bin.part-0000 ]] || fail "parts should be removed once joined"
 STAGE_SUMS_BLAKE3=$sums_b3 "$pull" run-1 "$work/out" >/dev/null || fail "a rerun should succeed"
 [[ ! -e $work/out/big.bin.part-0000 ]] || fail "a rerun should not fetch a joined file's parts again"
+printf 'stale' >>"$work/out/a.bin"
+printf 'x' | dd of="$work/out/big.bin" bs=1 seek=10 conv=notrunc status=none
+STAGE_SUMS_BLAKE3=$sums_b3 "$pull" run-1 "$work/out" >/dev/null 2>&1 || fail "a rerun over changed files should succeed"
+check_out "after a rerun over changed local files"
 
 ! STAGE_SUMS_BLAKE3=$(printf '0%.0s' {1..64}) "$pull" run-1 "$work/wrong-sums" 2>/dev/null ||
 	fail "a BLAKE3SUMS other than the sealed one should be refused"

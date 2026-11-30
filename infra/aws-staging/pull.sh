@@ -65,11 +65,15 @@ b3() {
 }
 
 # downloads one object to <path>.partial, resuming a partial one, and moves it into place only
-# once its BLAKE3 hash matches
+# once its BLAKE3 hash matches; a file already in place is kept only while it still matches
 fetch() {
 	local name=$1 expected=$2 path=$out/$1
-	[[ -f $path ]] && return
-	# a joined file's parts are deleted once it checks out
+	if [[ -f $path ]]; then
+		[[ $(b3 "$path") == "$expected" ]] && return
+		rm -f "$path"
+		echo "pull.sh: $name was in place but did not match its blake3 hash; fetching it again" >&2
+	fi
+	# a joined file's parts are deleted once it checks out, and pull checked it again
 	[[ $name =~ ^(.+)\.part-[0-9]{4}$ && -f $out/${BASH_REMATCH[1]} ]] && return
 	mkdir -p "$(dirname "$path")"
 	curl -fsS --retry 8 --retry-all-errors --retry-delay 2 -C - -o "$path.partial" \
@@ -110,17 +114,32 @@ pull() {
 
 	export -f fetch b3
 	export out run query origin prefix
+
+	# ASSEMBLE comes first, so a file joined by an earlier pull is checked before its parts are
+	# skipped
+	local assemble_hash whole base parts index path
+	assemble_hash=$(awk -v name="$assemble" '$2 == name { print $1 }' "$out/$sums")
+	if [[ -n $assemble_hash ]]; then
+		fetch "$assemble" "$assemble_hash" || die "rerun to fetch $assemble again"
+		while read -r whole base parts; do
+			[[ $whole =~ ^[0-9a-f]{64}$ && $base =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ &&
+				/$base/ != */./* && /$base/ != */../* && $parts =~ ^[1-9][0-9]{0,3}$ ]] ||
+				die "bad $assemble line: $whole $base $parts"
+			path=$out/$base
+			if [[ -f $path && $(b3 "$path") != "$whole" ]]; then
+				rm -f "$path"
+				echo "pull.sh: $base was in place but did not match its blake3 hash; joining it again" >&2
+			fi
+		done <"$out/$assemble"
+	fi
+
 	# shellcheck disable=SC2016 # expanded by the inner bash, from xargs' arguments
 	awk '{ print $1, $2 }' "$out/$sums" |
 		xargs -P "$jobs" -n 2 bash -c 'fetch "$2" "$1"' _ ||
 		die "some downloads failed; rerun to resume them"
 
-	if [[ -f $out/$assemble ]]; then
-		local whole base parts index path
+	if [[ -n $assemble_hash ]]; then
 		while read -r whole base parts; do
-			[[ $whole =~ ^[0-9a-f]{64}$ && $base =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ &&
-				/$base/ != */./* && /$base/ != */../* && $parts =~ ^[1-9][0-9]{0,3}$ ]] ||
-				die "bad $assemble line: $whole $base $parts"
 			path=$out/$base
 			[[ -f $path ]] && continue
 			: >"$path.partial"
