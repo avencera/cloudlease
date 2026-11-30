@@ -122,9 +122,85 @@
           // address, rounded up
           "price_per_hour_usd": "0.48",
           "max_hours": 1
+        },
+        // a 192 vCPU builder whose scratch is its EBS root: a build writes 500 to 800 GB in
+        // 30 to 45 minutes, which gp3's baseline 3,000 IOPS and 125 MiB/s cannot keep up
+        // with, so the root provisions 16,000 IOPS and 1,000 MiB/s (at most 0.25 MiB/s per
+        // IOPS) on 1,200 GiB. The Spot max price is a placeholder: check both types with
+        // `aws ec2 describe-spot-price-history` on the day before a run. One machine costs
+        // more than HOURLY_SPEND_CAP_CENTS (96) and run_spend_cap_usd ($1) allow, so the
+        // Worker answers spend_cap_reached until both are raised for a real run, and
+        // infra/aws-machines must allow the types in allowed_instance_type_patterns, the size
+        // in max_root_volume_gib, and the IOPS and throughput
+        "aws-c8a-48xl": {
+          "provider": "aws",
+          "region": "us-east-1",
+          "instance_types": ["c8a.48xlarge", "c7a.48xlarge"],
+          "zones": [
+            { "zone": "us-east-1f", "subnet_id": "subnet-014c36450d3136b24" },
+            { "zone": "us-east-1b", "subnet_id": "subnet-02b6fa6fd5f8cd1f8" },
+            { "zone": "us-east-1d", "subnet_id": "subnet-0b26c15634470738c" }
+          ],
+          // Canonical's Ubuntu 24.04 amd64 gp3 image, pinned in infra/aws-machines
+          "image_id": "ami-0a951420c495183dc",
+          "root_device_name": "/dev/sda1",
+          "root_volume_gib": 1200,
+          "root_volume_iops": 16000,
+          "root_volume_throughput_mibps": 1000,
+          "launch_template_id": "lt-010f6147c2e816163",
+          "launch_template_version": 1,
+          "spot_max_price_usd": "5.00",
+          // the max price plus about $0.274 an hour, rounded up: $0.1315 for 1,200 GiB of gp3
+          // at $0.08 per GiB-month, $0.0890 for the 13,000 IOPS above 3,000 at $0.005 per
+          // IOPS-month, $0.0479 for the 875 MiB/s above 125 at $0.04 per MiB/s-month (730
+          // hours a month), and $0.005 for the public IPv4 address
+          "price_per_hour_usd": "5.28",
+          "max_hours": 2
+        },
+        // a 128 vCPU builder whose scratch is its local NVMe instance store, which a boot
+        // helper from infra/aws-machines stripes into /scratch, so the EBS root stays a small
+        // baseline gp3 volume; each type carries NVMe disks. The Spot max price is a
+        // placeholder: check every type with `aws ec2 describe-spot-price-history` on the day
+        // before a run. One machine costs more than HOURLY_SPEND_CAP_CENTS (96) and
+        // run_spend_cap_usd ($1) allow, so the Worker answers spend_cap_reached until both
+        // are raised for a real run, and infra/aws-machines must allow the types in
+        // allowed_instance_type_patterns
+        "aws-c6id-32xl": {
+          "provider": "aws",
+          "region": "us-east-1",
+          "instance_types": ["c6id.32xlarge", "m6id.32xlarge", "c6id.24xlarge"],
+          "zones": [
+            { "zone": "us-east-1f", "subnet_id": "subnet-014c36450d3136b24" },
+            { "zone": "us-east-1b", "subnet_id": "subnet-02b6fa6fd5f8cd1f8" },
+            { "zone": "us-east-1d", "subnet_id": "subnet-0b26c15634470738c" }
+          ],
+          // Canonical's Ubuntu 24.04 amd64 gp3 image, pinned in infra/aws-machines
+          "image_id": "ami-0a951420c495183dc",
+          "root_device_name": "/dev/sda1",
+          "root_volume_gib": 40,
+          "launch_template_id": "lt-010f6147c2e816163",
+          "launch_template_version": 1,
+          "spot_max_price_usd": "3.00",
+          // the max price plus about $0.0094 an hour, rounded up: $0.0044 for 40 GiB of gp3
+          // at $0.08 per GiB-month (730 hours a month) and $0.005 for the public IPv4 address;
+          // the instance store is in the instance price
+          "price_per_hour_usd": "3.01",
+          "max_hours": 2
         }
       },
-      "apps": { "homebased": { "classes": ["do-s1-1g", "pnap-s2-large", "pnap-s2-small", "lat-m4-medium", "aws-c8a-4xl"] } }
+      "apps": {
+        "homebased": {
+          "classes": [
+            "do-s1-1g",
+            "pnap-s2-large",
+            "pnap-s2-small",
+            "lat-m4-medium",
+            "aws-c8a-4xl",
+            "aws-c8a-48xl",
+            "aws-c6id-32xl"
+          ]
+        }
+      }
     }
   }
 }

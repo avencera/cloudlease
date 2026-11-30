@@ -22,8 +22,8 @@ use cloudlease_core::{
 };
 use cloudlease_provider::{
     aws::{
-        AmiId, AvailabilityZone, AwsRegion, InstanceType, LaunchPools, LaunchTemplate,
-        LaunchTemplateId, SpotMaxPrice, SpotPool, SubnetId, UserData,
+        AmiId, AvailabilityZone, AwsRegion, Gp3Error, Gp3Performance, Gp3RootVolume, InstanceType,
+        LaunchPools, LaunchTemplate, LaunchTemplateId, SpotMaxPrice, SpotPool, SubnetId, UserData,
     },
     digitalocean::{BootScript, DropletImage, Slug},
     latitude,
@@ -170,6 +170,10 @@ struct RawAwsClass {
     #[serde(default)]
     root_device_name: Option<String>,
     root_volume_gib: u16,
+    #[serde(default)]
+    root_volume_iops: Option<u32>,
+    #[serde(default)]
+    root_volume_throughput_mibps: Option<u32>,
     launch_template_id: String,
     launch_template_version: u32,
     spot_max_price_usd: String,
@@ -250,8 +254,9 @@ pub struct AwsClass {
     pub image_id: AmiId,
     /// The AMI's root device name
     pub root_device_name: String,
-    /// The gp3 root volume size, deleted with the instance
-    pub root_volume_gib: NonZeroU16,
+    /// The encrypted gp3 root volume, deleted with the instance: its size, and its
+    /// provisioned IOPS and throughput when the class sets them
+    pub root_volume: Gp3RootVolume,
     /// The launch template every launch uses, pinned to one version; it holds the security
     /// group, which a fleet cannot override
     pub launch_template: LaunchTemplate,
@@ -776,6 +781,7 @@ fn aws_class(name: &ClassName, raw: RawAwsClass) -> Result<AwsClass, ConfigError
             "must be a device path such as /dev/sda1",
         ));
     }
+    // gp3 allows up to 65,536 GiB, above any u16, so only the floor needs a check
     let root_volume_gib = NonZeroU16::new(raw.root_volume_gib)
         .filter(|size| size.get() >= MIN_ROOT_VOLUME_GIB)
         .ok_or_else(|| {
@@ -784,13 +790,31 @@ fn aws_class(name: &ClassName, raw: RawAwsClass) -> Result<AwsClass, ConfigError
                 format!("must be at least {MIN_ROOT_VOLUME_GIB}"),
             )
         })?;
+    let root_volume = match (raw.root_volume_iops, raw.root_volume_throughput_mibps) {
+        (None, None) => Gp3RootVolume::baseline(root_volume_gib),
+        (Some(iops), Some(throughput_mibps)) => Gp3Performance::new(iops, throughput_mibps)
+            .and_then(|performance| Gp3RootVolume::provisioned(root_volume_gib, performance))
+            .map_err(|error| ConfigError::invalid(field(gp3_field(error)), error))?,
+        (Some(_), None) => {
+            return Err(ConfigError::invalid(
+                field("root_volume_throughput_mibps"),
+                "must be set with root_volume_iops; 125 is gp3's baseline",
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(ConfigError::invalid(
+                field("root_volume_iops"),
+                "must be set with root_volume_throughput_mibps; 3000 is gp3's baseline",
+            ));
+        }
+    };
 
     Ok(AwsClass {
         region: AwsRegion::parse(raw.region).map_err(invalid("region"))?,
         pools,
         image_id: AmiId::parse(raw.image_id).map_err(invalid("image_id"))?,
         root_device_name,
-        root_volume_gib,
+        root_volume,
         launch_template: LaunchTemplate {
             id: LaunchTemplateId::parse(raw.launch_template_id)
                 .map_err(invalid("launch_template_id"))?,
@@ -802,6 +826,16 @@ fn aws_class(name: &ClassName, raw: RawAwsClass) -> Result<AwsClass, ConfigError
         spot_max_price: SpotMaxPrice::parse(raw.spot_max_price_usd)
             .map_err(invalid("spot_max_price_usd"))?,
     })
+}
+
+/// The class field a gp3 limit is about
+const fn gp3_field(error: Gp3Error) -> &'static str {
+    match error {
+        Gp3Error::IopsOutOfRange(_) | Gp3Error::IopsAboveSize { .. } => "root_volume_iops",
+        Gp3Error::ThroughputOutOfRange(_) | Gp3Error::ThroughputAboveIops { .. } => {
+            "root_volume_throughput_mibps"
+        }
+    }
 }
 
 #[cfg(test)]
@@ -971,6 +1005,60 @@ pub(crate) mod tests {
             config.class_for(&homebased, &ClassName::parse("do-gpu").unwrap()),
             Err(UnknownClass)
         );
+    }
+
+    #[test]
+    fn an_aws_class_may_provision_root_volume_iops_and_throughput_within_gp3_limits() {
+        let homebased = AppName::parse("homebased").unwrap();
+        let spot = ClassName::parse("aws-c8a").unwrap();
+        let parse = |size: u16, iops: Value, throughput: Value| {
+            let mut config = sample();
+            let class = &mut config["classes"]["aws-c8a"];
+            class["root_volume_gib"] = json!(size);
+            class["root_volume_iops"] = iops;
+            class["root_volume_throughput_mibps"] = throughput;
+            MachinesConfig::parse(&config.to_string())
+        };
+        let root_volume = |config: &MachinesConfig| {
+            let ProviderClass::Aws(instance) =
+                &config.class_for(&homebased, &spot).unwrap().provider
+            else {
+                panic!("aws-c8a is an AWS class");
+            };
+            instance.root_volume
+        };
+
+        let scratch = parse(1_200, json!(16_000), json!(1_000)).unwrap();
+        let volume = root_volume(&scratch);
+        assert_eq!(volume.size_gib().get(), 1_200);
+        let performance = volume.performance().unwrap();
+        assert_eq!(performance.iops(), 16_000);
+        assert_eq!(performance.throughput_mibps(), 1_000);
+        // a class that names neither stays at gp3's baseline
+        let baseline = MachinesConfig::parse(&sample().to_string()).unwrap();
+        assert_eq!(root_volume(&baseline).performance(), None);
+
+        let refused_field =
+            |size: u16, iops: Value, throughput: Value| match parse(size, iops, throughput) {
+                Err(ConfigError::Invalid { field, .. }) => field,
+                other => panic!("expected a refused field, got {other:?}"),
+            };
+        let iops = "classes.aws-c8a.root_volume_iops";
+        let throughput = "classes.aws-c8a.root_volume_throughput_mibps";
+        // 16,000 IOPS needs at least 32 GiB at 500 IOPS per GiB
+        assert_eq!(refused_field(31, json!(16_000), json!(1_000)), iops);
+        // 1,000 MiB/s needs at least 4,000 IOPS at 0.25 MiB/s per IOPS
+        assert_eq!(refused_field(1_200, json!(3_999), json!(1_000)), throughput);
+        assert_eq!(refused_field(1_200, json!(2_999), json!(125)), iops);
+        assert_eq!(refused_field(1_200, json!(80_001), json!(2_000)), iops);
+        assert_eq!(refused_field(1_200, json!(16_000), json!(124)), throughput);
+        assert_eq!(
+            refused_field(1_200, json!(16_000), json!(2_001)),
+            throughput
+        );
+        // half a pair would lean on EC2's default for the other half
+        assert_eq!(refused_field(1_200, json!(16_000), Value::Null), throughput);
+        assert_eq!(refused_field(1_200, Value::Null, json!(1_000)), iops);
     }
 
     #[test]

@@ -11,9 +11,10 @@
 //!   counted like phoenixNAP until a live test shows otherwise.
 //! - AWS bills a Linux instance per second with a minimum of 60 seconds, and charges nothing
 //!   for a Spot instance it interrupts in its first hour (EC2 pricing and Spot billing pages,
-//!   as cited in the batch-compute-providers research of 2026-11-24). The root volume and
-//!   public IPv4 address bill separately, so an AWS class's price includes them. Data sent
-//!   out to the internet, about $0.09 per GB, is billed too but not counted here.
+//!   as cited in the batch-compute-providers research of 2026-11-24). The root volume, any
+//!   IOPS and throughput it provisions above gp3's baseline, and the public IPv4 address
+//!   bill separately, so an AWS class's price includes them. Data sent out to the internet,
+//!   about $0.09 per GB, is billed too but not counted here.
 //!
 //! Spend counts from the lease's creation, before the provider create, until its resources
 //! are confirmed gone, so it never undercounts what the provider bills.

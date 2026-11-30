@@ -162,12 +162,21 @@ when absent), a `root_volume_gib` of at least 8, a `launch_template_id` and its
 changes nothing until the class names the new version), and a `spot_max_price_usd` from
 0.001 (EC2's minimum) to its `price_per_hour_usd`.
 
+The root volume is gp3 at its baseline of 3,000 IOPS and 125 MiB/s unless the class sets
+both `root_volume_iops` and `root_volume_throughput_mibps`, as one that uses a large root
+volume as build scratch should. The IOPS are 3,000 to 80,000 and at most 500 per GiB of
+`root_volume_gib`; the throughput is 125 to 2,000 MiB/s and at most a quarter of the IOPS, so
+1,000 MiB/s needs at least 4,000 IOPS. A class sets both or neither: to raise only one, it
+names gp3's baseline for the other. The config is refused when a value breaks a limit, so
+EC2 never sees a volume it would reject.
+
 Each machine is one Spot instance launched by one instant EC2 Fleet (`CreateFleet`) of one
 instance. Every instance type in every zone of the class is one Spot pool, and the fleet
 offers them all as overrides of the launch template, with the `price-capacity-optimized`
 allocation strategy: EC2 picks the cheapest of the pools least likely to be interrupted, so
 the order of `instance_types` and `zones` is no preference. Each override sets the type,
-subnet, zone, AMI, root volume, IMDSv2 and the class's max price; the user data travels with
+subnet, zone, AMI, root volume (with its IOPS and throughput when the class sets them),
+IMDSv2 and the class's max price; the user data travels with
 the launch, so one template version serves every machine. The request is one-time and EC2
 terminates the instance when it needs the capacity back, so an interrupted instance is simply
 gone: EC2 never stops it, keeps its volume or relaunches it. It has IMDSv2, a public IPv4
@@ -193,6 +202,11 @@ and returns its permit at once. When every pool failed otherwise, such as a type
 not offer, or the call itself failed, such as a quota or permission error, the create ends
 with that error. A lost answer is never replayed: the lease's cleanup finds any instance by
 its tags.
+
+For build scratch, a class either offers types with local NVMe instance store (`c6id`, `m6id`,
+`i4i`) and keeps a small root, or provisions a large, fast gp3 root on types without it (`c8a`);
+`infra/aws-machines/scratch.sh` mounts whichever the machine has at `/scratch` from its boot
+commands (`infra/aws-machines/README.md`, "Large scratch").
 
 The launch template's security group should allow no inbound traffic: a machine reaches its
 coordinator outbound. The Worker never changes a security group or a launch template. The
@@ -253,9 +267,13 @@ started billing increment is billed in full:
 - AWS bills a Linux instance per second with a minimum of 60 seconds, and nothing for a Spot
   instance it interrupts in its first hour. The root volume and public IPv4 address bill
   separately, about $0.021 an hour for 150 GiB of gp3 and the address, so an AWS class's
-  price includes them; its `spot_max_price_usd` caps the instance alone. Data sent to the
+  price includes them, along with any IOPS above 3,000 ($0.005 per IOPS-month) and
+  throughput above 125 MiB/s ($0.04 per MiB/s-month) it provisions; its
+  `spot_max_price_usd` caps the instance alone. Data sent to the
   internet, about $0.09 per GB after the account's first 100 GB a month, is billed by AWS
-  but not counted by either cap.
+  but not counted by either cap. `infra/aws-staging` avoids it for large outputs: machines
+  stage them in a same-region S3 bucket and they are pulled through CloudFront, free up to
+  1 TB a month.
 
 - **Per run**: the run's accrued spend is each machine's price times its billed life, from
   create until it was confirmed gone, in whole increments and at least the minimum. On
@@ -332,8 +350,9 @@ are its provider's. Then by `provider`:
   `m4-metal-medium`, `sites` such as `["DAL", "CHI"]` and `ssh_key_ids` the IDs of project
   SSH keys
 - `aws`: `{region, instance_types, zones: [{zone, subnet_id}], image_id, root_device_name?,
-  root_volume_gib, launch_template_id, launch_template_version, spot_max_price_usd}`, such
-  as `instance_types: ["c8a.4xlarge", "c7a.4xlarge"]`; see AWS above
+  root_volume_gib, root_volume_iops?, root_volume_throughput_mibps?, launch_template_id,
+  launch_template_version, spot_max_price_usd}`, such as `instance_types: ["c8a.4xlarge",
+  "c7a.4xlarge"]`, with the IOPS and throughput set together or not at all; see AWS above
 
 `api_base` is the URL machines renew at, written into their `lease.json`. See
 `wrangler.jsonc` for an example.
