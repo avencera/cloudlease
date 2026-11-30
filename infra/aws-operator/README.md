@@ -42,6 +42,10 @@ app's instances. Each also denies everything outside EC2 and KMS outright, becau
 same-account resource policy (an S3 bucket policy, say) that names the user would otherwise grant
 past a boundary's implicit deny.
 
+`infra/aws-staging` needs no change here: machines stage outputs with unsigned requests that
+its bucket policy accepts only through the machines VPC's S3 endpoint, so neither the
+machines user nor any role gains S3, and nothing needs `iam:PassRole`.
+
 KMS is allowed only through EC2 (`kms:ViaService` of `ec2.<region>.amazonaws.com`), on this
 account's keys in the user's regions, and every other KMS call is denied. A launch from an
 encrypted snapshot has EC2 call KMS as the user: rembuild's AMI snapshot is encrypted with the

@@ -22,5 +22,9 @@ test-worker:
     pnpm run test:worker
     pnpm run test:machines
 
+# stage and pull a run through fake S3 and CloudFront with the infra/aws-staging scripts
+test-staging:
+    infra/aws-staging/test.sh
+
 # everything CI runs
-check: fmt clippy test test-worker
+check: fmt clippy test test-worker test-staging

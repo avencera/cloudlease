@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# Pulls a sealed run from the staging distribution into a local directory, checking every
+# file's sha256 and joining split files.
+#
+#   pull.sh <run> <out-dir>   download, check and join the run; safe to rerun after a failure
+#   pull.sh sign <run>        print the signed query string that opens every object of the run
+#
+# Environment: STAGE_DOMAIN (the distribution's domain), STAGE_KEY_PAIR_ID (its public key ID)
+# and STAGE_PRIVATE_KEY (the signer's private key file) are required. Optional:
+# STAGE_SUMS_SHA256, the sha256 that `stage.sh seal` printed, so the run's SHA256SUMS itself is
+# checked too; STAGE_PREFIX (staging/); STAGE_URL_HOURS (6), how long the signature works;
+# STAGE_JOBS (8) parallel downloads.
+#
+# Needs bash, curl, openssl and sha256sum. CloudFront checks the signature, so these pulls
+# count against its always-free 1 TB a month rather than paid S3 egress
+set -euo pipefail
+
+readonly sums=SHA256SUMS
+readonly assemble=ASSEMBLE
+
+die() {
+	echo "pull.sh: $*" >&2
+	exit 1
+}
+
+domain=${STAGE_DOMAIN:?STAGE_DOMAIN is required}
+key_pair_id=${STAGE_KEY_PAIR_ID:?STAGE_KEY_PAIR_ID is required}
+private_key=${STAGE_PRIVATE_KEY:?STAGE_PRIVATE_KEY is required}
+prefix=${STAGE_PREFIX:-staging/}
+hours=${STAGE_URL_HOURS:-6}
+jobs=${STAGE_JOBS:-8}
+# another origin, such as a local mirror in tests; the signature still names STAGE_DOMAIN
+origin=${STAGE_ORIGIN:-https://$domain}
+
+[[ $hours =~ ^[1-9][0-9]*$ && $hours -le 168 ]] || die "STAGE_URL_HOURS must be 1 to 168"
+[[ $jobs =~ ^[1-9][0-9]*$ ]] || die "STAGE_JOBS must be a positive number"
+[[ -r $private_key ]] || die "cannot read $private_key"
+
+check_run() {
+	[[ $1 =~ ^[A-Za-z0-9_-][A-Za-z0-9._-]*$ ]] || die "run must be letters, digits, '.', '_' and '-': $1"
+}
+
+# CloudFront's URL-safe base64
+url_base64() {
+	base64 -w 0 | tr '+=/' '-_~'
+}
+
+# one custom policy covers every object of the run, so a single signature opens them all
+sign() {
+	local run=$1 expires policy
+	expires=$(($(date +%s) + hours * 3600))
+	policy=$(printf '{"Statement":[{"Resource":"https://%s/%s%s/*","Condition":{"DateLessThan":{"AWS:EpochTime":%d}}}]}' \
+		"$domain" "$prefix" "$run" "$expires")
+	printf 'Policy=%s&Signature=%s&Key-Pair-Id=%s&Hash-Algorithm=SHA256' \
+		"$(printf '%s' "$policy" | url_base64)" \
+		"$(printf '%s' "$policy" | openssl dgst -sha256 -sign "$private_key" | url_base64)" \
+		"$key_pair_id"
+}
+
+# downloads one object to <path>.partial, resuming a partial one, and moves it into place only
+# once its sha256 matches
+fetch() {
+	local name=$1 expected=$2 path=$out/$1
+	[[ -f $path ]] && return
+	# a joined file's parts are deleted once it checks out
+	[[ $name =~ ^(.+)\.part-[0-9]{4}$ && -f $out/${BASH_REMATCH[1]} ]] && return
+	mkdir -p "$(dirname "$path")"
+	curl -fsS --retry 8 --retry-all-errors --retry-delay 2 -C - -o "$path.partial" \
+		"$origin/$prefix$run/$name?$query"
+	if [[ $(sha256sum "$path.partial" | cut -d ' ' -f 1) != "$expected" ]]; then
+		rm -f "$path.partial"
+		echo "pull.sh: $name does not match its sha256; it was removed, rerun to fetch it again" >&2
+		return 1
+	fi
+	mv "$path.partial" "$path"
+	echo "pulled: $name"
+}
+
+pull() {
+	run=$1 out=$2
+	check_run "$run"
+	mkdir -p "$out"
+	query=$(sign "$run")
+
+	# a run is sealed once SHA256SUMS exists, and only names in it are ever fetched
+	curl -fsS --retry 8 --retry-all-errors --retry-delay 2 -o "$out/$sums.partial" \
+		"$origin/$prefix$run/$sums?$query" ||
+		die "no $sums for run $run: it is not sealed yet, or the run name is wrong"
+	if [[ -n ${STAGE_SUMS_SHA256:-} &&
+		$(sha256sum "$out/$sums.partial" | cut -d ' ' -f 1) != "$STAGE_SUMS_SHA256" ]]; then
+		die "$sums does not match STAGE_SUMS_SHA256"
+	fi
+	mv "$out/$sums.partial" "$out/$sums"
+
+	# the bucket's contents are not trusted to name safe paths
+	local line name
+	while IFS= read -r line; do
+		[[ $line =~ ^[0-9a-f]{64}\ \ ([A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*)$ ]] || die "bad $sums line: $line"
+		name=${BASH_REMATCH[1]}
+		[[ /$name/ != */./* && /$name/ != */../* ]] || die "bad $sums name: $name"
+	done <"$out/$sums"
+
+	export -f fetch
+	export out run query origin prefix
+	# shellcheck disable=SC2016 # expanded by the inner bash, from xargs' arguments
+	awk '{ print $1, $2 }' "$out/$sums" |
+		xargs -P "$jobs" -n 2 bash -c 'fetch "$2" "$1"' _ ||
+		die "some downloads failed; rerun to resume them"
+
+	if [[ -f $out/$assemble ]]; then
+		local whole base parts index path
+		while read -r whole base parts; do
+			[[ $whole =~ ^[0-9a-f]{64}$ && $base =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ &&
+				/$base/ != */./* && /$base/ != */../* && $parts =~ ^[1-9][0-9]{0,3}$ ]] ||
+				die "bad $assemble line: $whole $base $parts"
+			path=$out/$base
+			[[ -f $path ]] && continue
+			: >"$path.partial"
+			for ((index = 0; index < parts; index++)); do
+				cat "$(printf '%s.part-%04d' "$path" "$index")" >>"$path.partial"
+			done
+			[[ $(sha256sum "$path.partial" | cut -d ' ' -f 1) == "$whole" ]] ||
+				die "$base does not match its sha256 once joined"
+			mv "$path.partial" "$path"
+			for ((index = 0; index < parts; index++)); do
+				rm -f "$(printf '%s.part-%04d' "$path" "$index")"
+			done
+			echo "joined: $base"
+		done <"$out/$assemble"
+	fi
+
+	echo "run $run pulled to $out"
+}
+
+case ${1:-} in
+sign) (($# == 2)) || die "usage: pull.sh sign <run>"; check_run "$2"; sign "$2"; echo ;;
+'' | -*) die "usage: pull.sh <run> <out-dir> | pull.sh sign <run>" ;;
+*) (($# == 2)) || die "usage: pull.sh <run> <out-dir>"; pull "$1" "$2" ;;
+esac
