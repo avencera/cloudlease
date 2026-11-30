@@ -25,7 +25,9 @@ terminate or cancel the other app's instances.
 - one IAM user, `cloudlease-machines`, with four managed policies, named with the region
 
 The `class_fields` output holds the region, AMI, root device, launch template ID and version,
-and zones with their subnet IDs that an AWS class in `MACHINES_CONFIG` names. A class pins the
+and zones with their subnet IDs that an AWS class in `MACHINES_CONFIG` names. The
+`staging_network` output holds the VPC and route table `infra/aws-staging` attaches its S3
+endpoint to. A class pins the
 template version as a number, so a template change takes effect only once the classes name its
 new `latest_version`.
 
@@ -57,7 +59,11 @@ instance, and an AWS FIS interruption of it ran end to end.
     configuration's subnets, VPC and security group, with a public IPv4 address
   - in the listed zones, of the allowed instance-type patterns, on the Spot market, with
     IMDSv2 required and default tenancy
-  - with a root volume no larger than `max_root_volume_gib`
+  - with a root volume no larger than `max_root_volume_gib`, of type gp3, with at most
+    `max_root_volume_iops` IOPS and `max_root_volume_throughput_mibps` MiB/s. EC2's sending of
+    `ec2:VolumeType`, `ec2:VolumeIops` and `ec2:VolumeThroughput` on a fleet's `RunInstances`
+    is unconfirmed, so those three conditions pass when the key is absent (`IfExists`)
+    rather than refuse every launch; the size condition is enforced, as before
   - with the exact managed tag keys (`Name`, `clm-managed`, `clm-owner`, `clm-gen`,
     `clm-kind`, `clm-until`, and EC2's own `aws:ec2:fleet-id` on a fleet's instance),
     `clm-managed=true` and `clm-kind=instance` on the instance and its Spot request;
@@ -106,7 +112,8 @@ fleet launch, and with them:
 - **Spot only, IMDSv2 and default tenancy:** `ec2:InstanceMarketType`,
   `ec2:MetadataHttpTokens` and `ec2:Tenancy` on the instance. The launch template also
   requires IMDSv2 and the adapter sends it on every override.
-- **Root volume size:** `max_root_volume_gib`.
+- **Root volume:** `max_root_volume_gib`, and gp3 with the IOPS and throughput caps when
+  EC2 sends those keys.
 - **Tags:** the exact managed tag keys on the instance, with `clm-managed=true`,
   `clm-kind=instance` and the owner, generation, deadline and name. A `CreateFleet` that
   leaves out the instance's tag specification passes the fleet check, but its launch is a
@@ -136,6 +143,42 @@ up.
 As for rembuild's policy, AWS does not evaluate the Spot-request resource when a caller omits its
 tag specification, so IAM cannot make an untagged Spot request impossible. The instance itself
 must still pass every condition above, and a one-time request closes with its instance.
+
+## Large scratch
+
+A build that writes hundreds of GB of scratch has two choices of disk, and a class may offer
+types of either kind, since `scratch.sh` handles both:
+
+- **Local NVMe instance store** (`c6id`, `m6id`, `i4i`, in `allowed_instance_type_patterns` by
+  default): EC2 attaches every NVMe instance-store disk of the type at launch without any block
+  device mapping, so the launch, the policies and the Worker are unchanged and the EBS root
+  stays a small baseline gp3 volume. `c6id.32xlarge` and `m6id.32xlarge` have 128 vCPUs and
+  4 × 1,900 GB; `c6id.24xlarge` has 96 vCPUs and 4 × 1,425 GB; `i4i.32xlarge` has 128 vCPUs and
+  8 × 3,750 GB. The disks are blank and erased when the instance ends.
+- **A large provisioned gp3 root** for types without instance store, such as `c8a`: a class
+  sets `root_volume_gib` with `root_volume_iops` and `root_volume_throughput_mibps`
+  (`apps/machines/README.md`, AWS). gp3's baseline of 125 MiB/s would take over an hour to
+  write 500 GB, so a scratch root needs the throughput too. The launch policy caps all three;
+  raise `max_root_volume_gib`, `max_root_volume_iops` and `max_root_volume_throughput_mibps`
+  to the largest class (`terraform.tfvars.example` has 1,500 GiB, 16,000 IOPS and
+  1,000 MiB/s) and apply before deploying that class.
+
+`scratch.sh` mounts the scratch disk from a machine's boot commands, as root: it stripes every
+instance-store disk into RAID 0 (`mdadm`, installed if missing; one disk is used as is),
+formats it ext4 without discard and mounts it at `/scratch` with `noatime`. On a type without
+instance store it makes `/scratch` a directory on the root volume instead. A client ships it as
+a boot file and runs it first:
+
+```json
+{
+  "files": [{ "path": "/usr/local/sbin/cloudlease-scratch", "mode": "0755", "content": "<scratch.sh>" }],
+  "run": [["/usr/local/sbin/cloudlease-scratch", "/scratch"], ["..."]]
+}
+```
+
+The largest types need the Spot vCPU quota for them: one `c8a.48xlarge` is 192 vCPUs and one
+`c6id.32xlarge` is 128, against a quota of 256 in us-east-1 on 2026-11-24, so one such machine
+fits and two do not.
 
 ## AMI
 
@@ -174,7 +217,8 @@ Account-wide prerequisites this does not manage:
   because rembuild runs Spot builders
 - the "All Standard (A, C, D, H, I, M, R, T, Z) Spot Instance Requests" vCPU quota in the
   region (quota code `L-34B43A08`), which must cover the largest pool: 16 machines of 16 vCPUs
-  need 256, which was us-east-1's quota on 2026-11-24, with no headroom
+  need 256, which was us-east-1's quota on 2026-11-24, with no headroom; one 192 vCPU
+  `c8a.48xlarge` needs 192 of it
 
 The apply needs an identity that may create IAM users, policies and access keys under
 `/service-accounts/`. The first apply, on 2026-11-24, made the IAM half and the access key with

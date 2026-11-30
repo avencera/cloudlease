@@ -50,7 +50,8 @@ variable "ami_id" {
 variable "allowed_instance_type_patterns" {
   description = "EC2 instance-type patterns the machines Worker may launch, directly or through a fleet's RunInstances"
   type        = set(string)
-  default     = ["c7a.*", "c8a.*", "m7a.*", "c7i.*"]
+  # c6id, m6id and i4i carry local NVMe instance store, which a launch gets without asking
+  default = ["c7a.*", "c8a.*", "m7a.*", "c7i.*", "c6id.*", "m6id.*", "i4i.*"]
 
   validation {
     condition = (
@@ -71,13 +72,44 @@ variable "max_root_volume_gib" {
   type        = number
   default     = 200
 
+  # gp3 allows 1 GiB to 64 TiB
   validation {
     condition = (
       floor(var.max_root_volume_gib) == var.max_root_volume_gib &&
       var.max_root_volume_gib >= 8 &&
-      var.max_root_volume_gib <= 500
+      var.max_root_volume_gib <= 65536
     )
-    error_message = "max_root_volume_gib must be an integer from 8 through 500"
+    error_message = "max_root_volume_gib must be an integer from 8 through 65536"
+  }
+}
+
+variable "max_root_volume_iops" {
+  description = "Most provisioned IOPS a launch's gp3 root volume may have; 3000 is gp3's included baseline"
+  type        = number
+  default     = 3000
+
+  validation {
+    condition = (
+      floor(var.max_root_volume_iops) == var.max_root_volume_iops &&
+      var.max_root_volume_iops >= 3000 &&
+      var.max_root_volume_iops <= 80000
+    )
+    error_message = "max_root_volume_iops must be an integer from 3000 through 80000, gp3's range"
+  }
+}
+
+variable "max_root_volume_throughput_mibps" {
+  description = "Most provisioned throughput, in MiB/s, a launch's gp3 root volume may have; 125 is gp3's included baseline"
+  type        = number
+  default     = 125
+
+  validation {
+    condition = (
+      floor(var.max_root_volume_throughput_mibps) == var.max_root_volume_throughput_mibps &&
+      var.max_root_volume_throughput_mibps >= 125 &&
+      var.max_root_volume_throughput_mibps <= 2000
+    )
+    error_message = "max_root_volume_throughput_mibps must be an integer from 125 through 2000, gp3's range"
   }
 }
 
