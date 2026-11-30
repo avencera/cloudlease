@@ -163,6 +163,15 @@ types of either kind, since `scratch.sh` handles both:
   to the largest class (`terraform.tfvars.example` has 1,500 GiB, 16,000 IOPS and
   1,000 MiB/s) and apply before deploying that class.
 
+Raising those caps raises what a leaked Worker key can leave behind. The Worker always asks
+for `DeleteOnTermination=true`, but no IAM condition key covers that flag, so the launch
+policy cannot require it: a key used outside the Worker could launch with it off, and the root
+volume would outlive its instance. At the example caps one such volume costs about $220 a
+month in us-east-1 ($120 for 1,500 GiB, $65 for the IOPS and $35 for the throughput over the
+baseline) until someone deletes it. The same key could run instances, which costs far more, so
+this adds little to that risk; look for `available` volumes tagged by cloudlease after
+revoking a leaked key.
+
 `scratch.sh` mounts the scratch disk from a machine's boot commands, as root: it stripes every
 instance-store disk into RAID 0 (`mdadm`, installed if missing; one disk is used as is),
 formats it ext4 without discard and mounts it at `/scratch` with `noatime`. On a type without
