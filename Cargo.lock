@@ -195,6 +195,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cloudlease-smoke"
+version = "0.1.0"
+dependencies = [
+ "cloudlease-client",
+ "cloudlease-queue",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "cloudlease-test-worker"
 version = "0.1.0"
 dependencies = [
