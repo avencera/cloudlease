@@ -10,28 +10,32 @@
 //! - Ranges: up to `STAGE_RANGE_JOBS` byte ranges of `STAGE_RANGE_BYTES` at once, each written
 //!   at its offset, with finished ranges recorded in a sidecar so a rerun fetches only the
 //!   rest; the file is hashed once every range is down
+//!
+//! A ranged partial has holes, so only its sidecar can read it: with `STAGE_RANGE_JOBS=1` it is
+//! dropped and the object fetched as one stream. An origin that stops serving ranges, answers
+//! 416 or changes the object's size mid-download gets one fresh start from an empty partial.
+//! Every file in `.pull` is opened without following a symlink
 
 use std::error::Error as StdError;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use reqwest::header::{CONTENT_RANGE, RANGE};
 use reqwest::{Client, Response, StatusCode};
 use thiserror::Error;
-use tokio::sync::Semaphore;
 use tokio::task::{JoinSet, block_in_place};
 
 use super::manifest::Entry;
-use super::ranges::{Layout, Loaded, Progress};
-use super::tree::{OutDir, TreeError, TreePath};
+use super::ranges::{Layout, Loaded, Progress, RangeKey};
+use super::tree::{OutDir, TreeError, TreePath, no_follow};
 use crate::hash::{self, PULL_BUFFER};
 use crate::output::{self, StdoutError};
+use crate::types::RunName;
 
 /// How often a request is tried and how long to wait between tries: curl's `--retry 8
 /// --retry-all-errors --retry-delay 2`
@@ -68,6 +72,14 @@ pub enum FetchError {
     /// The bytes downloaded do not have the hash `BLAKE3SUMS` gives
     #[error("{0} does not match its blake3 hash; rerun to fetch it again")]
     Mismatch(String),
+    /// A manifest is larger than any sealed run's
+    #[error("{name} is larger than the {limit} bytes a manifest may hold")]
+    TooLarge {
+        /// The manifest
+        name: String,
+        /// The most bytes it may hold
+        limit: u64,
+    },
     /// A local file could not be read, written or moved
     #[error("{0}: {1}")]
     Io(String, io::Error),
@@ -89,6 +101,12 @@ enum DownloadError {
     Short,
     #[error("the origin no longer serves the size the download began with")]
     Changed,
+    #[error("the origin stopped serving byte ranges")]
+    NoRanges,
+    #[error("the origin has no such range, so the object is not the size the download began with")]
+    Unsatisfiable,
+    #[error("more than {0} bytes")]
+    TooLarge(u64),
     #[error("{0}")]
     Io(#[from] io::Error),
     #[error("a range task failed: {0}")]
@@ -96,6 +114,12 @@ enum DownloadError {
 }
 
 impl DownloadError {
+    // the partial no longer fits what the origin serves, so retrying a range cannot help and
+    // only a fresh start from an empty partial can
+    fn starts_over(&self) -> bool {
+        matches!(self, Self::Changed | Self::NoRanges | Self::Unsatisfiable)
+    }
+
     // the error and its sources, without the URL, which carries the signature
     fn http(error: reqwest::Error) -> Self {
         let error = error.without_url();
@@ -113,6 +137,7 @@ impl DownloadError {
 #[derive(Debug)]
 pub struct Fetcher {
     client: Client,
+    run: RunName,
     /// `<origin>/<prefix><run>/`
     base_url: String,
     query: String,
@@ -132,9 +157,14 @@ pub enum Announce {
 }
 
 impl Fetcher {
-    /// A fetcher for the objects under `base_url`, each URL signed with `query`
+    /// A fetcher for `run`'s objects under `base_url`, each URL signed with `query`
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is one setting the pull parsed"
+    )]
     pub fn new(
         client: Client,
+        run: RunName,
         base_url: String,
         query: String,
         out: OutDir,
@@ -144,6 +174,7 @@ impl Fetcher {
     ) -> Self {
         Self {
             client,
+            run,
             base_url,
             query,
             out,
@@ -157,18 +188,27 @@ impl Fetcher {
         format!("{}{name}?{}", self.base_url, self.query)
     }
 
-    /// Downloads `name` afresh into `path`, retrying from the start, and returns its hash
+    /// Downloads `name` afresh into `path`, retrying from the start, and returns its hash;
+    /// more than `limit` bytes fails at once
     pub async fn download_whole(
         &self,
         name: &str,
         path: &Path,
+        limit: u64,
     ) -> Result<blake3::Hash, FetchError> {
-        let fail = |error: DownloadError| FetchError::Download {
-            name: name.to_owned(),
-            detail: error.to_string(),
+        let fail = |error: DownloadError| match error {
+            DownloadError::TooLarge(limit) => FetchError::TooLarge {
+                name: name.to_owned(),
+                limit,
+            },
+            error => FetchError::Download {
+                name: name.to_owned(),
+                detail: error.to_string(),
+            },
         };
         let url = self.url(name);
         let mut stream = Stream::open(path).map_err(|error| fail(error.into()))?;
+        stream.limit = limit;
         let mut attempt = 1;
         loop {
             let tried = async {
@@ -186,6 +226,7 @@ impl Fetcher {
             };
             match tried.await {
                 Ok(()) => return stream.finish().map_err(|error| fail(error.into())),
+                Err(error @ DownloadError::TooLarge(_)) => return Err(fail(error)),
                 Err(error) if attempt >= self.retry.attempts => return Err(fail(error)),
                 Err(_) => {
                     attempt += 1;
@@ -208,7 +249,7 @@ impl Fetcher {
         let expected = *entry.hash.hash();
         let dest_path = self.out.make_parent(dest)?;
         if fs::symlink_metadata(&dest_path).is_ok_and(|meta| meta.is_file()) {
-            if block_in_place(|| hash::file(&dest_path)).is_ok_and(|hash| hash == expected) {
+            if block_in_place(|| hash_no_follow(&dest_path)).is_ok_and(|hash| hash == expected) {
                 return Ok(());
             }
             eprintln!(
@@ -216,19 +257,26 @@ impl Fetcher {
                 dest_path.display()
             );
         }
-        let partial = self
-            .out
-            .path(&TreePath::state(&format!("{}.partial", entry.line)));
-        let sidecar = self
-            .out
-            .path(&TreePath::state(&format!("{}.ranges", entry.line)));
-        let hash = match self.download(&self.url(name), &partial, &sidecar).await {
+        let partial = self.out.state(&format!("{}.partial", entry.line))?;
+        let sidecar = self.out.state(&format!("{}.ranges", entry.line))?;
+        let key = RangeKey {
+            run: self.run.clone(),
+            name: entry.name.clone(),
+            hash: entry.hash,
+        };
+        let hash = match self
+            .download(&self.url(name), &partial, &sidecar, &key)
+            .await
+        {
             Ok(hash) => hash,
             Err(DownloadError::Changed) => {
                 discard(&partial, &sidecar);
                 return Err(FetchError::Changed(name.to_owned()));
             }
             Err(error) => {
+                if error.starts_over() {
+                    discard(&partial, &sidecar);
+                }
                 return Err(FetchError::Download {
                     name: name.to_owned(),
                     detail: error.to_string(),
@@ -260,17 +308,36 @@ impl Fetcher {
         url: &str,
         partial: &Path,
         sidecar: &Path,
+        key: &RangeKey,
     ) -> Result<blake3::Hash, DownloadError> {
-        match Progress::load(sidecar, partial) {
-            // whatever the range settings now, a ranged partial is only readable through its
-            // sidecar
-            Loaded::Valid(progress) => {
+        let result = self.resume(url, partial, sidecar, key).await;
+        // one fresh start, so an origin that keeps changing cannot loop the pull forever
+        match result {
+            Err(error) if error.starts_over() => {
+                eprintln!("cloudlease pull: {}: {error}; starting it again", key.name);
+                discard_or_fail(partial, sidecar)?;
+                self.resume(url, partial, sidecar, key).await
+            }
+            result => result,
+        }
+    }
+
+    // resumes the partial: through its sidecar when it has one and ranges are on, else as a
+    // contiguous prefix
+    async fn resume(
+        &self,
+        url: &str,
+        partial: &Path,
+        sidecar: &Path,
+        key: &RangeKey,
+    ) -> Result<blake3::Hash, DownloadError> {
+        match Progress::load(sidecar, partial, key) {
+            Loaded::Valid(progress) if self.range_jobs.get() > 1 => {
                 return self.ranged(url, partial, sidecar, progress, None).await;
             }
-            Loaded::Invalid => {
-                remove_if_present(sidecar)?;
-                File::create(partial)?;
-            }
+            // one stream would read a ranged partial's holes as data, and a sidecar that does
+            // not fit leaves the partial untrusted
+            Loaded::Valid(_) | Loaded::Invalid => discard_or_fail(partial, sidecar)?,
             Loaded::Absent => {}
         }
         let mut stream = Stream::open(partial)?;
@@ -281,7 +348,7 @@ impl Fetcher {
                 Ok(Step::Done) => return Ok(block_in_place(|| stream.finish())?),
                 Ok(Step::Ranged(layout, response)) => {
                     drop(stream);
-                    let progress = Progress::start(layout, partial, sidecar)?;
+                    let progress = Progress::start(key.clone(), layout, partial, sidecar)?;
                     return self
                         .ranged(url, partial, sidecar, progress, Some(response))
                         .await;
@@ -323,11 +390,7 @@ impl Fetcher {
                     && let Some(total) = range.total
                     && range.end + 1 < total
                 {
-                    let layout = Layout {
-                        total,
-                        base: len,
-                        range_bytes: self.range_bytes.get(),
-                    };
+                    let layout = Layout::new(total, len, self.range_bytes);
                     return Ok(Step::Ranged(layout, response));
                 }
                 stream.append(response).await?;
@@ -364,8 +427,9 @@ impl Fetcher {
         first: Option<Response>,
     ) -> Result<blake3::Hash, DownloadError> {
         let layout = progress.layout();
-        let pending = progress.pending();
-        let file = OpenOptions::new().write(true).open(partial)?;
+        // made as slots free up, so even the largest layout never queues every range at once
+        let mut pending = progress.pending();
+        let file = no_follow().write(true).open(partial)?;
         let shared = Arc::new(Ranged {
             client: self.client.clone(),
             url: url.to_owned(),
@@ -374,47 +438,41 @@ impl Fetcher {
             progress: Mutex::new(progress),
             layout,
             retry: self.retry,
-            failed: AtomicBool::new(false),
         });
-        let slots = Arc::new(Semaphore::new(self.range_jobs.get()));
         let mut tasks = JoinSet::new();
         let mut first = first;
-        for index in pending {
-            let Ok(slot) = slots.clone().acquire_owned().await else {
+        let mut failure: Option<DownloadError> = None;
+        loop {
+            // once a range has failed for good, the rest wait for a rerun
+            while failure.is_none() && tasks.len() < self.range_jobs.get() {
+                let Some(index) = pending.next() else {
+                    break;
+                };
+                // a fresh layout's first range is the response that revealed the size
+                let response = if index == 0 { first.take() } else { None };
+                let shared = shared.clone();
+                tasks.spawn(async move { shared.range(index, response).await });
+            }
+            let Some(joined) = tasks.join_next().await else {
                 break;
             };
-            // once a range has failed for good, the rest wait for a rerun
-            if shared.failed.load(Ordering::Acquire) {
-                break;
-            }
-            // a fresh layout's first range is the response that revealed the size
-            let response = if index == 0 { first.take() } else { None };
-            let shared = shared.clone();
-            tasks.spawn(async move {
-                let result = shared.range(index, response).await;
-                if result.is_err() {
-                    shared.failed.store(true, Ordering::Release);
-                }
-                drop(slot);
-                result
-            });
-        }
-        let mut failure = None;
-        while let Some(joined) = tasks.join_next().await {
             let error = match joined {
                 Ok(Ok(())) => continue,
                 Ok(Err(error)) => error,
                 Err(error) => DownloadError::Task(error.to_string()),
             };
-            // a changed object outranks any other failure, since its partial must go
-            if failure.is_none() || matches!(error, DownloadError::Changed) {
+            // the first failure is kept, unless a later one means the partial must start over
+            let replaces = failure
+                .as_ref()
+                .is_none_or(|kept| error.starts_over() && !kept.starts_over());
+            if replaces {
                 failure = Some(error);
             }
         }
         if let Some(error) = failure {
             return Err(error);
         }
-        Ok(block_in_place(|| hash::file(partial))?)
+        Ok(block_in_place(|| hash_no_follow(partial))?)
     }
 }
 
@@ -434,11 +492,13 @@ struct Stream {
     len: u64,
     /// The hash of the first `len` bytes, once they have been read or written
     hasher: Option<blake3::Hasher>,
+    /// The most bytes the partial may grow to
+    limit: u64,
 }
 
 impl Stream {
     fn open(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new()
+        let file = no_follow()
             .read(true)
             .write(true)
             .create(true)
@@ -449,6 +509,7 @@ impl Stream {
             file,
             len,
             hasher: (len == 0).then(blake3::Hasher::new),
+            limit: u64::MAX,
         })
     }
 
@@ -502,9 +563,12 @@ impl Stream {
         }
     }
 
-    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+    fn write(&mut self, bytes: &[u8]) -> Result<(), DownloadError> {
         if bytes.is_empty() {
             return Ok(());
+        }
+        if self.len.saturating_add(bytes.len() as u64) > self.limit {
+            return Err(DownloadError::TooLarge(self.limit));
         }
         self.file.write_all_at(bytes, self.len)?;
         self.hash_prefix()?.update(bytes);
@@ -526,7 +590,6 @@ struct Ranged {
     progress: Mutex<Progress>,
     layout: Layout,
     retry: Retry,
-    failed: AtomicBool,
 }
 
 impl Ranged {
@@ -536,11 +599,14 @@ impl Ranged {
         let mut written = 0;
         let mut attempt = 1;
         loop {
+            let before = written;
             let tried = self.range_try(start, end, &mut written, first.take()).await;
             let error = match tried {
                 Ok(()) if start + written >= end => break,
+                // a response that ended short of the range but moved it on is no failure
+                Ok(()) if written > before => continue,
                 Ok(()) => DownloadError::Short,
-                Err(DownloadError::Changed) => return Err(DownloadError::Changed),
+                Err(error) if error.starts_over() => return Err(error),
                 Err(error) => error,
             };
             if attempt >= self.retry.attempts {
@@ -573,11 +639,18 @@ impl Ranged {
                 .await
                 .map_err(DownloadError::http)?,
         };
-        if response.status() != StatusCode::PARTIAL_CONTENT {
-            return Err(DownloadError::Status(response.status()));
+        match response.status() {
+            StatusCode::PARTIAL_CONTENT => {}
+            StatusCode::RANGE_NOT_SATISFIABLE => return Err(DownloadError::Unsatisfiable),
+            // the whole object from the start, which no range can use
+            status if status.is_success() => return Err(DownloadError::NoRanges),
+            status => return Err(DownloadError::Status(status)),
         }
         let range = ContentRange::of(&response)?;
-        if range.total.is_some_and(|total| total != self.layout.total) {
+        if range
+            .total
+            .is_some_and(|total| total != self.layout.total())
+        {
             return Err(DownloadError::Changed);
         }
         if range.start != from {
@@ -673,8 +746,18 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 
 // a partial that cannot become the object goes, sidecar and all, so a rerun starts clean
 fn discard(partial: &Path, sidecar: &Path) {
-    let _ = remove_if_present(partial);
-    let _ = remove_if_present(sidecar);
+    let _ = discard_or_fail(partial, sidecar);
+}
+
+// the sidecar goes first, so a kill between the two never leaves it vouching for a new partial
+fn discard_or_fail(partial: &Path, sidecar: &Path) -> io::Result<()> {
+    remove_if_present(sidecar)?;
+    remove_if_present(partial)
+}
+
+// hashes a file in the tree without following a symlink planted there since it was checked
+fn hash_no_follow(path: &Path) -> io::Result<blake3::Hash> {
+    hash::reader(no_follow().read(true).open(path)?)
 }
 
 #[cfg(test)]

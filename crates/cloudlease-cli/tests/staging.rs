@@ -667,6 +667,8 @@ fn s3_failures_are_errors_not_absence() {
     let head_status = |key: &str, status: u16| {
         lock(&h.fakes.state.head_status).insert(key.to_owned(), status);
     };
+    // a 403 on a key the listing shows is a real denial
+    h.fakes.put("staging/run-1/a.bin", b"old", &[]);
     head_status("staging/run-1/a.bin", 403);
     let output = fails(h.stage_with("run-1", &quick, &[OsStr::new("put"), a.as_os_str()]));
     assert!(
@@ -676,6 +678,11 @@ fn s3_failures_are_errors_not_absence() {
         stderr(&output)
     );
     assert!(!h.fakes.s3_log().iter().any(|op| op.starts_with("PUT")));
+    assert!(
+        h.fakes
+            .s3_log()
+            .contains(&"LIST staging/run-1/a.bin".to_owned())
+    );
 
     let output = fails(h.stage_with("run-1", &quick, &[OsStr::new("has"), OsStr::new("a.bin")]));
     assert!(
@@ -694,6 +701,7 @@ fn s3_failures_are_errors_not_absence() {
     );
 
     lock(&h.fakes.state.head_status).clear();
+    h.fakes.clear_logs();
     ok(h.put("run-1", &a, None));
     head_status("staging/run-1/a.bin", 500);
     let output = fails(h.stage_with("run-1", &quick, &[OsStr::new("seal")]));
@@ -711,6 +719,75 @@ fn s3_failures_are_errors_not_absence() {
         &[OsStr::new("has"), OsStr::new("a.bin")],
     ));
     assert!(stderr(&output).contains("cannot read s3://bucket/staging/run-1/a.bin"));
+}
+
+// S3 answers HeadObject of a missing key with 403 when the caller may list only the run's
+// prefix, as mint's credentials may; a listing of the key tells absent from denied
+#[test]
+fn a_403_on_a_missing_key_is_absence_when_the_listing_agrees() {
+    let h = Harness::new();
+    h.fakes
+        .state
+        .head_missing_forbidden
+        .store(true, Ordering::SeqCst);
+    let quick = [("AWS_MAX_ATTEMPTS", "1")];
+    let a = h.write("src/a.bin", &bytes("a", 700));
+    let big = h.write("src/big.bin", &bytes("big", 2_500_000));
+
+    // nothing staged yet: has says no, and put stages whole and split files
+    let output = h.stage_with("run-1", &quick, &[OsStr::new("has"), OsStr::new("a.bin")]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(stderr(&output), "");
+    ok(h.put("run-1", &a, None));
+    ok(h.put("run-1", &big, None));
+    assert_eq!(
+        h.fakes.body("staging/run-1/a.bin").unwrap(),
+        bytes("a", 700)
+    );
+    assert_eq!(
+        h.fakes.keys("staging/run-1/big.bin"),
+        [
+            "staging/run-1/big.bin.part-0000",
+            "staging/run-1/big.bin.part-0001",
+            "staging/run-1/big.bin.part-0002",
+        ]
+    );
+    assert!(
+        h.fakes
+            .s3_log()
+            .contains(&"LIST staging/run-1/a.bin".to_owned())
+    );
+    for name in ["a.bin", "big.bin"] {
+        ok(h.stage_with("run-1", &quick, &[OsStr::new("has"), OsStr::new(name)]));
+    }
+    // a rerun finds what it staged and skips it
+    let output = ok(h.put("run-1", &a, None));
+    assert_eq!(stdout(&output), "already staged: staging/run-1/a.bin\n");
+
+    // a key the listing shows is denied, not absent
+    lock(&h.fakes.state.head_status).insert("staging/run-1/a.bin".to_owned(), 403);
+    let output = fails(h.stage_with("run-1", &quick, &[OsStr::new("has"), OsStr::new("a.bin")]));
+    assert!(
+        stderr(&output)
+            .starts_with("cloudlease stage: cannot read s3://bucket/staging/run-1/a.bin: "),
+        "{}",
+        stderr(&output)
+    );
+
+    // a listing that is denied as well leaves the 403 an error
+    lock(&h.fakes.state.head_status).clear();
+    h.fakes.state.deny_lists.store(true, Ordering::SeqCst);
+    let c = h.write("src/c.bin", &bytes("c", 700));
+    h.fakes.clear_logs();
+    let output = fails(h.stage_with("run-1", &quick, &[OsStr::new("has"), OsStr::new("c.bin")]));
+    assert!(
+        stderr(&output)
+            .starts_with("cloudlease stage: cannot read s3://bucket/staging/run-1/c.bin: "),
+        "{}",
+        stderr(&output)
+    );
+    fails(h.stage_with("run-1", &quick, &[OsStr::new("put"), c.as_os_str()]));
+    assert!(!h.fakes.s3_log().iter().any(|op| op.starts_with("PUT")));
 }
 
 // N-S3: 8 MiB and up goes multipart, with STAGE_CONCURRENCY chunks in flight
@@ -833,6 +910,55 @@ fn seal_refuses_inconsistent_runs() {
             vec![("a b", vec![("blake3".into(), hash("x"))])],
             "staging/spaces/a b is not a name stage put writes",
         ),
+        // pull refuses names that cannot all land, so the seal refuses them first
+        (
+            "nested",
+            vec![
+                ("a", vec![("blake3".into(), hash("a"))]),
+                ("a/b", vec![("blake3".into(), hash("b"))]),
+            ],
+            "a is both a file and a directory; stage one of them under another name",
+        ),
+        (
+            "joineddir",
+            vec![
+                ("x.part-0000", part("one", "1")),
+                ("x/y", vec![("blake3".into(), hash("y"))]),
+            ],
+            "x is both a file and a directory; stage one of them under another name",
+        ),
+        (
+            "partdir",
+            vec![
+                ("x.part-0000", part("one", "1")),
+                ("x.part-0000/y", vec![("blake3".into(), hash("y"))]),
+            ],
+            "x.part-0000 is both a file and a directory; stage one of them under another name",
+        ),
+        (
+            "case",
+            vec![
+                ("Report.bin", vec![("blake3".into(), hash("R"))]),
+                ("report.bin", vec![("blake3".into(), hash("r"))]),
+            ],
+            "Report.bin and report.bin differ only in case; stage one of them under another name",
+        ),
+        (
+            "casedir",
+            vec![
+                ("Dir", vec![("blake3".into(), hash("D"))]),
+                ("dir/file", vec![("blake3".into(), hash("f"))]),
+            ],
+            "Dir is both a file and a directory; stage one of them under another name",
+        ),
+        (
+            "casejoined",
+            vec![
+                ("big.bin.part-0000", part("one", "1")),
+                ("BIG.BIN", vec![("blake3".into(), hash("B"))]),
+            ],
+            "BIG.BIN and big.bin differ only in case; stage one of them under another name",
+        ),
     ];
     for (run, objects, message) in cases {
         for (name, fields) in &objects {
@@ -860,7 +986,9 @@ fn seal_refuses_inconsistent_runs() {
 #[test]
 fn seal_sorts_both_manifests_by_their_bytes() {
     let h = Harness::new();
-    let names = ["b.bin", "B.bin", "a-b", "a.b", "a/b", "Z/z.bin"];
+    // C.bin sorts before b.bin by bytes but after it in most locales; names equal but for
+    // case are refused, so this one differs in more than case
+    let names = ["b.bin", "C.bin", "a-b", "a.b", "a/b", "Z/z.bin"];
     for name in names {
         let file = h.write(&format!("src/{name}"), &bytes(name, 1_200_000));
         ok(h.put("run-1", &file, Some(name)));
@@ -888,8 +1016,8 @@ fn seal_sorts_both_manifests_by_their_bytes() {
         listed,
         [
             "ASSEMBLE",
-            "B.bin.part-0000",
-            "B.bin.part-0001",
+            "C.bin.part-0000",
+            "C.bin.part-0001",
             "Z/z.bin.part-0000",
             "Z/z.bin.part-0001",
             "a-b.part-0000",
@@ -937,6 +1065,45 @@ fn watch_creates_its_flag_on_a_spot_notice() {
         "{}",
         stderr(&output)
     );
+}
+
+// the metadata service is always reached directly: a proxy in the environment is not used, and
+// a redirect is no notice
+#[test]
+fn watch_ignores_proxies_and_never_follows_redirects() {
+    let h = Harness::new();
+    lock(&h.fakes.state.imds_script).push_back(200);
+    let flag = h.path("proxied");
+    let proxy = "http://127.0.0.1:1";
+    let started = Instant::now();
+    let output = ok(h.stage_with(
+        "run-1",
+        &[
+            ("HTTP_PROXY", proxy),
+            ("http_proxy", proxy),
+            ("ALL_PROXY", proxy),
+            ("all_proxy", proxy),
+        ],
+        &[OsStr::new("watch"), flag.as_os_str()],
+    ));
+    assert_eq!(
+        stdout(&output),
+        format!("Spot interruption notice: {} created\n", flag.display())
+    );
+    assert!(flag.is_file());
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    lock(&h.fakes.state.imds_tokens_seen).clear();
+    lock(&h.fakes.state.imds_script).extend([302, 200]);
+    let flag = h.path("redirected");
+    ok(h.stage("run-1", &[OsStr::new("watch"), flag.as_os_str()]));
+    assert_eq!(
+        h.fakes.state.imds_redirects_followed.load(Ordering::SeqCst),
+        0
+    );
+    // the 302 was one more poll, not the notice
+    assert_eq!(lock(&h.fakes.state.imds_tokens_seen).len(), 2);
+    assert!(flag.is_file());
 }
 
 // N-S6: the environment is checked before any command runs
@@ -1065,7 +1232,7 @@ fn pull_checks_joins_and_repairs_a_run() {
             .collect();
         assert_eq!(
             state,
-            BTreeSet::from(["ASSEMBLE".into(), "BLAKE3SUMS".into()])
+            BTreeSet::from([".lock".into(), "ASSEMBLE".into(), "BLAKE3SUMS".into()])
         );
 
         // T-P04, T-P05: a rerun repairs a damaged file and a damaged joined file
@@ -1151,6 +1318,128 @@ fn pull_never_touches_anything_outside_its_output() {
         )
     );
     assert!(h.fakes.origin_log().is_empty());
+}
+
+// N-P5: no symlink in .pull is followed, whichever state file it stands in for
+#[test]
+fn pull_never_follows_a_symlink_in_its_state() {
+    let h = Harness::new();
+    let sample = h.stage_sample("run-1");
+    let env = [
+        ("STAGE_SUMS_BLAKE3", sample.sums_b3.as_str()),
+        ("STAGE_RANGE_JOBS", "4"),
+        ("STAGE_RANGE_BYTES", "100000"),
+    ];
+    // line 1 of the run's BLAKE3SUMS is ASSEMBLE, so its partial and sidecar are 1.*; a
+    // dangling link must not create its target either
+    let states = [
+        ("BLAKE3SUMS.partial", true),
+        ("1.partial", true),
+        ("1.partial", false),
+        ("1.ranges", true),
+        ("join.partial", true),
+        ("join.partial", false),
+        (".lock", true),
+        (".lock", false),
+    ];
+    for (index, (state, target_exists)) in states.into_iter().enumerate() {
+        let target = h.path(&format!("outside/{index}"));
+        if target_exists {
+            h.write(&format!("outside/{index}"), b"keep");
+        }
+        let out = h.path(&format!("out-{index}"));
+        fs::create_dir_all(out.join(".pull")).unwrap();
+        let link = out.join(".pull").join(state);
+        symlink(&target, &link).unwrap();
+        let output = fails(h.pull("run-1", &out, &env));
+        assert!(
+            stderr(&output).contains(&format!(
+                "cloudlease pull: {} is a symlink; refusing to follow it out of {}\n",
+                link.display(),
+                out.display()
+            )),
+            "{state}: {}",
+            stderr(&output)
+        );
+        if target_exists {
+            assert_eq!(fs::read(&target).unwrap(), b"keep", "{state}");
+        } else {
+            assert!(!target.exists(), "{state}");
+        }
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink(), "{state}");
+    }
+
+    // a sidecar's temporary file has a fresh name, so a link at the old fixed name is never
+    // written through
+    let target = h.write("outside/new", b"keep");
+    let out = h.path("out-new");
+    fs::create_dir_all(out.join(".pull")).unwrap();
+    symlink(&target, out.join(".pull/1.ranges.new")).unwrap();
+    ok(h.pull("run-1", &out, &env));
+    sample.same(&out);
+    assert_eq!(fs::read(&target).unwrap(), b"keep");
+}
+
+// one pull at a time writes to a directory; another fails at once and touches nothing
+#[test]
+fn a_second_pull_of_one_directory_fails_without_touching_it() {
+    let h = Harness::new();
+    let body = one_file_run(&h, "run-l");
+    let out = h.path("out");
+    fs::create_dir_all(out.join(".pull")).unwrap();
+    fs::write(out.join(".pull/1.partial"), &body[..300_000]).unwrap();
+    let held = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(out.join(".pull/.lock"))
+        .unwrap();
+    held.try_lock().unwrap();
+    h.fakes.clear_logs();
+    let output = fails(h.pull("run-l", &out, &[]));
+    assert_eq!(
+        stderr(&output),
+        format!(
+            "cloudlease pull: another cloudlease pull is writing to {}; wait for it to finish\n",
+            out.display()
+        )
+    );
+    assert!(h.fakes.origin_log().is_empty());
+    assert!(fs::read(out.join(".pull/1.partial")).unwrap() == body[..300_000]);
+    let state: BTreeSet<String> = fs::read_dir(out.join(".pull"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(state, BTreeSet::from([".lock".into(), "1.partial".into()]));
+
+    // once the first pull lets go, the next resumes the partial
+    drop(held);
+    ok(h.pull("run-l", &out, &[("STAGE_RANGE_JOBS", "1")]));
+    assert!(fs::read(out.join("big.bin")).unwrap() == body);
+    assert_eq!(
+        ranges_of(&h, "staging/run-l/big.bin"),
+        [Some("bytes=300000-".to_owned())]
+    );
+}
+
+// an unpinned BLAKE3SUMS larger than any sealed run's is refused while it downloads
+#[test]
+fn an_oversized_manifest_is_refused() {
+    let h = Harness::new();
+    h.fakes.put(
+        "staging/huge/BLAKE3SUMS",
+        &vec![b'a'; 64 * 1024 * 1024 + 1],
+        &[],
+    );
+    let out = h.path("out");
+    let output = fails(h.pull("huge", &out, &[]));
+    assert_eq!(
+        stderr(&output),
+        "cloudlease pull: BLAKE3SUMS is larger than the 67108864 bytes a manifest may hold\n"
+    );
+    assert!(!out.join(".pull/BLAKE3SUMS").exists());
+    // it is not retried
+    assert_eq!(h.fakes.origin_log().len(), 1);
 }
 
 // T-P08: a destination that cannot be replaced fails the pull rather than going missing
@@ -1300,6 +1589,30 @@ fn pull_parses_manifests_strictly() {
             "bad BLAKE3SUMS name: BLAKE3SUMS".into(),
         ),
         (
+            "upperstate",
+            vec![],
+            line_for(".PULL", a),
+            "bad BLAKE3SUMS name: .PULL".into(),
+        ),
+        (
+            "mixedstate",
+            vec![],
+            line_for(".Pull/foo", a),
+            "bad BLAKE3SUMS name: .Pull/foo".into(),
+        ),
+        (
+            "case",
+            vec![("Report.bin", a.to_vec()), ("report.bin", a.to_vec())],
+            [line_for("Report.bin", a), line_for("report.bin", a)].concat(),
+            "Report.bin and report.bin differ only in case".into(),
+        ),
+        (
+            "casedir",
+            vec![("Dir", a.to_vec()), ("dir/file", a.to_vec())],
+            [line_for("Dir", a), line_for("dir/file", a)].concat(),
+            "Dir is both a file and a directory".into(),
+        ),
+        (
             "twice",
             vec![],
             [line_for("a", a), line_for("a", a)].concat(),
@@ -1347,7 +1660,9 @@ fn pull_parses_manifests_strictly() {
             "{run}"
         );
         assert!(
-            !out.join("big.bin").exists() && !out.join("a").exists(),
+            ["big.bin", "a", "Report.bin", "report.bin", "Dir", "dir"]
+                .iter()
+                .all(|name| !out.join(name).exists()),
             "{run}"
         );
     }
@@ -1437,7 +1752,11 @@ fn pull_checks_its_output_and_run_arguments() {
         ),
         (
             ("STAGE_RANGE_BYTES", "x"),
-            "STAGE_RANGE_BYTES must be a positive number",
+            "STAGE_RANGE_BYTES must be a number of bytes, at least 1024",
+        ),
+        (
+            ("STAGE_RANGE_BYTES", "1023"),
+            "STAGE_RANGE_BYTES must be a number of bytes, at least 1024",
         ),
         (
             ("STAGE_DOMAIN", "a/b"),
@@ -1781,6 +2100,166 @@ fn single_streams_resume_prefixes_and_survive_origins_without_ranges() {
         .map(|request| request.status)
         .collect();
     assert_eq!(statuses, [416]);
+}
+
+/// A sidecar for `big.bin` of `run`, as a ranged pull writes it
+fn sidecar(run: &str, hash: &str, total: u64, done: &str) -> String {
+    format!(
+        "cloudlease-pull-ranges 2\nrun {run}\nname big.bin\nblake3 {hash}\ntotal {total}\nbase 0\nrange-bytes 100000\ndone {done}\n"
+    )
+}
+
+// a ranged partial that no longer fits what the origin serves starts over once, cleanly
+#[test]
+fn stale_ranged_partials_start_over() {
+    let h = Harness::new();
+    let body = one_file_run(&h, "run-o");
+    let key = "staging/run-o/big.bin";
+    let hash = b3(&body);
+    let ranged = [("STAGE_RANGE_JOBS", "4"), ("STAGE_RANGE_BYTES", "100000")];
+    let plant = |out: &Path, sidecar_text: &str, len: usize| {
+        fs::create_dir_all(out.join(".pull")).unwrap();
+        fs::write(out.join(".pull/1.partial"), vec![0; len]).unwrap();
+        fs::write(out.join(".pull/1.ranges"), sidecar_text).unwrap();
+    };
+
+    // (a) a sidecar for a larger object: its pending ranges answer 416
+    let out = h.path("unsatisfiable");
+    plant(&out, &sidecar("run-o", &hash, 2_000_000, "0-9"), 2_000_000);
+    h.fakes.clear_logs();
+    let output = ok(h.pull("run-o", &out, &ranged));
+    assert!(fs::read(out.join("big.bin")).unwrap() == body);
+    assert!(
+        stderr(&output).contains("cloudlease pull: big.bin: the origin has no such range"),
+        "{}",
+        stderr(&output)
+    );
+    let log = h.fakes.origin_log();
+    let statuses: Vec<u16> = log
+        .iter()
+        .filter(|r| r.key == key)
+        .map(|r| r.status)
+        .collect();
+    assert!(statuses.contains(&416), "{statuses:?}");
+    // after the 416s, all ten ranges of the real object come down afresh
+    let fresh: BTreeSet<String> = log
+        .iter()
+        .filter(|r| r.key == key && r.status == 206)
+        .filter_map(|r| r.range.clone())
+        .collect();
+    assert_eq!(fresh.len(), 10, "{fresh:?}");
+    assert!(!out.join(".pull/1.ranges").exists() && !out.join(".pull/1.partial").exists());
+
+    // (d) a sidecar from another run, object or hash, or an older format, is reset rather than
+    // trusted: trusted, its "every range done" would hash a partial of zeros
+    let zeros = "0".repeat(64);
+    let cases = [
+        sidecar("run-other", &hash, 1_000_000, "0-9"),
+        sidecar("run-o", &hash, 1_000_000, "0-9").replace("name big.bin", "name other.bin"),
+        sidecar("run-o", &zeros, 1_000_000, "0-9"),
+        "cloudlease-pull-ranges 1\ntotal 1000000\nbase 0\nrange-bytes 100000\ndone 0-9\n"
+            .to_owned(),
+    ];
+    for (index, text) in cases.iter().enumerate() {
+        let out = h.path(&format!("foreign-{index}"));
+        plant(&out, text, 1_000_000);
+        h.fakes.clear_logs();
+        ok(h.pull("run-o", &out, &ranged));
+        assert!(fs::read(out.join("big.bin")).unwrap() == body, "{text}");
+        assert_eq!(ranges_of(&h, key).len(), 10, "{text}");
+    }
+    // the same sidecar with the right run, name and hash is trusted: nothing is fetched,
+    // and the zeros fail the hash
+    let out = h.path("trusted");
+    plant(&out, &sidecar("run-o", &hash, 1_000_000, "0-9"), 1_000_000);
+    h.fakes.clear_logs();
+    let output = fails(h.pull("run-o", &out, &ranged));
+    assert!(stderr(&output).contains("big.bin does not match its blake3 hash"));
+    assert!(ranges_of(&h, key).is_empty());
+}
+
+// a ranged partial resumes only through its sidecar: an origin that stops serving ranges, or
+// STAGE_RANGE_JOBS=1, starts the object over as one stream
+#[test]
+fn ranged_partials_start_over_as_one_stream() {
+    let h = Harness::new();
+    let body = one_file_run(&h, "run-d");
+    let key = "staging/run-d/big.bin";
+    let ranged = [("STAGE_RANGE_JOBS", "4"), ("STAGE_RANGE_BYTES", "100000")];
+    // a pull whose range at 300000 never comes leaves a sparse partial and its sidecar
+    let interrupted = |out: &Path| {
+        h.fakes.fault(Fault {
+            key: key.into(),
+            offset: Some(300_000),
+            kind: FaultKind::Status(500),
+            times: None,
+        });
+        fails(h.pull("run-d", out, &ranged));
+        h.fakes.clear_faults();
+        let done = done_ranges(&out.join(".pull/1.ranges"));
+        assert!(!done.is_empty() && !done.contains(&3), "{done:?}");
+        h.fakes.clear_logs();
+    };
+
+    // (c) one stream never reads the holes as data
+    let out = h.path("single");
+    interrupted(&out);
+    ok(h.pull("run-d", &out, &[("STAGE_RANGE_JOBS", "1")]));
+    assert!(fs::read(out.join("big.bin")).unwrap() == body);
+    assert_eq!(ranges_of(&h, key), [None]);
+    assert!(!out.join(".pull/1.ranges").exists());
+
+    // (b) an origin that now ignores Range answers the ranges 200, and the object comes whole
+    let out = h.path("dropped");
+    interrupted(&out);
+    h.fakes.set_origin_mode(OriginMode::IgnoreRange);
+    let output = ok(h.pull("run-d", &out, &ranged));
+    assert!(fs::read(out.join("big.bin")).unwrap() == body);
+    assert!(
+        stderr(&output).contains(
+            "cloudlease pull: big.bin: the origin stopped serving byte ranges; starting it again\n"
+        ),
+        "{}",
+        stderr(&output)
+    );
+    let statuses: Vec<u16> = h
+        .fakes
+        .origin_log()
+        .into_iter()
+        .filter(|request| request.key == key)
+        .map(|request| request.status)
+        .collect();
+    assert!(statuses.iter().all(|status| *status == 200), "{statuses:?}");
+    assert!(!out.join(".pull/1.ranges").exists() && !out.join(".pull/1.partial").exists());
+}
+
+// the smallest STAGE_RANGE_BYTES still cuts an object into ranges of that size
+#[test]
+fn the_smallest_range_size_pulls_in_small_ranges() {
+    let h = Harness::new();
+    let body = bytes("small", 20_000);
+    h.publish(
+        "run-t",
+        &[("small.bin", &body)],
+        &line_for("small.bin", &body),
+    );
+    let out = h.path("out");
+    ok(h.pull(
+        "run-t",
+        &out,
+        &[("STAGE_RANGE_JOBS", "8"), ("STAGE_RANGE_BYTES", "1024")],
+    ));
+    assert!(fs::read(out.join("small.bin")).unwrap() == body);
+    let mut requested = ranges_of(&h, "staging/run-t/small.bin");
+    requested.sort();
+    let mut expected: Vec<Option<String>> = (0..20_u64)
+        .map(|index| {
+            let start = index * 1024;
+            Some(format!("bytes={start}-{}", (start + 1023).min(19_999)))
+        })
+        .collect();
+    expected.sort();
+    assert_eq!(requested, expected);
 }
 
 // a stream cut mid-body resumes after what arrived; failures are retried

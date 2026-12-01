@@ -5,6 +5,7 @@ use std::fs::OpenOptions;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
+use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode};
 
 use super::StageError;
@@ -15,11 +16,15 @@ const TOKEN_TTL_SECONDS: &str = "21600";
 
 /// Polls `imds` until a Spot interruption notice comes, then creates `flag` and returns
 ///
-/// Each request gives up after 5 s, so a hung metadata service cannot eat the two minutes
+/// Each request gives up after 5 s, so a hung metadata service cannot eat the two minutes.
+/// The metadata service is link-local, so no proxy in the environment is used, and a redirect
+/// is never followed, so only the notice path itself can answer 200
 pub(super) async fn watch(imds: &str, flag: &Path) -> Result<(), StageError> {
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(5))
+        .no_proxy()
+        .redirect(Policy::none())
         .build()
         .map_err(StageError::HttpClient)?;
     let mut token = None;

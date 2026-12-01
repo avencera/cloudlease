@@ -215,8 +215,9 @@ cloudlease stage seal                                  # prints the BLAKE3 hash 
   exits, even with an error, as finished. The replacement skips every shard already staged.
 
 Names are `/`-separated segments of letters, digits, `.`, `_` and `-`; `BLAKE3SUMS`, `ASSEMBLE`,
-names ending in `.part-NNNN` and names under `.pull` (where `pull` keeps partial downloads)
-are reserved. A run's objects live under
+names ending in `.part-NNNN` and names under `.pull` in any case (where `pull` keeps partial
+downloads) are reserved. `seal` refuses a run where a name is also another's directory or two
+names differ only in case, since `pull` could not land both. A run's objects live under
 `staging/<run>/<name>`.
 
 ## Pulling to `code`
@@ -231,18 +232,23 @@ cloudlease pull "$RUN" /data/pmc-pack
 
 It signs one custom policy covering `https://<domain>/staging/<run>/*` for 6 hours
 (`STAGE_URL_HOURS`) with SHA-256 (CloudFront's signature algorithm), fetches `BLAKE3SUMS`, refuses names that would leave the
-output directory or nest inside one another, downloads 8 objects at a time (`STAGE_JOBS`)
+output directory, nest inside one another or differ only in case, and caps each manifest at
+64 MiB and 500,000 lines. It downloads 8 objects at a time (`STAGE_JOBS`)
 into `<out-dir>/.pull`, resuming partial ones, moves each into place only once its BLAKE3
 hash matches, then joins split files and checks them whole. It follows no symlink inside the
 output directory. A rerun checks every file already in the output against the manifest and
 replaces any that does not match once its new copy checks out, so a failed or interrupted
-pull is finished by running it again.
+pull is finished by running it again. One pull at a time holds `<out-dir>/.pull/.lock`;
+another pull into the same directory fails at once.
 
 CloudFront caps what one connection carries, so each object larger than one range downloads
 as `STAGE_RANGE_JOBS` (4) byte ranges of `STAGE_RANGE_BYTES` (67108864, 64 MiB) at once, each
-on its own connection and written at its offset. A sidecar in `.pull` records the finished
-ranges, so a rerun fetches only the rest. `STAGE_RANGE_JOBS=1` downloads each object as one
-stream.
+on its own connection and written at its offset; `STAGE_RANGE_BYTES` is at least 1024, and an
+object is cut into at most 65,536 ranges, wider ones if need be. A sidecar in `.pull` records
+the finished ranges with the run, name and hash they belong to, so a rerun fetches only the
+rest. `STAGE_RANGE_JOBS=1` downloads each object as one stream, starting over any object a
+ranged pull left half done. An object the origin stops serving in ranges, or serves at another
+size, starts over once from the beginning.
 
 `cloudlease pull sign <run>` prints the signed query string alone, to append to
 `https://<domain>/staging/<run>/<name>?` for `curl` or a browser.

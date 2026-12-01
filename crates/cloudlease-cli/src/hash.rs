@@ -16,7 +16,11 @@ pub const PULL_BUFFER: usize = 1024 * 1024;
 
 /// The BLAKE3 hash of a whole file on one core, as pull checks a download
 pub fn file(path: &Path) -> io::Result<blake3::Hash> {
-    let mut file = File::open(path)?;
+    reader(File::open(path)?)
+}
+
+/// The BLAKE3 hash of everything left to read, on one core
+pub fn reader(mut file: impl Read) -> io::Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
     let mut buffer = vec![0; PULL_BUFFER];
     loop {

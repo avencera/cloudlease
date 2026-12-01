@@ -12,7 +12,9 @@ use tokio::task::JoinSet;
 
 use super::s3::{Bucket, Metadata, S3Error};
 use super::{StageEnv, StageError};
-use crate::types::{ASSEMBLE_NAME, Blake3Hex, ObjectName, PartCount, PartName, SUMS_NAME};
+use crate::types::{
+    ASSEMBLE_NAME, Blake3Hex, ObjectName, PartCount, PartName, SUMS_NAME, check_tree,
+};
 
 /// A listed key, as a name `put` writes
 #[derive(Debug, Clone)]
@@ -122,6 +124,13 @@ pub(super) async fn seal(stage: &StageEnv, bucket: &Bucket) -> Result<Blake3Hex,
             return Err(StageError::MissingParts(base.to_string()));
         }
     }
+    // pull lands every whole file, part and joined file in one tree, and refuses a run where
+    // two of them collide, so neither manifest is written for one
+    let landing = sums
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .chain(assembly.values().map(|line| line.base.as_str()));
+    check_tree(landing).map_err(StageError::Tree)?;
 
     if !assembly.is_empty() {
         let bytes: String = assembly.keys().map(|line| format!("{line}\n")).collect();

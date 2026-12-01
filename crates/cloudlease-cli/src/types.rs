@@ -3,6 +3,7 @@
 //!
 //! Every rule is a full-string, ASCII-only match
 
+use std::collections::HashMap;
 use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
 
@@ -37,11 +38,12 @@ fn has_dot_segment(raw: &str) -> bool {
         .any(|segment| segment == "." || segment == "..")
 }
 
+// any case of `.pull` counts, since a case-insensitive file system makes `.PULL` the same
+// directory
 fn is_pull_state(raw: &str) -> bool {
-    raw == PULL_STATE_DIR
-        || raw
-            .strip_prefix(PULL_STATE_DIR)
-            .is_some_and(|rest| rest.starts_with('/'))
+    raw.split('/')
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case(PULL_STATE_DIR))
 }
 
 // splits `<base>.part-NNNN` at the last suffix, as `\.part-([0-9]{4})$` matches; the base may be
@@ -53,6 +55,42 @@ fn split_part_suffix(raw: &str) -> Option<(&str, PartIndex)> {
     }
     let index = digits.parse().ok()?;
     Some((base, PartIndex(index)))
+}
+
+/// Two paths of one run that cannot both land in one directory tree
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum TreeConflict {
+    /// A file is also another path's directory, so one would land inside the other
+    #[error("{0} is both a file and a directory")]
+    FileAndDirectory(String),
+    /// Two paths differ only in the case of their letters, so a case-insensitive file system
+    /// lands both in one place
+    #[error("{0} and {1} differ only in case")]
+    Case(String, String),
+}
+
+/// Refuses paths that would collide once they land: a path that is also a directory of
+/// another, or two paths equal but for ASCII case, ancestors included, so `Dir` and
+/// `dir/file` collide as well
+pub fn check_tree<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<(), TreeConflict> {
+    let paths: Vec<&str> = paths.into_iter().collect();
+    let mut folded: HashMap<String, &str> = HashMap::with_capacity(paths.len());
+    for path in &paths {
+        if let Some(other) = folded.insert(path.to_ascii_lowercase(), path)
+            && other != *path
+        {
+            return Err(TreeConflict::Case(other.to_owned(), (*path).to_owned()));
+        }
+    }
+    // in the paths' order, so the same run is always refused with the same message
+    for path in paths {
+        for (slash, _) in path.match_indices('/') {
+            if let Some(file) = folded.get(&path[..slash].to_ascii_lowercase()) {
+                return Err(TreeConflict::FileAndDirectory((*file).to_owned()));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A staging run: letters, digits, '.', '_' and '-', not starting with '.'
@@ -124,7 +162,8 @@ pub enum ObjectNameError {
     /// Ending in `.part-NNNN`, which split files' parts use
     #[error("names ending in .part-NNNN are reserved for split files: {0}")]
     PartSuffix(String),
-    /// `.pull` or under `.pull/`, where pull keeps partial downloads and so refuses the run
+    /// `.pull` or under `.pull/` in any case, where pull keeps partial downloads and so
+    /// refuses the run
     #[error("names under .pull are reserved for pull's partial downloads: {0}")]
     PullState(String),
 }
@@ -572,7 +611,9 @@ mod tests {
             "a.part-x",
             "a.part-12345",
             "x/.pullx",
+            "x/.PULL",
             ".pullx",
+            ".PULLx/y",
             "..a",
         ] {
             assert_eq!(ObjectName::parse(good).unwrap().as_str(), good);
@@ -599,6 +640,8 @@ mod tests {
             ),
             (".pull", ObjectNameError::PullState(".pull".into())),
             (".pull/x", ObjectNameError::PullState(".pull/x".into())),
+            (".PULL", ObjectNameError::PullState(".PULL".into())),
+            (".Pull/foo", ObjectNameError::PullState(".Pull/foo".into())),
         ];
         for (raw, expected) in cases {
             assert_eq!(ObjectName::parse(raw).unwrap_err(), expected, "{raw:?}");
@@ -637,6 +680,8 @@ mod tests {
             "../x",
             ".pull",
             ".pull/x",
+            ".PULL",
+            ".Pull/foo",
             "BLAKE3SUMS",
             "a//b",
             "a/./b",
@@ -647,6 +692,46 @@ mod tests {
                 format!("bad BLAKE3SUMS name: {bad}")
             );
         }
+    }
+
+    #[test]
+    fn trees_refuse_nesting_and_case_collisions() {
+        use super::{TreeConflict, check_tree};
+
+        assert_eq!(check_tree(["a/b", "a/c", "b", "A/d"]), Ok(()));
+        assert_eq!(check_tree([]), Ok(()));
+        let cases: [(&[&str], TreeConflict); 5] = [
+            (&["a", "a/b"], TreeConflict::FileAndDirectory("a".into())),
+            (
+                &["a/b/c", "a/b"],
+                TreeConflict::FileAndDirectory("a/b".into()),
+            ),
+            (
+                &["Report.bin", "report.bin"],
+                TreeConflict::Case("Report.bin".into(), "report.bin".into()),
+            ),
+            (
+                &["Dir", "dir/file"],
+                TreeConflict::FileAndDirectory("Dir".into()),
+            ),
+            (
+                &["x/Dir", "X/dir/f"],
+                TreeConflict::FileAndDirectory("x/Dir".into()),
+            ),
+        ];
+        for (paths, expected) in cases {
+            assert_eq!(
+                check_tree(paths.iter().copied()),
+                Err(expected),
+                "{paths:?}"
+            );
+        }
+        assert_eq!(
+            check_tree(["Report.bin", "report.bin"])
+                .unwrap_err()
+                .to_string(),
+            "Report.bin and report.bin differ only in case"
+        );
     }
 
     #[test]

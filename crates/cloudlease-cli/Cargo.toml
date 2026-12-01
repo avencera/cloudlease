@@ -22,6 +22,8 @@ clap = { version = "4.6", features = ["derive"] }
 color-eyre = "0.6"
 eyre = "0.6"
 jsonc-parser = "0.34"
+# only for O_NOFOLLOW, which std opens with through OpenOptionsExt::custom_flags
+libc = "0.2"
 # http/1.1 only, so every byte range of a pull rides its own connection
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 # rsa re-exports the sha2 0.11 it signs with; the Workers keep the workspace sha2 0.10

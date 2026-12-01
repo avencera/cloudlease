@@ -6,7 +6,8 @@
 //! - STS: GetFederationToken, recording what it was asked
 //! - a CloudFront origin that checks the signed query string against the public key and
 //!   serves byte ranges, with switches to ignore `Range` and to fail, cut or stall responses
-//! - IMDS: tokens and a scripted `spot/instance-action`
+//! - IMDS: tokens and a scripted `spot/instance-action`, where a scripted 302 redirects to a
+//!   page that answers 200
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
@@ -101,6 +102,11 @@ pub struct State {
     pub fail_deletes: AtomicBool,
     /// Keys whose HeadObject answers this status
     pub head_status: Mutex<HashMap<String, u16>>,
+    /// HeadObject of a missing key answers 403, as S3 does for a caller that may not list the
+    /// whole bucket
+    pub head_missing_forbidden: AtomicBool,
+    /// ListObjectsV2 answers 403
+    pub deny_lists: AtomicBool,
     part_delay: Mutex<Duration>,
     parts_in_flight: AtomicUsize,
     pub max_parts_in_flight: AtomicUsize,
@@ -117,6 +123,8 @@ pub struct State {
     pub imds_tokens_issued: AtomicUsize,
     /// The token header of every `spot/instance-action` request
     pub imds_tokens_seen: Mutex<Vec<String>>,
+    /// Requests that followed a `spot/instance-action` redirect
+    pub imds_redirects_followed: AtomicUsize,
 }
 
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -462,7 +470,8 @@ async fn s3(state: &State, request: Request<Incoming>) -> Response<FakeBody> {
                 return respond(*status, "");
             }
             let Some(object) = lock(&state.bucket).get(&key).cloned() else {
-                return respond(404, "");
+                let forbidden = state.head_missing_forbidden.load(Ordering::SeqCst);
+                return respond(if forbidden { 403 } else { 404 }, "");
             };
             let mut response = respond(200, "");
             *response.body_mut() = FakeBody::Full(None);
@@ -482,7 +491,11 @@ async fn s3(state: &State, request: Request<Incoming>) -> Response<FakeBody> {
             response
         }
         Method::GET if key.is_empty() => {
-            op("LIST");
+            let prefix = params.get("prefix").cloned().unwrap_or_default();
+            lock(&state.s3_log).push(format!("LIST {prefix}"));
+            if state.deny_lists.load(Ordering::SeqCst) {
+                return s3_error(403, "AccessDenied");
+            }
             list(state, &params)
         }
         Method::GET => {
@@ -598,9 +611,11 @@ async fn s3(state: &State, request: Request<Incoming>) -> Response<FakeBody> {
     }
 }
 
-// three keys a page, so every listing pages
+// three keys a page, or fewer when max-keys asks, so every listing pages
 fn list(state: &State, params: &HashMap<String, String>) -> Response<FakeBody> {
-    const PAGE: usize = 3;
+    let page_size = params
+        .get("max-keys")
+        .map_or(3, |max| max.parse::<usize>().unwrap().min(3));
     let prefix = params.get("prefix").cloned().unwrap_or_default();
     let after = params.get("continuation-token").cloned();
     let bucket = lock(&state.bucket);
@@ -613,8 +628,8 @@ fn list(state: &State, params: &HashMap<String, String>) -> Response<FakeBody> {
                 .is_none_or(|after| key.as_str() > after.as_str())
         })
         .collect();
-    let page = &keys[..keys.len().min(PAGE)];
-    let truncated = keys.len() > PAGE;
+    let page = &keys[..keys.len().min(page_size)];
+    let truncated = keys.len() > page_size;
     let contents: String = page
         .iter()
         .map(|key| {
@@ -628,7 +643,7 @@ fn list(state: &State, params: &HashMap<String, String>) -> Response<FakeBody> {
     let next = if truncated {
         format!(
             "<NextContinuationToken>{}</NextContinuationToken>",
-            xml_escape(page[PAGE - 1])
+            xml_escape(page[page_size - 1])
         )
     } else {
         String::new()
@@ -636,7 +651,7 @@ fn list(state: &State, params: &HashMap<String, String>) -> Response<FakeBody> {
     respond(
         200,
         format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>{BUCKET}</Name><Prefix>{}</Prefix><KeyCount>{}</KeyCount><MaxKeys>{PAGE}</MaxKeys><IsTruncated>{truncated}</IsTruncated>{next}{contents}</ListBucketResult>",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>{BUCKET}</Name><Prefix>{}</Prefix><KeyCount>{}</KeyCount><MaxKeys>{page_size}</MaxKeys><IsTruncated>{truncated}</IsTruncated>{next}{contents}</ListBucketResult>",
             xml_escape(&prefix),
             page.len()
         ),
@@ -845,6 +860,11 @@ fn imds(state: &State, request: Request<Incoming>) -> Response<FakeBody> {
                 .unwrap_or_default();
             lock(&state.imds_tokens_seen).push(token);
             let status = lock(&state.imds_script).pop_front().unwrap_or(404);
+            if status == 302 {
+                let mut response = respond(302, "");
+                header(&mut response, "location", "/latest/redirected");
+                return response;
+            }
             respond(
                 status,
                 if status == 200 {
@@ -853,6 +873,10 @@ fn imds(state: &State, request: Request<Incoming>) -> Response<FakeBody> {
                     ""
                 },
             )
+        }
+        (&Method::GET, "/latest/redirected") => {
+            state.imds_redirects_followed.fetch_add(1, Ordering::SeqCst);
+            respond(200, "")
         }
         _ => respond(404, ""),
     }

@@ -775,6 +775,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jsonc-parser",
+ "libc",
  "reqwest",
  "rsa",
  "serde",

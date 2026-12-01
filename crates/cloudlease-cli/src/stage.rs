@@ -333,6 +333,9 @@ pub enum StageError {
     /// A split file's parts are not exactly `0000` up to its part count
     #[error("{0} has missing parts; stage it again")]
     MissingParts(String),
+    /// Two staged names cannot both land when the run is pulled, so pull would refuse it
+    #[error("{0}; stage one of them under another name")]
+    Tree(crate::types::TreeConflict),
     /// The HTTP client `watch` polls with could not start
     #[error("cannot start the HTTP client: {0}")]
     HttpClient(reqwest::Error),

@@ -84,8 +84,13 @@ impl Bucket {
     }
 
     /// The object's metadata, or `None` only when S3 answers that it does not exist
+    ///
+    /// S3 answers a missing key with 403 rather than 404 unless the caller may list the whole
+    /// bucket, and `mint`'s credentials may list only their run's prefix. So a 403 counts as
+    /// absent only when a listing of the key itself shows no such key; a key that is listed,
+    /// or a listing that fails too, leaves the 403 an error
     pub(super) async fn head(&self, key: &str) -> Result<Option<Metadata>, S3Error> {
-        match self
+        let error = match self
             .client
             .head_object()
             .bucket(&self.name)
@@ -93,12 +98,47 @@ impl Bucket {
             .send()
             .await
         {
-            Ok(output) => Ok(Some(Metadata(
-                output.metadata().cloned().unwrap_or_default(),
-            ))),
-            Err(error) if error.as_service_error().is_some_and(|e| e.is_not_found()) => Ok(None),
-            Err(error) => Err(self.error("read", key, error)),
+            Ok(output) => {
+                return Ok(Some(Metadata(
+                    output.metadata().cloned().unwrap_or_default(),
+                )));
+            }
+            Err(error) if error.as_service_error().is_some_and(|e| e.is_not_found()) => {
+                return Ok(None);
+            }
+            Err(error) => error,
+        };
+        let forbidden = error
+            .raw_response()
+            .is_some_and(|response| response.status().as_u16() == 403);
+        if forbidden
+            && self
+                .listed_first(key)
+                .await
+                .is_ok_and(|first| first.as_deref() != Some(key))
+        {
+            return Ok(None);
         }
+        Err(self.error("read", key, error))
+    }
+
+    // the first key at or after `prefix` that starts with it; a key sorts before every
+    // longer key it prefixes, so this is `prefix` itself when that key exists
+    async fn listed_first(&self, prefix: &str) -> Result<Option<String>, S3Error> {
+        let page = self
+            .client
+            .list_objects_v2()
+            .bucket(&self.name)
+            .prefix(prefix)
+            .max_keys(1)
+            .send()
+            .await
+            .map_err(|error| self.error("list", prefix, error))?;
+        Ok(page
+            .contents()
+            .first()
+            .and_then(|object| object.key())
+            .map(str::to_owned))
     }
 
     /// Every key under `prefix`, in S3's (byte) order

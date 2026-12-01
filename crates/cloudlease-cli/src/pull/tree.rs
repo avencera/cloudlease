@@ -2,8 +2,9 @@
 //! no symlink inside it is ever followed
 
 use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -49,6 +50,14 @@ impl TreePath {
     }
 }
 
+/// Options that refuse to open a symlink as the file itself, so a link planted after a path
+/// was checked is never followed
+pub fn no_follow() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.custom_flags(libc::O_NOFOLLOW);
+    options
+}
+
 impl OutDir {
     /// The output directory from its argument with one trailing slash removed, refusing `/`
     pub fn parse(arg: &OsStr) -> Option<Self> {
@@ -67,6 +76,11 @@ impl OutDir {
     /// Where `path` is, without checking or creating anything
     pub fn path(&self, path: &TreePath) -> PathBuf {
         self.root.join(&path.0)
+    }
+
+    /// `.pull/<file>`, made and checked as [`Self::make_parent`] does
+    pub fn state(&self, file: &str) -> Result<PathBuf, TreeError> {
+        self.make_parent(&TreePath::state(file))
     }
 
     /// Makes `path`'s directories one level at a time and refuses a symlink on the way or as

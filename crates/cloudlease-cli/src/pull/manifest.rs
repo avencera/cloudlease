@@ -7,7 +7,13 @@ use std::collections::{HashMap, HashSet};
 
 use thiserror::Error;
 
-use crate::types::{ASSEMBLE_NAME, Blake3Hex, ManifestName, ManifestNameError, PartCount};
+use crate::types::{
+    ASSEMBLE_NAME, Blake3Hex, ManifestName, ManifestNameError, PartCount, TreeConflict,
+};
+
+/// The most lines `BLAKE3SUMS` or `ASSEMBLE` may hold, so an unpinned manifest cannot make
+/// pull track an unbounded number of names
+pub const MAX_ENTRIES: usize = 500_000;
 
 /// One `BLAKE3SUMS` line
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,9 +62,12 @@ pub enum ManifestError {
     /// A joined file that is also listed as an object, or joined twice
     #[error("{0} is both a file and a joined file")]
     FileAndJoined(String),
-    /// A name that is also a directory of another
-    #[error("{0} is both a file and a directory")]
-    FileAndDirectory(String),
+    /// Two names that cannot both land: one inside the other, or equal but for case
+    #[error(transparent)]
+    Tree(#[from] TreeConflict),
+    /// More lines than [`MAX_ENTRIES`]
+    #[error("{0} lists more than {MAX_ENTRIES} entries")]
+    TooManyEntries(&'static str),
 }
 
 // lines split at '\n', keeping a final line without one and any '\r', as `read -r` keeps it
@@ -78,6 +87,9 @@ impl Manifest {
     pub fn parse(bytes: &[u8]) -> Result<Self, ManifestError> {
         let mut manifest = Self::default();
         for (index, line) in lines(bytes).enumerate() {
+            if index >= MAX_ENTRIES {
+                return Err(ManifestError::TooManyEntries("BLAKE3SUMS"));
+            }
             let parsed = line.get(..64).zip(line.get(64..)).and_then(|(hash, rest)| {
                 let name = rest.strip_prefix("  ").filter(|name| !name.is_empty())?;
                 Some((Blake3Hex::parse(hash).ok()?, name))
@@ -123,7 +135,10 @@ impl Manifest {
     pub fn joined(&self, bytes: &[u8]) -> Result<Vec<Joined>, ManifestError> {
         let mut joined: Vec<Joined> = Vec::new();
         let mut bases = HashSet::new();
-        for line in lines(bytes) {
+        for (index, line) in lines(bytes).enumerate() {
+            if index >= MAX_ENTRIES {
+                return Err(ManifestError::TooManyEntries(ASSEMBLE_NAME));
+            }
             let (hash, rest) = field(line.trim_matches(is_blank));
             let (base, parts) = field(rest);
             let bad = || ManifestError::AssembleLine(hash.into(), base.into(), parts.into());
@@ -141,27 +156,19 @@ impl Manifest {
         Ok(joined)
     }
 
-    /// Refuses a name that is also a directory of another name or joined file, before
-    /// anything lands, since one would land inside the other
+    /// Refuses names that cannot all land, before anything does: a name or joined file that
+    /// is also a directory of another, or two equal but for case, which a case-insensitive
+    /// file system would land in one place
+    ///
+    /// `ASSEMBLE` lands in `.pull`, so it collides with nothing in the tree
     pub fn check_tree(&self, joined: &[Joined]) -> Result<(), ManifestError> {
-        let paths: HashSet<&str> = self
+        let names = self
             .entries
             .iter()
-            .map(|entry| entry.name.as_str())
-            .chain(joined.iter().map(|joined| joined.base.as_str()))
-            .collect();
-        let all = self
-            .entries
-            .iter()
+            .filter(|entry| !entry.name.is_assemble())
             .map(|entry| entry.name.as_str())
             .chain(joined.iter().map(|joined| joined.base.as_str()));
-        for path in all {
-            let mut ancestors = path.match_indices('/').map(|(slash, _)| &path[..slash]);
-            if let Some(ancestor) = ancestors.find(|a| paths.contains(a)) {
-                return Err(ManifestError::FileAndDirectory(ancestor.to_owned()));
-            }
-        }
-        Ok(())
+        Ok(crate::types::check_tree(names)?)
     }
 }
 
@@ -179,7 +186,8 @@ fn field(text: &str) -> (&str, &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Manifest, ManifestError};
+    use super::{MAX_ENTRIES, Manifest, ManifestError};
+    use crate::types::TreeConflict;
 
     fn hex(byte: char) -> String {
         byte.to_string().repeat(64)
@@ -283,7 +291,7 @@ mod tests {
         let manifest = Manifest::parse(sums.as_bytes()).unwrap();
         assert_eq!(
             manifest.check_tree(&[]).unwrap_err(),
-            ManifestError::FileAndDirectory("x".into())
+            ManifestError::Tree(TreeConflict::FileAndDirectory("x".into()))
         );
         let sums = format!("{}  a/b/c.part-0000\n{}  ASSEMBLE\n", hex('a'), hex('b'));
         let manifest = Manifest::parse(sums.as_bytes()).unwrap();
@@ -297,5 +305,75 @@ mod tests {
         let ok =
             Manifest::parse(format!("{}  a/b\n{}  a/c\n", hex('a'), hex('b')).as_bytes()).unwrap();
         assert_eq!(ok.check_tree(&[]), Ok(()));
+    }
+
+    #[test]
+    fn names_equal_but_for_case_collide() {
+        let check = |sums: String| Manifest::parse(sums.as_bytes()).unwrap().check_tree(&[]);
+        assert_eq!(
+            check(format!(
+                "{}  Report.bin\n{}  report.bin\n",
+                hex('a'),
+                hex('b')
+            ))
+            .unwrap_err()
+            .to_string(),
+            "Report.bin and report.bin differ only in case"
+        );
+        assert_eq!(
+            check(format!("{}  Dir\n{}  dir/file\n", hex('a'), hex('b')))
+                .unwrap_err()
+                .to_string(),
+            "Dir is both a file and a directory"
+        );
+        // ASSEMBLE lands in .pull, beside nothing in the tree
+        assert_eq!(
+            check(format!("{}  ASSEMBLE\n{}  assemble\n", hex('a'), hex('b'))),
+            Ok(())
+        );
+        // a joined file and another file's parts are checked together
+        let sums = format!(
+            "{}  ASSEMBLE\n{}  Big.bin.part-0000\n{}  big.bin\n",
+            hex('a'),
+            hex('b'),
+            hex('c')
+        );
+        let manifest = Manifest::parse(sums.as_bytes()).unwrap();
+        let joined = manifest
+            .joined(format!("{}  BIG.BIN  1\n", hex('d')).as_bytes())
+            .unwrap();
+        assert_eq!(
+            manifest.check_tree(&joined).unwrap_err().to_string(),
+            "big.bin and BIG.BIN differ only in case"
+        );
+    }
+
+    #[test]
+    fn manifests_hold_at_most_max_entries_lines() {
+        let lines = |count: usize, tail: &str| -> String {
+            (0..count)
+                .map(|index| format!("{}  f{index}{tail}\n", hex('a')))
+                .collect()
+        };
+        assert_eq!(
+            Manifest::parse(lines(MAX_ENTRIES, "").as_bytes())
+                .unwrap()
+                .entries()
+                .len(),
+            MAX_ENTRIES
+        );
+        assert_eq!(
+            Manifest::parse(lines(MAX_ENTRIES + 1, "").as_bytes())
+                .unwrap_err()
+                .to_string(),
+            "BLAKE3SUMS lists more than 500000 entries"
+        );
+        let manifest = Manifest::parse(b"").unwrap();
+        assert_eq!(
+            manifest
+                .joined(lines(MAX_ENTRIES + 1, "  1").as_bytes())
+                .unwrap_err(),
+            ManifestError::TooManyEntries("ASSEMBLE")
+        );
     }
 }

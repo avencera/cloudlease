@@ -5,8 +5,9 @@
 //! - `pull sign <run>` prints the signed query string that opens every object of the run
 //!
 //! The bucket's contents are not trusted: every name is checked before it becomes a path,
-//! nothing outside `<out-dir>` is touched, no symlink inside it is followed, and a file lands
-//! only once its hash matches. The manifests and partial downloads live in `<out-dir>/.pull`.
+//! nothing outside `<out-dir>` is touched, no symlink inside it is followed, a manifest is
+//! capped in size, and a file lands only once its hash matches. The manifests and partial
+//! downloads live in `<out-dir>/.pull`, and one pull at a time holds its lock.
 //! CloudFront checks the signature, so these pulls count against its always-free 1 TB a month
 //! rather than paid S3 egress
 
@@ -18,7 +19,7 @@ pub mod tree;
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -28,13 +29,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use reqwest::Client;
 use reqwest::redirect::Policy;
 use thiserror::Error;
-use tokio::sync::Semaphore;
 use tokio::task::{JoinSet, block_in_place};
 
 use self::fetch::{Announce, FetchError, Fetcher, Retry};
 use self::manifest::{Joined, Manifest, ManifestError};
 use self::sign::{Domain, DomainError, KeyError, KeyPairId, KeyPairIdError, UrlSigner};
-use self::tree::{OutDir, TreeError, TreePath};
+use self::tree::{OutDir, TreeError, TreePath, no_follow};
 use crate::env::{Env, MissingEnv, positive};
 use crate::hash::PULL_BUFFER;
 use crate::output::{self, StdoutError};
@@ -57,6 +57,16 @@ pub const DEFAULT_RANGE_JOBS: usize = 4;
 /// The bytes in each range when `STAGE_RANGE_BYTES` is unset
 pub const DEFAULT_RANGE_BYTES: u64 = 64 * 1024 * 1024;
 
+/// The fewest bytes `STAGE_RANGE_BYTES` may ask for, so no object becomes a flood of requests
+pub const MIN_RANGE_BYTES: u64 = 1024;
+
+/// The most bytes `BLAKE3SUMS` or `ASSEMBLE` may hold, so an unpinned manifest cannot exhaust
+/// the pull host's memory; a run of [`manifest::MAX_ENTRIES`] long names stays under it
+pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The lock file in `.pull` a pull holds while it runs
+pub const LOCK_NAME: &str = ".lock";
+
 /// The wait between tries when the hidden `STAGE_RETRY_DELAY_MS` is unset
 pub const DEFAULT_RETRY_DELAY: Duration = Duration::from_secs(2);
 
@@ -77,7 +87,7 @@ pub struct PullEnv {
     pub sums_blake3: Option<Blake3Hex>,
     /// `STAGE_RANGE_JOBS`, default 4; 1 downloads each object as one stream
     pub range_jobs: NonZeroUsize,
-    /// `STAGE_RANGE_BYTES`, default 64 MiB
+    /// `STAGE_RANGE_BYTES`, default 64 MiB, at least 1024
     pub range_bytes: NonZeroU64,
     /// The wait between tries, the hidden test-only `STAGE_RETRY_DELAY_MS` (default 2000)
     pub retry_delay: Duration,
@@ -124,7 +134,11 @@ impl PullEnv {
         let range_bytes = env.parse_or(
             "STAGE_RANGE_BYTES",
             || NonZeroU64::new(DEFAULT_RANGE_BYTES).unwrap_or(NonZeroU64::MIN),
-            |raw| positive(raw).ok_or(PullError::RangeBytes),
+            |raw| {
+                positive(raw)
+                    .filter(|bytes| bytes.get() >= MIN_RANGE_BYTES)
+                    .ok_or(PullError::RangeBytes)
+            },
         )?;
         let retry_delay = env.parse_or(
             "STAGE_RETRY_DELAY_MS",
@@ -217,7 +231,8 @@ async fn pull_run(pull: PullEnv, run: RunName, out: OutDir) -> Result<(), PullEr
     let shown_out = out.root().display().to_string();
     fs::create_dir_all(out.root())
         .map_err(|error| PullError::Io(format!("cannot create {shown_out}"), error))?;
-    out.make_parent(&TreePath::state("x"))?;
+    // held until the pull ends, so two pulls never write the same partials at once
+    let _lock = lock(&out)?;
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(30))
         // a stalled response fails its try instead of hanging the pull
@@ -227,6 +242,7 @@ async fn pull_run(pull: PullEnv, run: RunName, out: OutDir) -> Result<(), PullEr
         .map_err(PullError::HttpClient)?;
     let fetcher = Arc::new(Fetcher::new(
         client,
+        run.clone(),
         format!("{}/{}{run}/", pull.origin, pull.prefix),
         pull.sign(&run),
         out.clone(),
@@ -239,9 +255,13 @@ async fn pull_run(pull: PullEnv, run: RunName, out: OutDir) -> Result<(), PullEr
     ));
 
     // a run is sealed once BLAKE3SUMS exists, and only names in it are ever fetched
-    let sums_partial = out.path(&TreePath::state(&format!("{SUMS_NAME}.partial")));
-    let sums_hash = match fetcher.download_whole(SUMS_NAME, &sums_partial).await {
+    let sums_partial = out.state(&format!("{SUMS_NAME}.partial"))?;
+    let sums_hash = match fetcher
+        .download_whole(SUMS_NAME, &sums_partial, MAX_MANIFEST_BYTES)
+        .await
+    {
         Ok(hash) => hash,
+        Err(error @ FetchError::TooLarge { .. }) => return Err(error.into()),
         Err(error) => {
             eprintln!("cloudlease pull: {error}");
             return Err(PullError::NotSealed(run));
@@ -250,17 +270,17 @@ async fn pull_run(pull: PullEnv, run: RunName, out: OutDir) -> Result<(), PullEr
     if pull.sums_blake3.is_some_and(|pin| *pin.hash() != sums_hash) {
         return Err(PullError::SumsMismatch);
     }
-    let sums_path = out.path(&TreePath::state(SUMS_NAME));
+    let sums_path = out.state(SUMS_NAME)?;
     fs::rename(&sums_partial, &sums_path)
         .map_err(|error| PullError::Io(format!("cannot keep {SUMS_NAME}"), error))?;
-    let manifest = Manifest::parse(&read(&sums_path)?)?;
+    let manifest = Manifest::parse(&read_manifest(&sums_path, SUMS_NAME)?)?;
 
     // ASSEMBLE counts only when this run's BLAKE3SUMS lists it, and is checked against it
     let joined = match manifest.assemble() {
         Some(entry) => {
             let dest = TreePath::state(ASSEMBLE_NAME);
             fetcher.fetch(entry, &dest, Announce::Quiet).await?;
-            manifest.joined(&read(&out.path(&dest))?)?
+            manifest.joined(&read_manifest(&out.path(&dest), ASSEMBLE_NAME)?)?
         }
         None => Vec::new(),
     };
@@ -271,9 +291,8 @@ async fn pull_run(pull: PullEnv, run: RunName, out: OutDir) -> Result<(), PullEr
     for whole in &joined {
         let path = out.make_parent(&TreePath::name(&whole.base))?;
         let is_file = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file());
-        if is_file
-            && block_in_place(|| crate::hash::file(&path)).is_ok_and(|h| h == *whole.hash.hash())
-        {
+        let hash = || crate::hash::reader(no_follow().read(true).open(&path)?);
+        if is_file && block_in_place(hash).is_ok_and(|h| h == *whole.hash.hash()) {
             complete.insert(whole.base.as_str().to_owned());
         }
     }
@@ -303,29 +322,51 @@ async fn pull_run(pull: PullEnv, run: RunName, out: OutDir) -> Result<(), PullEr
     Ok(())
 }
 
-// fetches every entry with up to `jobs` at once; every fetch runs even when some fail
+// takes `.pull/.lock`, refusing to wait for another pull of the same directory
+fn lock(out: &OutDir) -> Result<File, PullError> {
+    let path = out.state(LOCK_NAME)?;
+    let shown = || path.display().to_string();
+    let file = no_follow()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|error| PullError::Io(format!("cannot open {}", shown()), error))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(PullError::Busy(out.root().display().to_string())),
+        Err(TryLockError::Error(error)) => {
+            Err(PullError::Io(format!("cannot lock {}", shown()), error))
+        }
+    }
+}
+
+// fetches every entry with up to `jobs` at once, each finished fetch collected as the next
+// starts; every fetch runs even when some fail
 async fn fetch_all(
     fetcher: &Arc<Fetcher>,
     entries: Vec<manifest::Entry>,
     jobs: NonZeroUsize,
 ) -> Result<(), PullError> {
-    let slots = Arc::new(Semaphore::new(jobs.get()));
+    let mut entries = entries.into_iter();
     let mut tasks = JoinSet::new();
-    for entry in entries {
-        let Ok(slot) = slots.clone().acquire_owned().await else {
-            break;
-        };
-        let fetcher = fetcher.clone();
-        tasks.spawn(async move {
-            let dest = TreePath::name(&entry.name);
-            let result = fetcher.fetch(&entry, &dest, Announce::Pulled).await;
-            drop(slot);
-            result
-        });
-    }
     let mut failed = false;
     let mut stdout = None;
-    while let Some(joined) = tasks.join_next().await {
+    loop {
+        while tasks.len() < jobs.get() {
+            let Some(entry) = entries.next() else {
+                break;
+            };
+            let fetcher = fetcher.clone();
+            tasks.spawn(async move {
+                let dest = TreePath::name(&entry.name);
+                fetcher.fetch(&entry, &dest, Announce::Pulled).await
+            });
+        }
+        let Some(joined) = tasks.join_next().await else {
+            break;
+        };
         match joined {
             Ok(Ok(())) => {}
             Ok(Err(FetchError::Stdout(error))) => {
@@ -353,9 +394,13 @@ async fn fetch_all(
 // once the whole hash matches
 fn join(out: &OutDir, manifest: &Manifest, whole: &Joined) -> Result<(), PullError> {
     let base = whole.base.as_str();
-    let partial_path = out.path(&TreePath::state("join.partial"));
+    let partial_path = out.state("join.partial")?;
     let io_error = |what: String| move |error| PullError::Io(what, error);
-    let mut partial = File::create(&partial_path)
+    let mut partial = no_follow()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&partial_path)
         .map_err(io_error(format!("cannot write {}", partial_path.display())))?;
     let mut hasher = blake3::Hasher::new();
     let mut buffer = vec![0; PULL_BUFFER];
@@ -365,12 +410,14 @@ fn join(out: &OutDir, manifest: &Manifest, whole: &Joined) -> Result<(), PullErr
         .map(|index| format!("{base}{}", index.suffix()))
         .collect();
     for part in &part_names {
-        if manifest.get(part).is_none() {
+        let Some(entry) = manifest.get(part) else {
             return Err(PullError::Lacks(base.to_owned(), part.clone()));
-        }
-        let path = out.root().join(part);
-        let mut file =
-            File::open(&path).map_err(io_error(format!("cannot read {}", path.display())))?;
+        };
+        let path = out.make_parent(&TreePath::name(&entry.name))?;
+        let mut file = no_follow()
+            .read(true)
+            .open(&path)
+            .map_err(io_error(format!("cannot read {}", path.display())))?;
         loop {
             let read = match file.read(&mut buffer) {
                 Ok(0) => break,
@@ -413,8 +460,22 @@ fn join(out: &OutDir, manifest: &Manifest, whole: &Joined) -> Result<(), PullErr
     Ok(())
 }
 
-fn read(path: &Path) -> Result<Vec<u8>, PullError> {
-    fs::read(path).map_err(|error| PullError::Io(format!("cannot read {}", path.display()), error))
+// reads a manifest pull downloaded into `.pull`, refusing more than MAX_MANIFEST_BYTES
+fn read_manifest(path: &Path, name: &str) -> Result<Vec<u8>, PullError> {
+    let mut bytes = Vec::new();
+    no_follow()
+        .read(true)
+        .open(path)
+        .and_then(|file| file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|error| PullError::Io(format!("cannot read {}", path.display()), error))?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(FetchError::TooLarge {
+            name: name.to_owned(),
+            limit: MAX_MANIFEST_BYTES,
+        }
+        .into());
+    }
+    Ok(bytes)
 }
 
 /// Why a `pull` command failed, displayed after the `cloudlease pull: ` prefix
@@ -450,8 +511,8 @@ pub enum PullError {
     /// `STAGE_RANGE_JOBS` is not a positive number
     #[error("STAGE_RANGE_JOBS must be a positive number")]
     RangeJobs,
-    /// `STAGE_RANGE_BYTES` is not a positive number
-    #[error("STAGE_RANGE_BYTES must be a positive number")]
+    /// `STAGE_RANGE_BYTES` is not a number of at least [`MIN_RANGE_BYTES`]
+    #[error("STAGE_RANGE_BYTES must be a number of bytes, at least {MIN_RANGE_BYTES}")]
     RangeBytes,
     /// `STAGE_RETRY_DELAY_MS` is not a number
     #[error("STAGE_RETRY_DELAY_MS must be a whole number of milliseconds")]
@@ -465,6 +526,9 @@ pub enum PullError {
     /// The output directory is `/`
     #[error("the output directory must not be /")]
     RootOut,
+    /// Another pull holds the output directory's lock
+    #[error("another cloudlease pull is writing to {0}; wait for it to finish")]
+    Busy(String),
     /// A path in the output tree leads through a symlink or a non-directory
     #[error(transparent)]
     Tree(#[from] TreeError),

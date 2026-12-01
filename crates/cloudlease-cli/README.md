@@ -74,7 +74,7 @@ the binary, so a replaced release asset cannot swap what runs. `infra/aws-machin
 | `STAGE_URL_HOURS` | `pull`, `pull sign` | `6`, from 1 to 168 |
 | `STAGE_JOBS` | `pull` | `8` objects at once |
 | `STAGE_RANGE_JOBS` | `pull` | `4` byte ranges of one object at once; `1` downloads each object as one stream |
-| `STAGE_RANGE_BYTES` | `pull` | `67108864` (64 MiB) per range |
+| `STAGE_RANGE_BYTES` | `pull` | `67108864` (64 MiB) per range, at least `1024` |
 | `WRANGLER` | `deploy` | `npx wrangler` |
 
 An empty variable counts as unset.
