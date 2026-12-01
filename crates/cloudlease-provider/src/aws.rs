@@ -50,6 +50,7 @@ pub use signing::{AwsCredentials, AwsRegion};
 use crate::{
     error::{ProviderError, ProviderErrorCode, ProviderResult},
     provider::{CloudProvider, CreateSpec, Presence},
+    trust::{Trusted, TrustedBoot},
     validated::validated,
 };
 use signing::hex_lower;
@@ -180,6 +181,7 @@ pub struct AwsInstanceSpec {
 
 impl CreateSpec for AwsInstanceSpec {
     type Kind = AwsKind;
+    type Boot = TrustedBoot;
 
     fn kind(&self) -> AwsKind {
         AwsKind::Instance
@@ -502,6 +504,7 @@ impl<C: Ec2> Aws<C> {
 }
 
 impl<C: Ec2> CloudProvider for Aws<C> {
+    type Trust = Trusted;
     type Kind = AwsKind;
     type Spec = AwsInstanceSpec;
 
@@ -566,6 +569,7 @@ pub struct RegionalSpec {
 
 impl CreateSpec for RegionalSpec {
     type Kind = AwsKind;
+    type Boot = TrustedBoot;
 
     fn kind(&self) -> AwsKind {
         AwsKind::Instance
@@ -610,6 +614,7 @@ impl<'a, C: Ec2> AwsRegions<'a, C> {
 }
 
 impl<C: Ec2> CloudProvider for AwsRegions<'_, C> {
+    type Trust = Trusted;
     type Kind = AwsKind;
     type Spec = RegionalSpec;
 

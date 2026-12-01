@@ -29,9 +29,9 @@ use cloudlease_provider::{
     rest::RetryPolicy,
     sweep::{ConfirmPolicy, DeleteOutcome, delete_doomed},
     vast::{
-        ClientOptions, CountryCode, CudaVersion, GpuName, ImageLogin, ImageRef, OfferCandidates,
-        OfferFilter, ReliabilityPercent, Vast, VastApiKey, VastClient, VastInstanceSpec, VastKind,
-        VastSpec, VastStatus,
+        BootstrapEnv, ClientOptions, CountryCode, CudaVersion, GpuName, ImageLogin, ImageRef,
+        OfferCandidates, OfferFilter, ReliabilityPercent, UntrustedBoot, Vast, VastApiKey,
+        VastClient, VastInstanceSpec, VastKind, VastSpec, VastStatus,
     },
 };
 use serde_json::{Value, json};
@@ -176,7 +176,7 @@ impl FakeApi {
             "label": instance.label,
             "actual_status": instance.status,
             "instance_api_key": "INSTANCE-API-KEY",
-            "extra_env": [["BOOT", "BOOTSTRAP-TOKEN"]],
+            "extra_env": [["CLOUDECK_BOOTSTRAP_TOKEN", "BOOTSTRAP-TOKEN"]],
             "onstart": "ONSTART-SECRET",
             "jupyter_token": "JUPYTER-SECRET",
         })
@@ -381,12 +381,18 @@ fn filter() -> OfferFilter {
 fn instance_spec() -> VastInstanceSpec {
     VastInstanceSpec {
         offer_filter: filter(),
-        image: ImageRef::parse(format!("ghcr.io/acme/worker@sha256:{DIGEST}")).unwrap(),
-        image_login: Some(ImageLogin::parse("bot", "REGISTRY-PASSWORD", "ghcr.io").unwrap()),
-        args: vec!["/bin/sh".to_owned(), "-c".to_owned(), "run".to_owned()],
-        env: [("BOOT".to_owned(), "BOOTSTRAP-TOKEN".to_owned())]
-            .into_iter()
-            .collect(),
+        boot: UntrustedBoot {
+            image: ImageRef::parse(format!("ghcr.io/acme/worker@sha256:{DIGEST}")).unwrap(),
+            command: vec!["/bin/sh".to_owned(), "-c".to_owned(), "run".to_owned()],
+            bootstrap: BootstrapEnv::new(
+                "https://queue.example.test/v1/bootstrap",
+                "BOOTSTRAP-TOKEN",
+                "q_gpu",
+                "w_0123",
+            )
+            .unwrap(),
+            registry_auth: Some(ImageLogin::parse("bot", "REGISTRY-PASSWORD", "ghcr.io").unwrap()),
+        },
     }
 }
 
@@ -473,7 +479,12 @@ fn creates_an_instance_labeled_with_the_exact_tags_from_a_digest_pinned_image() 
             "label": label,
             "runtype": "args",
             "args": ["/bin/sh", "-c", "run"],
-            "env": {"BOOT": "BOOTSTRAP-TOKEN"},
+            "env": {
+                "CLOUDECK_BOOTSTRAP_URL": "https://queue.example.test/v1/bootstrap",
+                "CLOUDECK_BOOTSTRAP_TOKEN": "BOOTSTRAP-TOKEN",
+                "CLOUDECK_WORK_QUEUE_ID": "q_gpu",
+                "CLOUDECK_WORKER_ID": "w_0123",
+            },
             "cancel_unavail": true,
             "target_state": "running",
         })
@@ -498,8 +509,7 @@ fn an_open_filter_leaves_out_verified_geolocation_and_cuda() {
     spec.offer_filter.verified_only = false;
     spec.offer_filter.geolocations.clear();
     spec.offer_filter.min_cuda = None;
-    spec.image_login = None;
-    spec.env.clear();
+    spec.boot.registry_auth = None;
 
     block_on(
         harness
@@ -516,7 +526,17 @@ fn an_open_filter_leaves_out_verified_geolocation_and_cuda() {
     assert_eq!(search["rentable"], json!({"eq": true}));
     let rent = api.bodies[1].as_object().unwrap();
     assert!(!rent.contains_key("image_login"));
-    assert_eq!(rent["env"], json!({}));
+    // the bootstrap variables are the whole environment, whatever else the spec leaves out
+    let env = rent["env"].as_object().unwrap();
+    assert_eq!(
+        env.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "CLOUDECK_BOOTSTRAP_TOKEN",
+            "CLOUDECK_BOOTSTRAP_URL",
+            "CLOUDECK_WORKER_ID",
+            "CLOUDECK_WORK_QUEUE_ID",
+        ]
+    );
 }
 
 #[test]
