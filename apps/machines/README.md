@@ -34,11 +34,18 @@ Bodies:
   `spend_cap_cents` is a whole number of US cents from 1 up to `run_spend_cap_usd`, which
   applies when it is absent; a retry must repeat it, or leave it out again.
 - machine create: `{request_id, hostname, boot: {prepare?: {scratch?, toolchain?}, files:
-  [{path, mode, content}], run: [[argv]]}}`. `prepare` is optional (see [Boot](#boot)).
+  [{path, mode, content}], run: [[argv]]}, min_runtime_secs?}`. `prepare` is optional (see
+  [Boot](#boot)).
   `boot` is at most 32 KiB as JSON, 16 files and 8 commands, and must render to at most
   64 KiB of user data (on Latitude.sh, once wrapped in base64 cloud-config, so about 48 KiB of
   script; on AWS, 16 KiB, EC2's limit); anything else is `400 invalid_boot` before a machine
-  is admitted.
+  is admitted. `min_runtime_secs`, such as a job's kill-after, is how long the machine must
+  be able to work once booted: a create whose lease could not last the run's boot grace
+  plus that (by the run's deadline or the class's `max_hours`) is refused with
+  `409 run_ended`, and one the run's spend cap could not pay for, with every live machine
+  billed for the same window and 5 minutes of teardown for the new one, with
+  `429 spend_cap_reached`. Both come before the gate, so no capacity is bought for work that
+  cannot finish, and both only grow more likely as the run goes on.
 - run release: `{"reason": "requested"}`
 - lease release: `{"reason": "requested" | "idle" | "done"}`
 - renew: `{}`
@@ -386,13 +393,26 @@ started billing increment is billed in full:
   would take the run past it is refused with `spend_cap_reached`, and is checked again
   after the gate answers. A machine counts from its admission, while its create is still
   in flight. A run may spend exactly its cap; when accrued spend passes it, the run object
-  ends the run, releases every machine with reason `spend_cap`, and alerts.
+  saves the end, releases every machine with reason `spend_cap`, and alerts once. Every
+  alarm and renew applies a saved end to any lease still live, so a shutdown cut short
+  partway resumes and no lease of an ended run renews.
+- **Cap versus deadline**: a run is admitted whatever its cap and deadline, so a cap below
+  `price_per_hour` times the time to its deadline ends the run early: $4.50 at $1.96 an hour
+  lasts 137.7 minutes of a 165 minute run. A client that sends `min_runtime_secs` has each
+  create checked against the cap that is left, as above; one that does not learns only from
+  the `spend_cap` release.
+- **What a cap covers**: each machine is counted until cleanup confirms it gone, which runs
+  on past the moment the provider stops billing (EC2 stops at `shutting-down`), so the
+  counted spend can pass the cap by a delete's few seconds to minutes while the real bill
+  passes it by little more than the time the alarm takes to send the deletes. Whatever a
+  class's `price_per_hour_usd` leaves out, such as AWS data sent to the internet or S3
+  staging storage, is not counted at all.
 - **Per hour**: a rate cap. Every machine not yet confirmed gone holds a permit in the
   `Gate` object weighted by its class's price in cents per hour, rounded up. A create whose
   permit would take the total past `HOURLY_SPEND_CAP_CENTS` is refused with
   `spend_cap_reached`, and alerts. A permit is returned once its machine is confirmed gone,
-  or at once when phoenixNAP or Latitude.sh refused the create for stock in every location
-  or site, since nothing billed was created. A create that failed any other way keeps its permit until cleanup confirms
+  or at once when phoenixNAP, Latitude.sh or EC2 refused the create for stock in every
+  location, site or pool, since nothing billed was created. A create that failed any other way keeps its permit until cleanup confirms
   the machine gone, which takes at least the two minute tag search.
 
 A run counts every machine at the class price and billing stored when the run was
