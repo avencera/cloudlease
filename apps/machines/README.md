@@ -179,13 +179,20 @@ type has the same vCPUs and at least the primary type's memory and NVMe, except 
 asks for `aws-m6id-32xl`. Each class's comment lists the Spot prices its max price came
 from; check them with `aws ec2 describe-spot-price-history` before a run.
 
-The committed `HOURLY_SPEND_CAP_CENTS` (96) and `run_spend_cap_usd` ($1) are test limits:
-the Worker refuses every class above $0.96 an hour with `spend_cap_reached`, and a client
-may not ask for a run cap above the config's. Raise both in the deploy's config for a run
-(one `aws-m6id-32xl` at $4.29 needs 429 cents). A build refuses a config in another
-build's form, such as AWS classes that name their own zones and launch template or a
-`class_vars` var left unset, answering `503` on every route, so deploy each build with the
-vars of the same commit.
+The committed `HOURLY_SPEND_CAP_CENTS` (96) and `run_spend_cap_usd` ($1) are test limits,
+and a run on a large class raises both in the deploy's config. `HOURLY_SPEND_CAP_CENTS` is
+a rate, in cents per hour, over every machine not yet confirmed gone, so at 96 the Worker
+refuses every class above $0.96 an hour with `spend_cap_reached`. `run_spend_cap_usd` is a
+total, the most one run may spend, and is the run's cap when its create sends no
+`spend_cap_cents`; a client may ask for less but never more. One `aws-m6id-32xl` at $4.29 an
+hour needs an hourly cap of at least 429, and a two hour run of it needs a total of at least
+$8.58, from `run_spend_cap_usd` or the run's `spend_cap_cents`; a run whose total covers
+only one hour ends with reason `spend_cap` after about an hour.
+
+A build refuses a config in another build's form, such as AWS classes that name their own
+zones and launch template or a `class_vars` var left unset: health answers `503`, and
+creating a run or a machine answers `500 internal`, while reads of existing runs still
+work. Deploy each build with the vars of the same commit.
 
 The root volume is gp3 at its baseline of 3,000 IOPS and 125 MiB/s unless the class sets
 both `root_volume_iops` and `root_volume_throughput_mibps`, as one that uses a large root
