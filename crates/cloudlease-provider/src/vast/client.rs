@@ -290,6 +290,12 @@ impl<T: HttpTransport, R: Runtime> VastClient<T, R> {
             Err(error) if error.code == ProviderErrorCode::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
+        // a refused read carries `instances: null` too, which must not read as absence
+        if refused(&value) {
+            return Err(ProviderError::invalid_response(failure_message(
+                operation, &value,
+            )));
+        }
         let instance = value.get("instances").ok_or_else(|| {
             ProviderError::invalid_response(format!("{operation} has no instances"))
         })?;

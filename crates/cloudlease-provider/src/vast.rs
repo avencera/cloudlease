@@ -13,7 +13,8 @@
 //! [`CloudProvider::create`] searches offers cheapest first and rents them in turn. An offer
 //! taken before the rent (`404` or `410`) moves on to the next candidate; any answer that does
 //! not prove the rent failed stops at once, so one generation never rents two contracts, and
-//! the caller finds the instance by label.
+//! the caller finds the instance by label. No offer is rented once the owner's ceiling has
+//! passed, since the pauses between candidates can outlast the lease.
 //!
 //! The adapter lists the account with the unpaginated `GET /api/v0/instances/`, so
 //! [`CloudProvider::find`] and [`CloudProvider::inventory`] see every instance. An instance
@@ -452,7 +453,12 @@ impl<T: HttpTransport, R: Runtime> Vast<T, R> {
             .collect())
     }
 
-    async fn rent(&self, spec: &VastInstanceSpec, label: String) -> ProviderResult<ResourceId> {
+    async fn rent(
+        &self,
+        owner: &OwnerTags,
+        spec: &VastInstanceSpec,
+        label: String,
+    ) -> ProviderResult<ResourceId> {
         let filter = &spec.offer_filter;
         let offers = self.client.search_offers(offer_search_body(filter)).await?;
         let body = instance_body(spec, label);
@@ -466,6 +472,18 @@ impl<T: HttpTransport, R: Runtime> Vast<T, R> {
                     .runtime()
                     .sleep(self.client.candidate_interval())
                     .await;
+            }
+            // the pauses between candidates can outlast the lease, and an instance rented past
+            // its ceiling would bill until the sweep destroys it
+            if let Some(ceiling) = owner.ceiling {
+                let now_seconds = self.client.runtime().now_millis() / 1_000;
+                if now_seconds >= ceiling.as_unix_seconds() {
+                    return Err(ProviderError::new(
+                        ProviderErrorCode::Conflict,
+                        false,
+                        "the lease ceiling passed before an offer was rented",
+                    ));
+                }
             }
             match self.client.create_instance(offer, body.clone()).await? {
                 Rented::Created(id) => return resource_id(id),
@@ -625,7 +643,7 @@ impl<T: HttpTransport, R: Runtime> CloudProvider for Vast<T, R> {
         let label = self.label(owner, spec.kind());
 
         match spec {
-            VastSpec::Instance(spec) => self.rent(spec, label).await,
+            VastSpec::Instance(spec) => self.rent(owner, spec, label).await,
         }
     }
 

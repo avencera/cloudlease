@@ -735,6 +735,41 @@ fn presence_reads_null_and_404_as_absent_and_stopped_instances_as_present() {
 
     let error = block_on(harness.provider.presence(VastKind::Instance, &id("abc"))).unwrap_err();
     assert_eq!(error.code, ProviderErrorCode::Validation);
+
+    // a refused read also carries a null instance, which must never confirm a delete
+    harness.api.borrow_mut().forced.insert(
+        "GET /api/v0/instances/5/".to_owned(),
+        vec![Forced::Status(
+            200,
+            json!({ "success": false, "error": "server_busy", "instances": null }),
+        )],
+    );
+    let error = block_on(harness.provider.presence(VastKind::Instance, &id("5"))).unwrap_err();
+    assert_eq!(error.code, ProviderErrorCode::InvalidResponse);
+    assert_eq!(error.message(), "read instance was refused: server_busy");
+}
+
+#[test]
+fn no_offer_is_rented_once_the_ceiling_passes_between_candidates() {
+    let harness = Harness::new();
+    // a millisecond before the ceiling second, so only the candidate pause crosses it
+    harness.runtime.now.set(1_795_999_999_999);
+    {
+        let mut api = harness.api.borrow_mut();
+        api.offers = vec![1, 2];
+        api.taken = BTreeMap::from([(1, 410)]);
+    }
+    let mut owner = owner_tags("run_1", 1);
+    owner.ceiling = Some(Ceiling::at_or_before(at(1_796_000_000_000)));
+
+    let error = block_on(harness.provider.create(&owner, &spec())).unwrap_err();
+
+    assert_eq!(
+        (error.code, error.retryable),
+        (ProviderErrorCode::Conflict, false)
+    );
+    assert_eq!(count(&harness, "PUT"), 1);
+    assert!(harness.api.borrow().instances.is_empty());
 }
 
 #[test]
@@ -1075,6 +1110,8 @@ fn an_expired_holding_finds_and_destroys_an_instance_whose_rent_answer_was_lost(
 #[test]
 fn the_sweep_destroys_instances_past_their_ceiling_and_leaves_unrecognized_ones() {
     let harness = Harness::new();
+    // the instances are rented before either ceiling
+    harness.runtime.now.set(0);
     harness.api.borrow_mut().offers = vec![1];
     let mut expired = owner_tags("run_1", 1);
     expired.ceiling = Some(Ceiling::at_or_before(at(1_000_000)));
