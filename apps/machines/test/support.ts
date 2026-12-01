@@ -25,6 +25,7 @@ export interface ReleaseView {
   reason: string;
   by: string;
   at: string;
+  out_of_stock: boolean;
 }
 
 export interface LeaseView {
