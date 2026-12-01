@@ -14,8 +14,9 @@
 //!
 //! An AWS machine is one Spot instance whose root volume and network interface are deleted
 //! with it. It is a one-time request that terminates on interruption, so EC2 never leaves a
-//! stopped instance or a volume behind for the sweep; cleanup cancels a one-time request EC2
-//! left open after its instance terminated. One launch offers
+//! stopped instance or a volume behind for the sweep; cleanup tries to cancel a one-time
+//! request EC2 left open after its instance terminated, but never waits on that cancel. One
+//! launch offers
 //! EC2 every pool of the class at once, and EC2's `price-capacity-optimized` allocation picks
 //! the pool least likely to be interrupted.
 
