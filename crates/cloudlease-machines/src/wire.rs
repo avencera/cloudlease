@@ -174,6 +174,11 @@ pub struct ReleaseView {
     pub by: ReleasedBy,
     /// When
     pub at: Timestamp,
+    /// Whether the provider refused the create for lack of capacity in every place the
+    /// class names, so nothing was created or billed and its hourly-cap permit went back at
+    /// once; the reason is then `create_failed`
+    #[serde(default)]
+    pub out_of_stock: bool,
 }
 
 /// A lease as the API returns it

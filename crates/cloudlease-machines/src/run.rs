@@ -56,6 +56,27 @@ pub enum RunEnd {
     },
 }
 
+impl RunEnd {
+    /// Returns how this end revokes each lease of the run that is still live
+    ///
+    /// A saved run end stands for the revoke of every lease, so the run object applies it
+    /// again on every alarm and renew until no lease is left: a shutdown cut short by a
+    /// failure partway resumes, and no lease of an ended run renews.
+    #[must_use]
+    pub const fn lease_end(self) -> LeaseEnd<'static> {
+        match self {
+            Self::Requested { .. } => LeaseEnd::Revoke {
+                reason: ReleaseReason::RunReleased,
+                by: ReleasedBy::Client,
+            },
+            Self::SpendCap { .. } => LeaseEnd::Revoke {
+                reason: ReleaseReason::SpendCap,
+                by: ReleasedBy::Cloudlease,
+            },
+        }
+    }
+}
+
 /// One run, fixed at create except for its end
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RunRecord {
@@ -645,8 +666,13 @@ pub fn lease_view(
                 reason: release.reason,
                 by: release.by,
                 at: Timestamp(release.at),
+                out_of_stock: false,
             })
-            .or_else(|| fallback_release(holding)),
+            .or_else(|| fallback_release(holding))
+            .map(|view| ReleaseView {
+                out_of_stock: admitted.out_of_stock,
+                ..view
+            }),
         gone_at,
     }
 }
@@ -689,6 +715,7 @@ fn fallback_release(holding: &Holding<MachineKind>) -> Option<ReleaseView> {
         reason,
         by: ReleasedBy::Cloudlease,
         at: Timestamp(at),
+        out_of_stock: false,
     })
 }
 

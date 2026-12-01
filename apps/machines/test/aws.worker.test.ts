@@ -140,7 +140,8 @@ describe("AWS Spot machines in miniflare", () => {
     const response = await call("POST", `/v1/runs/${run.run_id}/machines`, CLIENT, machineBody("hb-spot-capacity-2"));
     expect(response.status).toBe(201);
     const failed = (await response.json()) as LeaseView;
-    expect(failed.release).toMatchObject({ reason: "create_failed", by: "cloudlease" });
+    // a capacity refusal is a failed create, marked out of stock: nothing was created
+    expect(failed.release).toMatchObject({ reason: "create_failed", by: "cloudlease", out_of_stock: true });
     expect(ec2.named("hb-spot-capacity-2")).toBeUndefined();
     expect(ec2.launches()).toHaveLength(2);
     expect(ntfy.titles()).toEqual(["cloudlease: machine create failed in run pool-spot"]);
