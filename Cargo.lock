@@ -121,6 +121,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cloudlease-queue"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "cloudlease-provider",
+ "getrandom 0.3.4",
+ "hmac",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "cloudlease-test-worker"
 version = "0.1.0"
 dependencies = [
@@ -836,6 +852,7 @@ checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "getrandom 0.4.3",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 

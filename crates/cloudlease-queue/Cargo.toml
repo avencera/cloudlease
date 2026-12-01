@@ -1,0 +1,23 @@
+[package]
+name = "cloudlease-queue"
+description = "Leased-work queue domain, worker profiles, managed pools and the byte-stable work protocol v2 and v3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+cloudlease-provider.workspace = true
+getrandom.workspace = true
+hmac.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

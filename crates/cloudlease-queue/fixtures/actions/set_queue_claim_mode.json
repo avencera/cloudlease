@@ -1,0 +1,1 @@
+{"version":2,"action":"set_queue_claim_mode","payload":{"queue_id":"01912345-6789-7abc-8def-0123456789ab","mutation_id":"01912345-6789-7abc-8def-0123456789ac","claim_mode":"paused"}}

@@ -1,0 +1,31 @@
+[
+  {
+    "document": {
+      "content_digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "byte_length": 0,
+      "media_type": "text/plain",
+      "location": "file:///tmp/empty"
+    },
+    "canonical": "{\"content_digest\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"byte_length\":0,\"media_type\":\"text/plain\",\"location\":\"file:///tmp/empty\",\"compression\":null}"
+  },
+  {
+    "document": {
+      "content_digest": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "byte_length": 1048576,
+      "media_type": "application/octet-stream",
+      "location": "s3://cloudeck-artifacts/run-42/output.bin",
+      "compression": "zstd"
+    },
+    "canonical": "{\"content_digest\":\"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\",\"byte_length\":1048576,\"media_type\":\"application/octet-stream\",\"location\":\"s3://cloudeck-artifacts/run-42/output.bin\",\"compression\":\"zstd\"}"
+  },
+  {
+    "document": {
+      "content_digest": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+      "byte_length": 1099511627776,
+      "media_type": "application/x-tar",
+      "location": "cas://sha256/2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+      "compression": "gzip"
+    },
+    "canonical": "{\"content_digest\":\"2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae\",\"byte_length\":1099511627776,\"media_type\":\"application/x-tar\",\"location\":\"cas://sha256/2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae\",\"compression\":\"gzip\"}"
+  }
+]

@@ -1,0 +1,1 @@
+{"version":3,"action":"resolve_artifact_access","payload":{"lease":{"queue_id":"01912345-6789-7abc-8def-0123456789ab","unit_id":"unit-a","worker_id":"worker-a","lease_id":"01010101010101010101010101010101"},"spec":{"location":"s3://bucket/model.bin","operation":"read","not_after_unix_seconds":1789000000},"mutation_id":"01912345-6789-7abc-8def-0123456789ac"}}
