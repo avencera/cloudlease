@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Display, Formatter};
+use std::num::NonZeroU64;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
@@ -91,6 +92,13 @@ impl Env {
     }
 }
 
+/// Parses `^[1-9][0-9]*$` as a number, as the scripts checked counts: no sign, no leading
+/// zero, nothing past `u64`
+pub fn positive(raw: &str) -> Option<NonZeroU64> {
+    let digits = raw.bytes().all(|b| b.is_ascii_digit()) && !raw.starts_with('0');
+    digits.then(|| raw.parse().ok()).flatten()
+}
+
 impl NonEmptyEnv {
     /// The value as text
     pub fn as_str(&self) -> &str {
@@ -116,7 +124,7 @@ mod tests {
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::PermissionsExt;
 
-    use super::{Env, MissingEnv};
+    use super::{Env, MissingEnv, positive};
     use crate::types::StagePrefix;
 
     #[test]
@@ -134,6 +142,18 @@ mod tests {
             .parse_or("STAGE_PREFIX", StagePrefix::default, StagePrefix::parse)
             .unwrap();
         assert_eq!(prefix.as_str(), "staging/");
+    }
+
+    #[test]
+    fn positive_numbers_are_plain_digits() {
+        assert_eq!(positive("8").map(|n| n.get()), Some(8));
+        assert_eq!(
+            positive("18446744073709551615").map(|n| n.get()),
+            Some(u64::MAX)
+        );
+        for bad in ["", "0", "08", "+8", "-1", "8 ", "x", "18446744073709551616"] {
+            assert_eq!(positive(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

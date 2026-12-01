@@ -198,6 +198,14 @@ impl ManifestName {
         self.0 == ASSEMBLE_NAME
     }
 
+    /// The split file this name is a part of, as `^(.+)\.part-[0-9]{4}$` takes it, or `None`
+    /// when it carries no part suffix
+    pub fn part_base(&self) -> Option<&str> {
+        split_part_suffix(&self.0)
+            .map(|(base, _)| base)
+            .filter(|base| !base.is_empty())
+    }
+
     /// The name as text
     pub fn as_str(&self) -> &str {
         &self.0
@@ -432,6 +440,48 @@ impl Display for StagePrefix {
     }
 }
 
+/// An S3 bucket name, the rule `mint` has always checked
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BucketName(String);
+
+/// A bucket that is not shaped like an S3 bucket name
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("STAGE_BUCKET is not a bucket name: {0}")]
+pub struct BucketNameError(pub String);
+
+impl BucketName {
+    /// Parses `^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`
+    pub fn parse(raw: &str) -> Result<Self, BucketNameError> {
+        let valid = match raw.as_bytes() {
+            [first, middle @ .., last] => {
+                is_lower_alnum(*first)
+                    && is_lower_alnum(*last)
+                    && (1..=61).contains(&middle.len())
+                    && middle
+                        .iter()
+                        .all(|b| is_lower_alnum(*b) || matches!(b, b'.' | b'-'))
+            }
+            _ => false,
+        };
+        if valid {
+            Ok(Self(raw.to_owned()))
+        } else {
+            Err(BucketNameError(raw.to_owned()))
+        }
+    }
+
+    /// The bucket as text
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Display for BucketName {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 fn is_lower_alnum(byte: u8) -> bool {
     byte.is_ascii_lowercase() || byte.is_ascii_digit()
 }
@@ -496,8 +546,8 @@ impl Display for AwsRegion {
 #[cfg(test)]
 mod tests {
     use super::{
-        AwsRegion, Blake3Hex, ManifestName, ObjectName, ObjectNameError, PartCount, PartIndex,
-        PartName, RunName, StagePrefix,
+        AwsRegion, Blake3Hex, BucketName, ManifestName, ObjectName, ObjectNameError, PartCount,
+        PartIndex, PartName, RunName, StagePrefix,
     };
 
     #[test]
@@ -684,6 +734,46 @@ mod tests {
                 format!("STAGE_PREFIX must be one path segment ending in a slash: {bad}")
             );
         }
+    }
+
+    #[test]
+    fn bucket_names_follow_mints_rule() {
+        for good in ["bucket", "a.b-c", "abc", &"a".repeat(63)] {
+            assert_eq!(BucketName::parse(good).unwrap().as_str(), good);
+        }
+        for bad in [
+            "ab",
+            "-ab",
+            "ab-",
+            "Bucket",
+            "a_b",
+            "a/b",
+            "",
+            &"a".repeat(64),
+        ] {
+            assert_eq!(
+                BucketName::parse(bad).unwrap_err().to_string(),
+                format!("STAGE_BUCKET is not a bucket name: {bad}")
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_part_bases_take_the_longest_prefix() {
+        let base = |raw: &str| {
+            ManifestName::parse(raw)
+                .unwrap()
+                .part_base()
+                .map(str::to_owned)
+        };
+        assert_eq!(base("big.bin.part-0001").as_deref(), Some("big.bin"));
+        assert_eq!(
+            base("x.part-0000.part-0001").as_deref(),
+            Some("x.part-0000")
+        );
+        assert_eq!(base("a.bin"), None);
+        assert_eq!(base(".part-0001"), None);
+        assert_eq!(base("a.part-001"), None);
     }
 
     #[test]
