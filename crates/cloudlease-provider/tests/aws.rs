@@ -868,11 +868,11 @@ fn a_refused_one_time_cancel_never_holds_up_the_terminate() {
         ]
     );
 
-    // any other failure retries the delete, which cancels once EC2 answers
+    // any other failure is let go too, and a later pass that still lists the request
+    // cancels it once EC2 answers
     aws.ec2().0.borrow_mut().cancel_failure =
         Some(ProviderError::new(ProviderErrorCode::Network, true, "down"));
-    let error = block_on(aws.delete_owned(&owner, &id)).unwrap_err();
-    assert_eq!(error.code, ProviderErrorCode::Network);
+    block_on(aws.delete_owned(&owner, &id)).unwrap();
     aws.ec2().0.borrow_mut().cancel_failure = None;
     block_on(aws.delete_owned(&owner, &id)).unwrap();
     assert_eq!(

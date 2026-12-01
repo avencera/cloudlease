@@ -482,33 +482,22 @@ impl<C: Ec2> Aws<C> {
             ignore_not_found(self.ec2.terminate_instance(id.as_str().to_owned()).await)?;
         }
         if let Some(request) = one_time {
-            self.cancel_one_time(request).await?;
+            self.cancel_one_time(request).await;
         }
 
         Ok(())
     }
 
-    /// Cancels a one-time request left open by its terminated instance
+    /// Tries to cancel a one-time request left open by its terminated instance
     ///
     /// EC2 launches nothing more from a one-time request, but it was seen to leave a fleet's
-    /// `active`/`fulfilled` after the instance terminated (2026-12-01), so cleanup cancels it
-    /// after the terminate, where a failure can no longer keep the instance running. A
-    /// fleet cannot tag the request, so a policy that allows only tagged cancels refuses
-    /// this one; that refusal leaves a request that costs nothing and launches nothing, so
-    /// it never holds up the instance's cleanup. Any other failure retries the delete, and
-    /// each pass reads the request again until its state is terminal.
-    async fn cancel_one_time(&self, request: AwsSpotInstanceRequest) -> ProviderResult<()> {
-        match self.ec2.cancel_spot_instance_request(request.id).await {
-            Err(error)
-                if matches!(
-                    error.code,
-                    ProviderErrorCode::NotFound | ProviderErrorCode::PermissionDenied
-                ) =>
-            {
-                Ok(())
-            }
-            result => result,
-        }
+    /// `active`/`fulfilled` after the instance terminated (2026-12-01). A fleet cannot tag
+    /// the request, and the cleanup policy allows cancels only of tagged ones, so EC2 refuses
+    /// this cancel today. Whatever the outcome, the request costs nothing and launches
+    /// nothing, so no failure here holds up the instance's cleanup or its permit; the cancel
+    /// is tried again on each pass while the instance is still listed.
+    async fn cancel_one_time(&self, request: AwsSpotInstanceRequest) {
+        let _ = self.ec2.cancel_spot_instance_request(request.id).await;
     }
 
     // one token per launch: a repeat with other pools is refused by EC2 as a parameter
