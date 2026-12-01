@@ -1,0 +1,83 @@
+name: Release
+
+# a cli-vX.Y.Z tag publishes static cloudlease binaries that machines download without a token
+on:
+  push:
+    tags: ['cli-v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          # native runners for each arch, so no cross C toolchain is involved
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    env:
+      # aws-lc-sys and blake3 compile C with cc, which would otherwise look for <triple>-gcc
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build
+        run: cargo build --locked --profile dist -p cloudlease-cli --target ${{ matrix.target }}
+      - name: Check the binary
+        run: |
+          bin=cloudlease-${{ matrix.target }}
+          cp target/${{ matrix.target }}/dist/cloudlease "$bin"
+          file "$bin"
+          # a static binary has no program interpreter and no shared library to load
+          if readelf -lW "$bin" | grep -q 'program interpreter'; then
+            echo "$bin is dynamically linked" >&2
+            exit 1
+          fi
+          if readelf -dW "$bin" | grep -q '(NEEDED)'; then
+            echo "$bin needs shared libraries" >&2
+            exit 1
+          fi
+          version=$(./"$bin" --version)
+          if [ "$version" != "cloudlease ${GITHUB_REF_NAME#cli-v}" ]; then
+            echo "tag $GITHUB_REF_NAME does not match $version" >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cloudlease-${{ matrix.target }}
+          path: cloudlease-${{ matrix.target }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cloudlease-*
+          merge-multiple: true
+      - name: Write SHA256SUMS
+        run: sha256sum cloudlease-* > SHA256SUMS && cat SHA256SUMS
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "$GITHUB_REF_NAME"
+          --repo "$GITHUB_REPOSITORY"
+          --title "$GITHUB_REF_NAME"
+          --generate-notes
+          cloudlease-* SHA256SUMS
