@@ -126,18 +126,59 @@
             "pnap-s2-large",
             "pnap-s2-small",
             "lat-m4-medium",
+            "aws-c8a-2xl",
             "aws-c8a-4xl",
+            "aws-c8a-8xl",
+            "aws-c8a-16xl",
+            "aws-c8a-24xl",
             "aws-c8a-48xl",
+            "aws-m7a-4xl",
+            "aws-m7a-8xl",
+            "aws-m7a-16xl",
+            "aws-c6id-l",
+            "aws-c6id-xl",
             "aws-c6id-24xl",
-            "aws-c6id-32xl"
+            "aws-c6id-32xl",
+            "aws-m6id-2xl",
+            "aws-m6id-4xl",
+            "aws-m6id-8xl",
+            "aws-m6id-16xl",
+            "aws-m6id-24xl",
+            "aws-m6id-32xl",
+            "aws-i4i-l",
+            "aws-i4i-xl",
+            "aws-i4i-2xl",
+            "aws-i4i-4xl",
+            "aws-i4i-8xl",
+            "aws-i4i-16xl"
           ]
         }
       }
     },
     "MACHINES_CLASSES_AWS_EBS": {
-      // AWS classes whose scratch, if any, is their EBS root
-      // Spot in us-east-1 on 2026-11-24: c8a.4xlarge $0.29 in 1f, $0.37 in 1b, $0.40 in 1d;
-      // c7a.4xlarge $0.27 to $0.40
+      // c8a and c7a classes on EBS only: a 50 GiB gp3 root at gp3's baseline, unless a class
+      // provisions more. 8a and 7a vCPUs are whole cores. Spot below is in us-east-1f / 1b / 1d
+      // on 2026-12-01 at 2:54 PM CT, with the primary type's 7-day high. A class's max price is
+      // about 1.15 times that high, rounded up to the cent; its price adds $0.0105 an hour,
+      // rounded up, for the root ($0.0055 for 50 GiB of gp3 at $0.08 per GiB-month, 730 hours a
+      // month) and $0.005 for the public IPv4 address. A fallback type above the max price is
+      // skipped in that pool. max_hours above max_run_hours is capped by the run's deadline
+
+      // c8a.2xlarge: 8 vCPU, 16 GiB, up to 15 Gbps; Spot $0.167 / $0.191 / $0.160, 7-day high
+      // $0.191. Fallback c7a.2xlarge: 8 vCPU, 16 GiB, up to 12.5 Gbps; Spot $0.165 / $0.181 /
+      // $0.160
+      "aws-c8a-2xl": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "instance_types": ["c8a.2xlarge", "c7a.2xlarge"],
+        "root_volume_gib": 50,
+        "spot_max_price_usd": "0.22",
+        "price_per_hour_usd": "0.24",
+        "max_hours": 4
+      },
+      // c8a.4xlarge $0.29 in 1f, $0.37 in 1b, $0.40 in 1d on 2026-11-24, c7a.4xlarge $0.27 to
+      // $0.40; on 2026-12-01 c8a.4xlarge $0.313 / $0.308 / $0.289 (7-day high $0.400) and
+      // c7a.4xlarge $0.345 / $0.292 / $0.312
       "aws-c8a-4xl": {
         "provider": "aws",
         "region": "us-east-1",
@@ -149,6 +190,39 @@
         // address, rounded up
         "price_per_hour_usd": "0.48",
         "max_hours": 1
+      },
+      // c8a.8xlarge: 32 vCPU, 64 GiB, 15 Gbps; Spot $0.679 / $0.660 / $0.619, 7-day high
+      // $0.681. Fallback c7a.8xlarge: 32 vCPU, 64 GiB, 12.5 Gbps; Spot $0.849 / $0.582 / $0.521
+      "aws-c8a-8xl": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "instance_types": ["c8a.8xlarge", "c7a.8xlarge"],
+        "root_volume_gib": 50,
+        "spot_max_price_usd": "0.79",
+        "price_per_hour_usd": "0.81",
+        "max_hours": 4
+      },
+      // c8a.16xlarge: 64 vCPU, 128 GiB, 30 Gbps; Spot $0.934 / $0.897 / $1.06, 7-day high
+      // $1.06. Fallback c7a.16xlarge: 64 vCPU, 128 GiB, 25 Gbps; Spot $1.53 / $0.940 / $0.816
+      "aws-c8a-16xl": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "instance_types": ["c8a.16xlarge", "c7a.16xlarge"],
+        "root_volume_gib": 50,
+        "spot_max_price_usd": "1.22",
+        "price_per_hour_usd": "1.24",
+        "max_hours": 2
+      },
+      // c8a.24xlarge: 96 vCPU, 192 GiB, 40 Gbps; Spot $0.925 / $1.30 / $1.72, 7-day high $1.72.
+      // Fallback c7a.24xlarge: 96 vCPU, 192 GiB, 37.5 Gbps; Spot $1.20 / $1.48 / $1.52
+      "aws-c8a-24xl": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "instance_types": ["c8a.24xlarge", "c7a.24xlarge"],
+        "root_volume_gib": 50,
+        "spot_max_price_usd": "1.98",
+        "price_per_hour_usd": "2.00",
+        "max_hours": 2
       },
       // a 192 vCPU builder whose scratch is its EBS root: a build writes 500 to 800 GB in
       // 30 to 45 minutes, which gp3's baseline 3,000 IOPS and 125 MiB/s cannot keep up
@@ -174,11 +248,73 @@
         // hours a month), and $0.005 for the public IPv4 address
         "price_per_hour_usd": "3.88",
         "max_hours": 2
+      },
+      // m7a.4xlarge: 16 vCPU, 64 GiB, up to 12.5 Gbps; Spot $0.602 / $0.372 / $0.355, 7-day
+      // high $0.602
+      "aws-m7a-4xl": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "instance_types": ["m7a.4xlarge"],
+        "root_volume_gib": 50,
+        "spot_max_price_usd": "0.70",
+        "price_per_hour_usd": "0.72",
+        "max_hours": 4
+      },
+      // m7a.8xlarge: 32 vCPU, 128 GiB, 12.5 Gbps; Spot $0.779 / $0.737 / $0.830, 7-day high
+      // $1.00
+      "aws-m7a-8xl": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "instance_types": ["m7a.8xlarge"],
+        "root_volume_gib": 50,
+        "spot_max_price_usd": "1.16",
+        "price_per_hour_usd": "1.18",
+        "max_hours": 4
+      },
+      // m7a.16xlarge: 64 vCPU, 256 GiB, 25 Gbps; Spot $0.885 / $1.22 / $1.03, 7-day high $1.22
+      "aws-m7a-16xl": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "instance_types": ["m7a.16xlarge"],
+        "root_volume_gib": 50,
+        "spot_max_price_usd": "1.41",
+        "price_per_hour_usd": "1.43",
+        "max_hours": 2
       }
     },
     "MACHINES_CLASSES_AWS_NVME": {
-      // AWS classes whose scratch is local NVMe instance store, which scratch.sh from
-      // infra/aws-machines stripes into /scratch, so the root stays a small baseline gp3 volume
+      // classes whose scratch is local NVMe instance store, which scratch.sh from
+      // infra/aws-machines stripes into /scratch, so the root stays a 40 GiB baseline gp3
+      // volume and the price adds $0.0094 an hour ($0.0044 for the root, $0.005 for the IPv4
+      // address). Prices are as for MACHINES_CLASSES_AWS_EBS. A fallback type has the same
+      // vCPUs and at least the primary's memory and NVMe. c6id.2xlarge, 4xlarge, 12xlarge,
+      // 16xlarge and 32xlarge were left out: their Spot price was 97% of On-Demand on
+      // 2026-12-01, so m6id or i4i of the same size is cheaper with more memory
+
+      // c6id.large: 2 vCPU, 4 GiB, 118 GB NVMe, up to 12.5 Gbps; Spot $0.029 / $0.032 / $0.034,
+      // 7-day high $0.035. Fallback m6id.large: 2 vCPU, 8 GiB, 118 GB NVMe, up to 12.5 Gbps;
+      // Spot $0.039 / $0.038 / $0.037
+      "aws-c6id-l": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "instance_types": ["c6id.large", "m6id.large"],
+        "root_volume_gib": 40,
+        "spot_max_price_usd": "0.04",
+        "price_per_hour_usd": "0.05",
+        "max_hours": 4
+      },
+      // c6id.xlarge: 4 vCPU, 8 GiB, 237 GB NVMe, up to 12.5 Gbps; Spot $0.057 / $0.067 /
+      // $0.065, 7-day high $0.072. Fallback m6id.xlarge: 4 vCPU, 16 GiB, 237 GB NVMe, up to
+      // 12.5 Gbps; Spot $0.079 / $0.090 / $0.073
+      "aws-c6id-xl": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "instance_types": ["c6id.xlarge", "m6id.xlarge"],
+        "root_volume_gib": 40,
+        "spot_max_price_usd": "0.09",
+        "price_per_hour_usd": "0.10",
+        "max_hours": 4
+      },
       // the 9.39M PMC pack builder: c6id.24xlarge only (96 vCPU, 192 GiB, 4 x 1,425 GB NVMe
       // instance store striped into /scratch by the infra/aws-machines boot helper, so the
       // EBS root stays a small baseline gp3 volume). Its Spot price was $1.16 to $1.39 in
@@ -220,6 +356,144 @@
         // at $0.08 per GiB-month (730 hours a month) and $0.005 for the public IPv4 address;
         // the instance store is in the instance price
         "price_per_hour_usd": "3.61",
+        "max_hours": 2
+      },
+      // m6id.2xlarge: 8 vCPU, 32 GiB, 474 GB NVMe, up to 12.5 Gbps; Spot $0.198 / $0.171 /
+      // $0.189, 7-day high $0.235. Fallback i4i.2xlarge: 8 vCPU, 64 GiB, 1,875 GB NVMe, up to
+      // 12 Gbps; Spot $0.319 / $0.326 / $0.267
+      "aws-m6id-2xl": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "instance_types": ["m6id.2xlarge", "i4i.2xlarge"],
+        "root_volume_gib": 40,
+        "spot_max_price_usd": "0.28",
+        "price_per_hour_usd": "0.29",
+        "max_hours": 4
+      },
+      // m6id.4xlarge: 16 vCPU, 64 GiB, 950 GB NVMe, up to 12.5 Gbps; Spot $0.362 / $0.375 /
+      // $0.474, 7-day high $0.493. Fallback i4i.4xlarge: 16 vCPU, 128 GiB, 3,750 GB NVMe, up to
+      // 25 Gbps; Spot $0.539 / $0.656 / $0.703
+      "aws-m6id-4xl": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "instance_types": ["m6id.4xlarge", "i4i.4xlarge"],
+        "root_volume_gib": 40,
+        "spot_max_price_usd": "0.57",
+        "price_per_hour_usd": "0.58",
+        "max_hours": 4
+      },
+      // m6id.8xlarge: 32 vCPU, 128 GiB, 1,900 GB NVMe, 12.5 Gbps; Spot $0.489 / $0.793 /
+      // $0.673, 7-day high $0.802. Fallback i4i.8xlarge: 32 vCPU, 256 GiB, 2 x 3,750 GB NVMe,
+      // 18.75 Gbps; Spot $1.17 / $0.865 / $1.34
+      "aws-m6id-8xl": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "instance_types": ["m6id.8xlarge", "i4i.8xlarge"],
+        "root_volume_gib": 40,
+        "spot_max_price_usd": "0.93",
+        "price_per_hour_usd": "0.94",
+        "max_hours": 4
+      },
+      // m6id.16xlarge: 64 vCPU, 256 GiB, 2 x 1,900 GB NVMe, 25 Gbps; Spot $0.772 / $1.18 /
+      // $0.958, 7-day high $1.21. Fallback i4i.16xlarge: 64 vCPU, 512 GiB, 4 x 3,750 GB NVMe,
+      // 37.5 Gbps; Spot $1.51 / $1.41 / $1.98
+      "aws-m6id-16xl": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "instance_types": ["m6id.16xlarge", "i4i.16xlarge"],
+        "root_volume_gib": 40,
+        "spot_max_price_usd": "1.40",
+        "price_per_hour_usd": "1.41",
+        "max_hours": 2
+      },
+      // m6id.24xlarge: 96 vCPU, 384 GiB, 4 x 1,425 GB NVMe, 37.5 Gbps; Spot $1.36 / $1.87 /
+      // $1.66, 7-day high $1.87. Fallback i4i.24xlarge: 96 vCPU, 768 GiB, 6 x 3,750 GB NVMe,
+      // 56.25 Gbps; Spot $1.65 / $1.72 / $2.38
+      "aws-m6id-24xl": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "instance_types": ["m6id.24xlarge", "i4i.24xlarge"],
+        "root_volume_gib": 40,
+        "spot_max_price_usd": "2.16",
+        "price_per_hour_usd": "2.17",
+        "max_hours": 2
+      },
+      // m6id.32xlarge: 128 vCPU, 512 GiB, 4 x 1,900 GB NVMe, 50 Gbps; Spot $3.33 / $2.13 /
+      // $2.01, 7-day high $3.72. Fallback i4i.32xlarge: 128 vCPU, 1,024 GiB, 8 x 3,750 GB NVMe,
+      // 75 Gbps; Spot $3.27 / $2.33 / $2.89
+      "aws-m6id-32xl": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "instance_types": ["m6id.32xlarge", "i4i.32xlarge"],
+        "root_volume_gib": 40,
+        "spot_max_price_usd": "4.28",
+        "price_per_hour_usd": "4.29",
+        "max_hours": 2
+      },
+      // i4i.large: 2 vCPU, 16 GiB, 468 GB NVMe, up to 10 Gbps; Spot $0.039 / $0.041 / $0.035,
+      // 7-day high $0.041
+      "aws-i4i-l": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "instance_types": ["i4i.large"],
+        "root_volume_gib": 40,
+        "spot_max_price_usd": "0.05",
+        "price_per_hour_usd": "0.06",
+        "max_hours": 4
+      },
+      // i4i.xlarge: 4 vCPU, 32 GiB, 937 GB NVMe, up to 10 Gbps; Spot $0.095 / $0.105 / $0.087,
+      // 7-day high $0.105
+      "aws-i4i-xl": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "instance_types": ["i4i.xlarge"],
+        "root_volume_gib": 40,
+        "spot_max_price_usd": "0.13",
+        "price_per_hour_usd": "0.14",
+        "max_hours": 4
+      },
+      // i4i.2xlarge: 8 vCPU, 64 GiB, 1,875 GB NVMe, up to 12 Gbps; Spot $0.319 / $0.326 /
+      // $0.267, 7-day high $0.330
+      "aws-i4i-2xl": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "instance_types": ["i4i.2xlarge"],
+        "root_volume_gib": 40,
+        "spot_max_price_usd": "0.38",
+        "price_per_hour_usd": "0.39",
+        "max_hours": 4
+      },
+      // i4i.4xlarge: 16 vCPU, 128 GiB, 3,750 GB NVMe, up to 25 Gbps; Spot $0.539 / $0.656 /
+      // $0.703, 7-day high $0.703
+      "aws-i4i-4xl": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "instance_types": ["i4i.4xlarge"],
+        "root_volume_gib": 40,
+        "spot_max_price_usd": "0.81",
+        "price_per_hour_usd": "0.82",
+        "max_hours": 4
+      },
+      // i4i.8xlarge: 32 vCPU, 256 GiB, 2 x 3,750 GB NVMe, 18.75 Gbps; Spot $1.17 / $0.865 /
+      // $1.34, 7-day high $1.35
+      "aws-i4i-8xl": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "instance_types": ["i4i.8xlarge"],
+        "root_volume_gib": 40,
+        "spot_max_price_usd": "1.56",
+        "price_per_hour_usd": "1.57",
+        "max_hours": 4
+      },
+      // i4i.16xlarge: 64 vCPU, 512 GiB, 4 x 3,750 GB NVMe, 37.5 Gbps; Spot $1.51 / $1.41 /
+      // $1.98, 7-day high $1.98
+      "aws-i4i-16xl": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "instance_types": ["i4i.16xlarge"],
+        "root_volume_gib": 40,
+        "spot_max_price_usd": "2.29",
+        "price_per_hour_usd": "2.30",
         "max_hours": 2
       }
     }
