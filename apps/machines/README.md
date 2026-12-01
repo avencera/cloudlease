@@ -168,15 +168,24 @@ error.
 
 The committed catalog in `wrangler.jsonc` keeps its AWS classes in two class vars (see
 Configuration). `MACHINES_CLASSES_AWS_EBS` holds c8a and c7a classes from 8 to 192 vCPUs
-and m7a classes from 16 to 64, each on a 50 GiB gp3 root. `MACHINES_CLASSES_AWS_NVME` holds
-classes whose scratch is local NVMe instance store, with a 40 GiB root: c6id at 2, 4 and 96
-vCPUs, m6id from 8 to 128 vCPUs with the i4i of the same size as a fallback, i4i from 2 to 64
-vCPUs, and the 128 vCPU `aws-c6id-32xl`. Class names are `aws-<family>-<size>`, where the
-size abbreviates the primary type's (`l` for `large`, `4xl` for `4xlarge`). A fallback type
-has the same vCPUs and at least the primary type's memory and NVMe. Each class's comment
-lists the Spot prices its max price came from; check them with `aws ec2
-describe-spot-price-history` before a run, and keep `HOURLY_SPEND_CAP_CENTS` and
-`run_spend_cap_usd` high enough for the classes the run uses.
+and m7a classes from 16 to 64, each on a 50 GiB gp3 root except `aws-c8a-48xl`, whose
+scratch is a 1,200 GiB root provisioned at 16,000 IOPS and 1,000 MiB/s.
+`MACHINES_CLASSES_AWS_NVME` holds classes whose scratch is local NVMe instance store, with a
+40 GiB root: c6id at 2, 4 and 96 vCPUs, m6id from 8 to 128 vCPUs with the i4i of the same
+size as a fallback, and i4i from 2 to 64 vCPUs. Class names are `aws-<family>-<size>`, where
+the size abbreviates the primary type's (`l` for `large`, `4xl` for `4xlarge`). A fallback
+type has the same vCPUs and at least the primary type's memory and NVMe, except in the older
+`aws-c6id-32xl`, which may launch a 96 vCPU `c6id.24xlarge`; a job that needs 128 vCPUs
+asks for `aws-m6id-32xl`. Each class's comment lists the Spot prices its max price came
+from; check them with `aws ec2 describe-spot-price-history` before a run.
+
+The committed `HOURLY_SPEND_CAP_CENTS` (96) and `run_spend_cap_usd` ($1) are test limits:
+the Worker refuses every class above $0.96 an hour with `spend_cap_reached`, and a client
+may not ask for a run cap above the config's. Raise both in the deploy's config for a run
+(one `aws-m6id-32xl` at $4.29 needs 429 cents). A build refuses a config in another
+build's form, such as AWS classes that name their own zones and launch template or a
+`class_vars` var left unset, answering `503` on every route, so deploy each build with the
+vars of the same commit.
 
 The root volume is gp3 at its baseline of 3,000 IOPS and 125 MiB/s unless the class sets
 both `root_volume_iops` and `root_volume_throughput_mibps`, as one that uses a large root
