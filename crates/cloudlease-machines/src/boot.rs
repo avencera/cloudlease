@@ -8,13 +8,17 @@
 //!
 //! 1. writes `/etc/cloudlease/lease.json` (mode 0600): the lease ID, its token, the API base,
 //!    the hard deadline and the heartbeat TTL
-//! 2. on AWS, writes `/etc/cloudlease/machine.json` (mode 0644): the instance type, zone and
+//! 2. raises the open-file limit to [`OPEN_FILE_LIMIT`], soft and hard, for its own commands
+//!    and, through systemd's `DefaultLimitNOFILE`, for every service started after, then
+//!    checks both took effect; a machine whose limit stays low stops here, so it never
+//!    renews and takes no work
+//! 3. on AWS, writes `/etc/cloudlease/machine.json` (mode 0644): the instance type, zone and
 //!    architecture EC2 chose from the class's pools, read from the instance metadata service,
 //!    so the client's jobs can record what they ran on
-//! 3. when the client asks for `prepare`, installs and runs cloudlease's own helpers: the
+//! 4. when the client asks for `prepare`, installs and runs cloudlease's own helpers: the
 //!    scratch mount at [`SCRATCH_DIR`] and the build toolchain, so a pool's jobs need not
 //!    install them each time
-//! 4. writes each client file, then runs each client command, stopping at the first failure
+//! 5. writes each client file, then runs each client command, stopping at the first failure
 //!
 //! Everything goes to `/var/log/cloudlease-boot.log`. File contents travel base64-encoded and
 //! every path and argument is single-quoted, so nothing the client sends is parsed by the
@@ -45,6 +49,17 @@ pub const BOOT_LOG: &str = "/var/log/cloudlease-boot.log";
 
 /// Where `prepare.scratch` mounts build scratch
 pub const SCRATCH_DIR: &str = "/scratch";
+
+/// The open-file limit, soft and hard, of the boot commands and of every service started
+/// after them
+///
+/// Ubuntu's systemd gives a service a soft limit of 1024, and a pack build that opened
+/// thousands of shards failed with `EMFILE` (2026-12-01). This is the kernel's default
+/// `fs.nr_open`, the highest a hard limit may go.
+pub const OPEN_FILE_LIMIT: u32 = 1_048_576;
+
+/// The systemd drop-in that sets every service's default open-file limit
+pub const NOFILE_DROP_IN: &str = "/etc/systemd/system.conf.d/cloudlease-nofile.conf";
 
 /// Where `prepare.scratch` installs its helper, which a job may run again
 pub const SCRATCH_HELPER: &str = "/usr/local/sbin/cloudlease-scratch";
@@ -138,6 +153,10 @@ pub fn render_user_data(
         lease_file = quote(LEASE_FILE),
         lease = quote(&STANDARD.encode(lease_json)),
     );
+    // systemd reads its manager defaults only when it re-executes, and a service gets them
+    // only when it starts, so this comes before prepare or any client command starts one
+    render_open_file_limit(&mut script);
+
     match report {
         MachineReport::None => {}
         MachineReport::Aws => script.push_str(AWS_MACHINE_REPORT),
@@ -178,6 +197,26 @@ const fn toolchain_argument(toolchain: Toolchain) -> &'static str {
         Toolchain::BuildTools => "build-tools",
         Toolchain::Rust => "rust",
     }
+}
+
+/// Raises the open-file limit of the boot's own shell and systemd's default for later
+/// services, stopping the boot when either stays low
+fn render_open_file_limit(script: &mut String) {
+    let _ = write!(
+        script,
+        "ulimit -n {limit}\n\
+         [ \"$(ulimit -n)\" -ge {limit} ] || {{ echo 'cloudlease boot: the open-file limit is not {limit}'; exit 1; }}\n\
+         if command -v systemctl >/dev/null 2>&1; then\n\
+         \tmkdir -p {drop_in_dir}\n\
+         \tprintf '[Manager]\\nDefaultLimitNOFILE={limit}\\n' >{drop_in}\n\
+         \tsystemctl daemon-reexec\n\
+         \t[ \"$(systemctl show --property=DefaultLimitNOFILESoft --value)\" -ge {limit} ] || {{ echo 'cloudlease boot: systemd did not raise DefaultLimitNOFILE'; exit 1; }}\n\
+         fi\n\
+         echo \"cloudlease boot: open-file limit $(ulimit -n)\"\n",
+        limit = OPEN_FILE_LIMIT,
+        drop_in_dir = quote(NOFILE_DROP_IN.rsplit_once('/').map_or("/", |(dir, _)| dir)),
+        drop_in = quote(NOFILE_DROP_IN),
+    );
 }
 
 /// Installs and runs the helpers `prepare` asks for
@@ -264,7 +303,7 @@ mod tests {
     use super::{
         BootError, BootFile, BootPayload, HELPER_END, LeaseFile, MachineReport, Prepare,
         SCRATCH_SCRIPT, TOOLCHAIN_SCRIPT, Toolchain, TrustedBoot, check_fits, quote,
-        render_user_data,
+        render_open_file_limit, render_user_data,
     };
     use crate::time::Timestamp;
 
@@ -282,6 +321,16 @@ mod tests {
                 "'; rm -rf / #".to_owned(),
             ]],
         }
+    }
+
+    /// The rendered script without its open-file block, for tests that run the whole script
+    /// under their own shell, which may not raise its limit and must never re-exec the host's
+    /// systemd
+    fn without_open_file_limit(script: &str) -> String {
+        let mut block = String::new();
+        render_open_file_limit(&mut block);
+        assert!(script.contains(&block));
+        script.replace(&block, "")
     }
 
     fn lease() -> LeaseFile<'static> {
@@ -318,6 +367,34 @@ mod tests {
             check_fits(&boot, api_base, MachineReport::None).map(drop),
             Err(BootError::UserDataTooLarge)
         );
+    }
+
+    #[test]
+    fn the_boot_script_stops_when_the_open_file_limit_stays_low() {
+        let script = render_user_data(
+            &lease(),
+            &TrustedBoot::new(payload()).unwrap(),
+            MachineReport::None,
+        )
+        .unwrap();
+        let start = script.as_str().find("ulimit -n").unwrap();
+        let end = script.as_str().find("if command -v systemctl").unwrap();
+        let check = &script.as_str()[start..end];
+
+        // an unprivileged shell whose hard limit is below the target cannot raise it, and the
+        // check after the raise must stop the script rather than carry on
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(format!("ulimit -n 4096; set +e; {check}echo carried-on"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!output.status.success());
+        assert!(
+            stdout.contains("the open-file limit is not 1048576"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("carried-on"));
     }
 
     #[test]
@@ -423,7 +500,8 @@ esac"#,
             assert!(serde_json::from_value::<BootPayload>(body).is_err());
         }
 
-        // both helpers leave more than 9 KiB of EC2's 16 KiB of user data to the client
+        // with the lease, the AWS report and the open-file limit, both helpers leave more than
+        // 8 KiB of EC2's 16 KiB of user data to the client
         let alone = TrustedBoot::new(BootPayload {
             files: Vec::new(),
             run: Vec::new(),
@@ -434,7 +512,7 @@ esac"#,
             .unwrap()
             .as_str()
             .len();
-        assert!(rendered < 7 * 1024, "{rendered} bytes");
+        assert!(rendered < 8 * 1024, "{rendered} bytes");
 
         // each helper travels in a quoted heredoc, which its own text must not end early
         for helper in [SCRATCH_SCRIPT, TOOLCHAIN_SCRIPT] {
@@ -499,7 +577,7 @@ INSTALLER"#,
                 .replace("/etc/cloudlease", &moved("etc"))
                 .replace("'/scratch'", &format!("'{}'", moved("scratch")))
         };
-        let script = relocate(script.as_str());
+        let script = relocate(&without_open_file_limit(script.as_str()));
         std::fs::create_dir_all(&local_bin).unwrap();
 
         let output = Command::new("sh")
@@ -718,7 +796,7 @@ INSTALLER"#,
         .unwrap();
         Command::new("chmod").arg("+x").arg(&apt).status().unwrap();
         let moved = |path: &str| dir.join(path).display().to_string();
-        let script = script
+        let script = without_open_file_limit(script)
             .replace("/usr/local/sbin", &moved("sbin"))
             .replace("/var/log/cloudlease-boot.log", &moved("boot.log"))
             .replace("/etc/cloudlease", &moved("etc"))
@@ -764,12 +842,14 @@ INSTALLER"#,
         assert!(!script.contains("machine.json"));
 
         let lease_at = script.find("'/etc/cloudlease/lease.json' 0600").unwrap();
+        // services the commands start must see the raised limit, so it is set before them
+        let limit_at = script.find("DefaultLimitNOFILE=1048576").unwrap();
         let file_at = script.find("'/etc/homebased/config.toml' '0600'").unwrap();
         let run_at = script
             .find("'/bin/sh' '/usr/local/lib/homebased/boot.sh'")
             .unwrap();
         assert!(script.starts_with("#!/bin/sh\n"));
-        assert!(lease_at < file_at && file_at < run_at);
+        assert!(lease_at < limit_at && limit_at < file_at && file_at < run_at);
         // the hostile argument stays one quoted argument
         assert!(script.contains(r"''\''; rm -rf / #'"));
 
