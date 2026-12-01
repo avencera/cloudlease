@@ -6,6 +6,12 @@
 # openssl, curl and b3sum; touches no AWS account
 set -euo pipefail
 
+# a caller that ignores SIGPIPE would hide a pipe closed early in stage.sh, which kills the
+# script on a machine
+if [[ -z ${STAGE_TEST_SIGPIPE:-} ]]; then
+	exec env --default-signal=PIPE STAGE_TEST_SIGPIPE=1 "$0" "$@"
+fi
+
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 server=
@@ -124,6 +130,7 @@ head -c 700 /dev/urandom >"$work/src/a.bin"
 head -c 300 /dev/urandom >"$work/src/sub/b.bin"
 head -c 2500000 /dev/urandom >"$work/src/big.bin"
 head -c 1500000 /dev/urandom >"$work/src/c.bin"
+ln -s a.bin "$work/src/link.bin"
 
 stage=$here/stage.sh
 staged=$work/s3/bucket/staging/run-1
@@ -134,6 +141,11 @@ staged=$work/s3/bucket/staging/run-1
 	fail "a 2.5 MB file with 1 MB parts should stage as three parts"
 [[ $(stat -c %s "$staged/big.bin.part-0001") -eq 1000000 && $(stat -c %s "$staged/big.bin.part-0002") -eq 500000 ]] ||
 	fail "each part should hold exactly its range"
+# a symlink stages its target's bytes at its target's size, as one object
+STAGE_RUN=run-8 "$stage" put "$work/src/link.bin" >/dev/null
+cmp -s "$work/src/a.bin" "$work/s3/bucket/staging/run-8/link.bin" || fail "a symlink should stage its target's bytes"
+[[ $(<"$work/meta/bucket/staging/run-8/link.bin") == "blake3=$(b3 "$work/src/a.bin")" ]] ||
+	fail "a symlink should carry its target's hash"
 [[ $("$stage" put "$work/src/a.bin") == "already staged: staging/run-1/a.bin" ]] ||
 	fail "staging an unchanged file again should skip it"
 "$stage" has sub/b.bin || fail "has should find a staged name"
