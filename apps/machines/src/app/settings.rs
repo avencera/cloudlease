@@ -38,17 +38,23 @@ pub fn secret(env: &Env, name: &str) -> Option<String> {
         .ok()
 }
 
-/// Reads and checks `MACHINES_CONFIG`, a JSON object or a string holding one
+/// Reads and checks `MACHINES_CONFIG` and the class vars it names, each a JSON object or a
+/// string holding one
 pub fn config(env: &Env) -> Result<MachinesConfig, ApiError> {
-    let value: serde_json::Value = env
-        .object_var(CONFIG_VAR)
-        .map_err(|_| internal(format!("{CONFIG_VAR} is not set")))?;
-    let json = match value {
+    let json =
+        json_var(env, CONFIG_VAR).ok_or_else(|| internal(format!("{CONFIG_VAR} is not set")))?;
+
+    MachinesConfig::parse_with_vars(&json, |name| json_var(env, name)).map_err(internal)
+}
+
+/// Reads a JSON var as JSON text, or `None` when it is not set
+fn json_var(env: &Env, name: &str) -> Option<String> {
+    let value: serde_json::Value = env.object_var(name).ok()?;
+
+    Some(match value {
         serde_json::Value::String(text) => text,
         other => other.to_string(),
-    };
-
-    MachinesConfig::parse(&json).map_err(internal)
+    })
 }
 
 /// Reads the client token hashes

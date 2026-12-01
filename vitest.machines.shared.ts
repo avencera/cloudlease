@@ -50,6 +50,18 @@ export function machinesConfig(include: string[], extraBindings: Record<string, 
               other: sha256("client-other"),
             }),
             ...extraBindings,
+            // an AWS Spot instance, billed per second; one fleet offers two types in two zones
+            MACHINES_CLASSES_SPOT: {
+              spot: {
+                provider: "aws",
+                region: "us-east-1",
+                instance_types: ["c8a.4xlarge", "c7a.4xlarge"],
+                root_volume_gib: 150,
+                spot_max_price_usd: "0.025",
+                price_per_hour_usd: "0.03",
+                max_hours: 12,
+              },
+            },
             MACHINES_CONFIG: {
               api_base: "https://machines.test",
               max_run_hours: 24,
@@ -90,22 +102,18 @@ export function machinesConfig(include: string[], extraBindings: Record<string, 
                   price_per_hour_usd: "0.02",
                   max_hours: 12,
                 },
-                // an AWS Spot instance, billed per second; one fleet offers two types in two zones
-                spot: {
-                  provider: "aws",
-                  region: "us-east-1",
-                  instance_types: ["c8a.4xlarge", "c7a.4xlarge"],
+              },
+              // the AWS class comes from a class var, as the deployed catalog's do
+              class_vars: ["MACHINES_CLASSES_SPOT"],
+              aws_launch: {
+                "us-east-1": {
                   zones: [
                     { zone: "us-east-1a", subnet_id: "subnet-0123456789abcdef0" },
                     { zone: "us-east-1b", subnet_id: "subnet-0123456789abcdef1" },
                   ],
                   image_id: "ami-0123456789abcdef0",
-                  root_volume_gib: 150,
                   launch_template_id: "lt-0123456789abcdef0",
                   launch_template_version: 3,
-                  spot_max_price_usd: "0.025",
-                  price_per_hour_usd: "0.03",
-                  max_hours: 12,
                 },
               },
               apps: {
