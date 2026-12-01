@@ -108,6 +108,12 @@ impl MicroUsd {
         Self(self.0.saturating_add(other.0))
     }
 
+    /// Subtracts, stopping at zero
+    #[must_use]
+    pub const fn saturating_sub(self, other: Self) -> Self {
+        Self(self.0.saturating_sub(other.0))
+    }
+
     /// Returns the weight of an hourly price in a spend gate whose units are cents per hour,
     /// rounded up so the gate never undercounts
     pub fn cents_per_hour(self) -> Result<PermitUnits, MoneyError> {

@@ -42,10 +42,13 @@ Bodies:
   is admitted. `min_runtime_secs`, such as a job's kill-after, is how long the machine must
   be able to work once booted: a create whose lease could not last the run's boot grace
   plus that (by the run's deadline or the class's `max_hours`) is refused with
-  `409 run_ended`, and one the run's spend cap could not pay for, with every live machine
-  billed for the same window and 5 minutes of teardown for the new one, with
-  `429 spend_cap_reached`. Both come before the gate, so no capacity is bought for work that
-  cannot finish, and both only grow more likely as the run goes on.
+  `409 run_ended`, and one the run's spend cap could not pay for, with every live machine's
+  bill extended to the end of that window and 5 minutes of teardown for the new one, with
+  `429 spend_cap_reached`. Both are checked before the gate on a new create, and on every
+  create once the gate answers, since other creates may have started meanwhile; a retry that
+  resumes a stalled create is checked only then, since it may hold a permit whose grant never
+  answered. A refusal after the gate returns the permit. No capacity is bought for work
+  that cannot finish, and both refusals only grow more likely as the run goes on.
 - run release: `{"reason": "requested"}`
 - lease release: `{"reason": "requested" | "idle" | "done"}`
 - renew: `{}`
