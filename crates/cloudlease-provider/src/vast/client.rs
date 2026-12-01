@@ -244,9 +244,10 @@ impl<T: HttpTransport, R: Runtime> VastClient<T, R> {
     /// or a `200` without `new_contract`, is not retryable: the contract may exist, and only a
     /// search by label finds it.
     ///
-    /// Crate-private: a rent body must come from an [`UntrustedBoot`](crate::trust::UntrustedBoot)
-    /// through [`Vast`](crate::vast::Vast), so no caller can hand a host other secrets.
-    pub(crate) async fn create_instance(
+    /// Private to the adapter: a rent body must come from an
+    /// [`UntrustedBoot`](crate::trust::UntrustedBoot) through [`Vast`](crate::vast::Vast), so
+    /// no caller can hand a host other secrets.
+    pub(super) async fn create_instance(
         &self,
         offer: OfferId,
         body: Value,
