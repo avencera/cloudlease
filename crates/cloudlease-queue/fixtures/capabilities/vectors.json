@@ -1,0 +1,50 @@
+[
+  {
+    "document": {
+      "protocol_versions": [2],
+      "workload_family": "recoverme",
+      "request_schemas": [2],
+      "result_schemas": [1],
+      "proof_schemas": [1],
+      "max_payload_bytes": 65536,
+      "max_result_bytes": 1048576,
+      "progress": {"kind": "bounded_counter", "unit": "candidates"},
+      "cancellation": "cooperative",
+      "resume": "unit_boundary"
+    },
+    "canonical": "{\"cancellation\":\"cooperative\",\"max_payload_bytes\":65536,\"max_result_bytes\":1048576,\"progress\":{\"kind\":\"bounded_counter\",\"unit\":\"candidates\"},\"proof_schemas\":[1],\"protocol_versions\":[2],\"request_schemas\":[2],\"result_schemas\":[1],\"resume\":\"unit_boundary\",\"workload_family\":\"recoverme\"}",
+    "sha256": "d8dff1cc4f930ff252676f62f66b879c10f3b3507bd89ae3cde5276730c95db0"
+  },
+  {
+    "document": {
+      "protocol_versions": [2],
+      "workload_family": "a",
+      "request_schemas": [1],
+      "result_schemas": [1],
+      "proof_schemas": [1],
+      "max_payload_bytes": 1,
+      "max_result_bytes": 1,
+      "progress": null,
+      "cancellation": "none",
+      "resume": "none"
+    },
+    "canonical": "{\"cancellation\":\"none\",\"max_payload_bytes\":1,\"max_result_bytes\":1,\"progress\":null,\"proof_schemas\":[1],\"protocol_versions\":[2],\"request_schemas\":[1],\"result_schemas\":[1],\"resume\":\"none\",\"workload_family\":\"a\"}",
+    "sha256": "57773dc492b3c0e1ed9727f8283f7a6be80081f763c5220cc345b255e6ac753d"
+  },
+  {
+    "document": {
+      "protocol_versions": [2],
+      "workload_family": "renderer",
+      "request_schemas": [3, 1, 2],
+      "result_schemas": [2],
+      "proof_schemas": [1],
+      "max_payload_bytes": 1024,
+      "max_result_bytes": 2048,
+      "progress": {"kind": "unbounded_counter", "unit": "frames"},
+      "cancellation": "forced",
+      "resume": "checkpoint"
+    },
+    "canonical": "{\"cancellation\":\"forced\",\"max_payload_bytes\":1024,\"max_result_bytes\":2048,\"progress\":{\"kind\":\"unbounded_counter\",\"unit\":\"frames\"},\"proof_schemas\":[1],\"protocol_versions\":[2],\"request_schemas\":[1,2,3],\"result_schemas\":[2],\"resume\":\"checkpoint\",\"workload_family\":\"renderer\"}",
+    "sha256": "a67f7e5c41d62c7c9328c7bd6a5ad6a47c3ca2513eae27469a00d6949e10d55a"
+  }
+]

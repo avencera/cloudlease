@@ -12,19 +12,29 @@ publish = false
 [workspace.dependencies]
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["alloc"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+cloudlease-client = { path = "crates/cloudlease-client" }
 cloudlease-core = { path = "crates/cloudlease-core" }
 cloudlease-machines = { path = "crates/cloudlease-machines" }
 cloudlease-provider = { path = "crates/cloudlease-provider" }
+cloudlease-queue = { path = "crates/cloudlease-queue" }
 cloudlease-worker = { path = "crates/cloudlease-worker" }
+directories = "6"
 getrandom = { version = "0.3", features = ["wasm_js"] }
 hmac = "0.12"
 quick-xml = { version = "0.41", default-features = false, features = ["serialize"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
+subtle = "2.6"
+tempfile = "3"
 thiserror = "2"
+tokio = "1"
+toml = "0.9"
 url = "2"
-uuid = { version = "1", features = ["v4", "js"] }
+uuid = { version = "1", features = ["v4", "v7", "serde", "js"] }
 # the durable_object macro expands to paths in wasm-bindgen, so apps declaring objects need it
 wasm-bindgen = "0.2"
 # pinned to rembuild's version so rembuild can depend on these crates directly

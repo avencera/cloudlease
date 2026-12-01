@@ -1,0 +1,1 @@
+{"version":2,"result":"queue_summary","payload":{"queue_id":"01912345-6789-7abc-8def-0123456789ab","state":"active","total_units":4,"pending_units":1,"leased_units":1,"completed_units":1,"failed_units":1,"cancelled_units":0,"reschedule_count":0,"attempt_count":4,"active_workers":1,"stale_workers":0,"aggregate_rate":null,"eta_seconds":null}}
