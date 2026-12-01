@@ -63,8 +63,8 @@ use crate::{
         api::CALL_PATH,
         index::record_run,
         settings::{
-            MachineProviders, answer, aws, config, error_response, internal, latitude, phoenixnap,
-            provider,
+            MachineProviders, answer, aws, config, digitalocean, error_response, internal,
+            latitude, phoenixnap, provider,
         },
         spend::RUN_SPEND_PATH,
     },
@@ -595,7 +595,7 @@ impl Run {
         token: &LeaseToken,
         boot: &TrustedBoot,
     ) -> Result<(), CreateFailure> {
-        let provider = provider(&self.env)?;
+        let provider = provider(&self.env);
         let lease_id = record.machine_id(&run.run_id).to_string();
         let lease = LeaseFile {
             lease_id: &lease_id,
@@ -851,7 +851,7 @@ impl Run {
             self.hit_spend_cap(stores, &loaded, now).await?;
         }
 
-        let provider = provider(&self.env)?;
+        let provider = provider(&self.env);
         let processed = owner::run_alarm::<MachineKind, _>(
             &stores.storage,
             &stores.holdings,
@@ -1422,7 +1422,7 @@ impl Provisioning<'_> {
 /// stored or created
 fn require_provider(env: &Env, name: &ClassName, class: &MachineClass) -> Result<(), ApiError> {
     let configured = match &class.provider {
-        ProviderClass::DigitalOcean(_) => Ok(true),
+        ProviderClass::DigitalOcean(_) => digitalocean(env).map(|_| true),
         ProviderClass::PhoenixNap(_) => phoenixnap(env).map(|built| built.is_some()),
         ProviderClass::Latitude(_) => latitude(env).map(|built| built.is_some()),
         // a region the Worker does not list would escape the sweep
