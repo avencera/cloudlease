@@ -4,7 +4,11 @@
 //!
 //! 1. writes `/etc/cloudlease/lease.json` (mode 0600): the lease ID, its token, the API base,
 //!    the hard deadline and the heartbeat TTL
-//! 2. writes each client file, then runs each client command, stopping at the first failure
+//! 2. raises the open-file limit to [`OPEN_FILE_LIMIT`], soft and hard, for its own commands
+//!    and, through systemd's `DefaultLimitNOFILE`, for every service started after, then
+//!    checks both took effect; a machine whose limit stays low stops here, so it never
+//!    renews and takes no work
+//! 3. writes each client file, then runs each client command, stopping at the first failure
 //!
 //! Everything goes to `/var/log/cloudlease-boot.log`. File contents travel base64-encoded and
 //! every path and argument is single-quoted, so nothing the client sends is parsed by the
@@ -26,6 +30,17 @@ pub const LEASE_FILE: &str = "/etc/cloudlease/lease.json";
 
 /// Where the boot script logs
 pub const BOOT_LOG: &str = "/var/log/cloudlease-boot.log";
+
+/// The open-file limit, soft and hard, of the boot commands and of every service started
+/// after them
+///
+/// Ubuntu's systemd gives a service a soft limit of 1024, and a pack build that opened
+/// thousands of shards failed with `EMFILE` (2026-12-01). This is the kernel's default
+/// `fs.nr_open`, the highest a hard limit may go.
+pub const OPEN_FILE_LIMIT: u32 = 1_048_576;
+
+/// The systemd drop-in that sets every service's default open-file limit
+pub const NOFILE_DROP_IN: &str = "/etc/systemd/system.conf.d/cloudlease-nofile.conf";
 
 /// The largest `boot` object, as JSON
 pub const MAX_BOOT_BYTES: usize = 32 * 1024;
@@ -203,6 +218,23 @@ pub fn render_user_data(lease: &LeaseFile<'_>, boot: &Boot) -> Result<BootScript
         lease_file = quote(LEASE_FILE),
         lease = quote(&STANDARD.encode(lease_json)),
     );
+    // systemd reads its manager defaults only when it re-executes, and a service gets them
+    // only when it starts, so this comes before any client command starts one
+    let _ = write!(
+        script,
+        "ulimit -n {limit}\n\
+         [ \"$(ulimit -n)\" -ge {limit} ] || {{ echo 'cloudlease boot: the open-file limit is not {limit}'; exit 1; }}\n\
+         if command -v systemctl >/dev/null 2>&1; then\n\
+         \tmkdir -p {drop_in_dir}\n\
+         \tprintf '[Manager]\\nDefaultLimitNOFILE={limit}\\n' >{drop_in}\n\
+         \tsystemctl daemon-reexec\n\
+         \t[ \"$(systemctl show --property=DefaultLimitNOFILESoft --value)\" -ge {limit} ] || {{ echo 'cloudlease boot: systemd did not raise DefaultLimitNOFILE'; exit 1; }}\n\
+         fi\n\
+         echo \"cloudlease boot: open-file limit $(ulimit -n)\"\n",
+        limit = OPEN_FILE_LIMIT,
+        drop_in_dir = quote(NOFILE_DROP_IN.rsplit_once('/').map_or("/", |(dir, _)| dir)),
+        drop_in = quote(NOFILE_DROP_IN),
+    );
 
     for file in &boot.payload().files {
         let _ = writeln!(
@@ -315,6 +347,29 @@ mod tests {
     }
 
     #[test]
+    fn the_boot_script_stops_when_the_open_file_limit_stays_low() {
+        let script = render_user_data(&lease(), &Boot::new(payload()).unwrap()).unwrap();
+        let start = script.as_str().find("ulimit -n").unwrap();
+        let end = script.as_str().find("if command -v systemctl").unwrap();
+        let check = &script.as_str()[start..end];
+
+        // an unprivileged shell whose hard limit is below the target cannot raise it, and the
+        // check after the raise must stop the script rather than carry on
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(format!("ulimit -n 4096; set +e; {check}echo carried-on"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!output.status.success());
+        assert!(
+            stdout.contains("the open-file limit is not 1048576"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("carried-on"));
+    }
+
+    #[test]
     fn quoting_survives_a_real_shell() {
         let hostile = "it's \"$(touch /tmp/pwned)\" `id` \\ $HOME\nnext";
         let output = Command::new("sh")
@@ -332,12 +387,14 @@ mod tests {
         let script = script.as_str();
 
         let lease_at = script.find("'/etc/cloudlease/lease.json' 0600").unwrap();
+        // services the commands start must see the raised limit, so it is set before them
+        let limit_at = script.find("DefaultLimitNOFILE=1048576").unwrap();
         let file_at = script.find("'/etc/homebased/config.toml' '0600'").unwrap();
         let run_at = script
             .find("'/bin/sh' '/usr/local/lib/homebased/boot.sh'")
             .unwrap();
         assert!(script.starts_with("#!/bin/sh\n"));
-        assert!(lease_at < file_at && file_at < run_at);
+        assert!(lease_at < limit_at && limit_at < file_at && file_at < run_at);
         // the hostile argument stays one quoted argument
         assert!(script.contains(r"''\''; rm -rf / #'"));
 
