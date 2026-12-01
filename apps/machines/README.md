@@ -166,6 +166,18 @@ Canonical's images, when absent), a `launch_template_id` and its `launch_templat
 offered in every zone of its region's entry, or EC2 fails that pool with a non-capacity
 error.
 
+The committed catalog in `wrangler.jsonc` keeps its AWS classes in two class vars (see
+Configuration). `MACHINES_CLASSES_AWS_EBS` holds c8a and c7a classes from 8 to 192 vCPUs
+and m7a classes from 16 to 64, each on a 50 GiB gp3 root. `MACHINES_CLASSES_AWS_NVME` holds
+classes whose scratch is local NVMe instance store, with a 40 GiB root: c6id at 2, 4 and 96
+vCPUs, m6id from 8 to 128 vCPUs with the i4i of the same size as a fallback, i4i from 2 to 64
+vCPUs, and the 128 vCPU `aws-c6id-32xl`. Class names are `aws-<family>-<size>`, where the
+size abbreviates the primary type's (`l` for `large`, `4xl` for `4xlarge`). A fallback type
+has the same vCPUs and at least the primary type's memory and NVMe. Each class's comment
+lists the Spot prices its max price came from; check them with `aws ec2
+describe-spot-price-history` before a run, and keep `HOURLY_SPEND_CAP_CENTS` and
+`run_spend_cap_usd` high enough for the classes the run uses.
+
 The root volume is gp3 at its baseline of 3,000 IOPS and 125 MiB/s unless the class sets
 both `root_volume_iops` and `root_volume_throughput_mibps`, as one that uses a large root
 volume as build scratch should. The IOPS are 3,000 to 80,000 and at most 500 per GiB of
