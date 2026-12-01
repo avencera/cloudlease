@@ -1,0 +1,8 @@
+CLOUDLEASE_OPERATOR_TOKEN=replace-with-one-32-byte-or-longer-visible-ascii-value
+CLOUDLEASE_QUEUE_BASE_URL=https://cloudlease-queue.<your-subdomain>.workers.dev
+CLOUDLEASE_ACCESS_TEAM_DOMAIN=https://replace-with-team-name.cloudflareaccess.com
+CLOUDLEASE_ACCESS_AUD=replace-with-64-character-access-application-audience
+CLOUDLEASE_ACCESS_EMAIL=operator@example.com
+# optional: a read-only Vast.ai key restricted to instance reads, used only by
+# the dashboard server to show live GPU instance state for a worker
+VAST_API_KEY=replace-with-a-read-only-vast-instance-read-key
