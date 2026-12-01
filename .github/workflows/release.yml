@@ -1,9 +1,11 @@
 name: Release
 
-# a cli-vX.Y.Z tag publishes static cloudlease binaries that machines download without a token
+# a cli-vX.Y.Z tag publishes static cloudlease binaries that machines download without a token;
+# a manual run on a branch builds and checks both binaries without publishing anything
 on:
   push:
     tags: ['cli-v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -49,7 +51,11 @@ jobs:
             echo "$bin needs shared libraries" >&2
             exit 1
           fi
-          version=$(./"$bin" --version)
+          ./"$bin" --version
+      - name: Check the tag matches the version
+        if: startsWith(github.ref, 'refs/tags/cli-v')
+        run: |
+          version=$(./cloudlease-${{ matrix.target }} --version)
           if [ "$version" != "cloudlease ${GITHUB_REF_NAME#cli-v}" ]; then
             echo "tag $GITHUB_REF_NAME does not match $version" >&2
             exit 1
@@ -62,6 +68,8 @@ jobs:
 
   release:
     needs: build
+    # only a pushed cli-v tag publishes; a manual run stops at the checked artifacts
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cli-v')
     runs-on: ubuntu-24.04
     permissions:
       contents: write

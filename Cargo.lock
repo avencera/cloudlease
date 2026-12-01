@@ -778,7 +778,6 @@ dependencies = [
  "libc",
  "reqwest",
  "rsa",
- "serde",
  "serde_json",
  "tempfile",
  "thiserror",

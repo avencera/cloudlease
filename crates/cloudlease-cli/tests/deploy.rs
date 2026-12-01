@@ -27,9 +27,13 @@ const CONFIG: &str = r#"{
 "#;
 
 // answers deploy with a version ID (or $FAKE_DEPLOY_OUTPUT) and `versions view` with
-// $FAKE_VERSION, logging each call's words
+// $FAKE_VERSION, logging each call's words, and the variables that pick a Wrangler environment
+// or Worker name to $FAKE_ENV_LOG when that is set
 const FAKE_WRANGLER: &str = r#"#!/usr/bin/env bash
 printf '%s\n' "$*" >>"$FAKE_LOG"
+if [[ -n ${FAKE_ENV_LOG:-} ]]; then
+	printf '%s CLOUDFLARE_ENV=%s WRANGLER_CI_OVERRIDE_NAME=%s\n' "$1" "${CLOUDFLARE_ENV-unset}" "${WRANGLER_CI_OVERRIDE_NAME-unset}" >>"$FAKE_ENV_LOG"
+fi
 case $1 in
 deploy)
 	if [[ -n ${FAKE_DEPLOY_OUTPUT:-} ]]; then printf '%s\n' "$FAKE_DEPLOY_OUTPUT"; else
@@ -460,6 +464,70 @@ fn a_config_without_a_name_or_vars_is_refused() {
     );
 }
 
+// Wrangler picks an environment from CLOUDFLARE_ENV and a Worker name from
+// WRANGLER_CI_OVERRIDE_NAME, so neither reaches it from the operator's shell
+#[test]
+fn wrangler_never_inherits_an_environment_or_worker_override() {
+    let fixture = Fixture::new();
+    let env_log = fixture.temp.path().join("env");
+    let output = fixture
+        .command(&["deploy", &fixture.dir_arg()])
+        .env("CLOUDFLARE_ENV", "staging")
+        .env("WRANGLER_CI_OVERRIDE_NAME", "another-worker")
+        .env("FAKE_ENV_LOG", &env_log)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(&env_log).unwrap(),
+        "deploy CLOUDFLARE_ENV=unset WRANGLER_CI_OVERRIDE_NAME=unset\nversions CLOUDFLARE_ENV=unset WRANGLER_CI_OVERRIDE_NAME=unset\n"
+    );
+}
+
+// an answer that is not the version asked for never verifies, even for a config with no vars
+// and no compatibility date, where nothing else would differ
+#[test]
+fn verify_needs_the_version_it_asked_for() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.dir().join("wrangler.jsonc"),
+        r#"{ "name": "cloudlease-machines", "vars": {} }"#,
+    )
+    .unwrap();
+    let dir = fixture.dir_arg();
+    let cases = [
+        (
+            "{}".to_owned(),
+            "wrangler versions view printed no version: it has no string id".to_owned(),
+        ),
+        (
+            format!(r#"{{ "id": "{VERSION}" }}"#),
+            "wrangler versions view printed no version: it has no resources object".to_owned(),
+        ),
+        (
+            r#"{ "id": "3bba3163-0000-4000-8000-000000000002", "resources": {} }"#.to_owned(),
+            format!(
+                "wrangler versions view printed version 3bba3163-0000-4000-8000-000000000002, not {VERSION}"
+            ),
+        ),
+    ];
+    for (json, message) in cases {
+        fixture.raw_version(&json);
+        assert_eq!(
+            assert_refused(&fixture.run(&["verify", &dir, VERSION])),
+            format!("cloudlease deploy: {message}\n"),
+            "{json}"
+        );
+    }
+    fixture.raw_version(&format!(r#"{{ "id": "{VERSION}", "resources": {{}} }}"#));
+    let output = fixture.run(&["verify", &dir, VERSION]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        format!("cloudlease deploy: version {VERSION} carries the config's 0 vars\n")
+    );
+}
+
 // N-D3
 #[test]
 fn numbers_match_by_value() {
@@ -469,6 +537,23 @@ fn numbers_match_by_value() {
     assert!(
         output.status.success(),
         "3 and 3.0 are the same JSON number: {}",
+        stderr(&output)
+    );
+
+    // the config and the deployed version round a long decimal to the same double
+    let precise = "0.12345678901234567";
+    let config = fs::read_to_string(fixture.dir().join("wrangler.jsonc"))
+        .unwrap()
+        .replace(
+            r#""max_run_hours": 3"#,
+            &format!(r#""max_run_hours": {precise}"#),
+        );
+    fs::write(fixture.dir().join("wrangler.jsonc"), config).unwrap();
+    fixture.version("\"550\"", precise);
+    let output = fixture.deploy(&[]);
+    assert!(
+        output.status.success(),
+        "{precise} is one double on both sides: {}",
         stderr(&output)
     );
 }

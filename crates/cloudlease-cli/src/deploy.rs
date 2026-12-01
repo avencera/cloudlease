@@ -29,6 +29,10 @@ use crate::deploy::wrangler::{
 };
 use crate::env::Env;
 
+/// Variables Wrangler 4 reads that would send a deploy or a read-back to another environment or
+/// Worker than the config names, removed from every Wrangler call
+pub const REDIRECTING_ENV: [&str; 2] = ["CLOUDFLARE_ENV", "WRANGLER_CI_OVERRIDE_NAME"];
+
 /// Every file Wrangler 4 reads in place of, or before, `wrangler.jsonc`
 pub const SHADOWS: [&str; 3] = [
     "wrangler.json",
@@ -131,6 +135,14 @@ pub enum DeployError {
     /// `wrangler versions view` printed something other than a version
     #[error("wrangler versions view printed no version: {0}")]
     NotAVersion(String),
+    /// `wrangler versions view` printed another version than the one asked for
+    #[error("wrangler versions view printed version {got}, not {asked}")]
+    WrongVersion {
+        /// The version asked for
+        asked: String,
+        /// The version printed
+        got: String,
+    },
     /// The deployed version does not carry the config
     #[error("version {id} does not match the config: {}", .problems.join("; "))]
     Mismatch {
@@ -206,8 +218,7 @@ fn read_config(dir: &DeployDir) -> Result<WranglerConfig, DeployError> {
 pub fn verify(dir: &DeployDir, version: &str, env: &Env) -> Result<String, DeployError> {
     let config = read_config(dir)?;
     let wrangler = WranglerCommand::from_env(env)?;
-    let output = Command::new(wrangler.program())
-        .args(wrangler.args())
+    let output = command(&wrangler)
         .args([
             "versions",
             "view",
@@ -229,6 +240,12 @@ pub fn verify(dir: &DeployDir, version: &str, env: &Env) -> Result<String, Deplo
     }
     let deployed = DeployedVersion::parse(&String::from_utf8_lossy(&output.stdout))
         .map_err(|error| DeployError::NotAVersion(error.0))?;
+    if deployed.id != version {
+        return Err(DeployError::WrongVersion {
+            asked: version.to_owned(),
+            got: deployed.id,
+        });
+    }
     let problems = deployed.problems(&config);
     if !problems.is_empty() {
         return Err(DeployError::Mismatch {
@@ -278,6 +295,16 @@ pub fn deploy(dir: &DeployDir, args: &[String], env: &Env) -> Result<String, Dep
     })
 }
 
+// Wrangler with its own leading words, and without any variable that would redirect it
+fn command(wrangler: &WranglerCommand) -> Command {
+    let mut command = Command::new(wrangler.program());
+    command.args(wrangler.args());
+    for name in REDIRECTING_ENV {
+        command.env_remove(name);
+    }
+    command
+}
+
 // runs Wrangler with stdout and stderr on one pipe, echoing it to stderr while keeping it,
 // as `2>&1 | tee /dev/stderr` did
 fn run_merged(
@@ -319,8 +346,7 @@ fn spawn_merged(
     args: impl IntoIterator<Item = OsString>,
     writer: io::PipeWriter,
 ) -> io::Result<Child> {
-    Command::new(wrangler.program())
-        .args(wrangler.args())
+    command(wrangler)
         .args(args)
         .stdout(writer.try_clone()?)
         .stderr(writer)

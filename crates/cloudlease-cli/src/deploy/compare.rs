@@ -6,7 +6,7 @@ use crate::deploy::json::{JsValue, js_display};
 /// The fields of a deployed version the check reads
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeployedVersion {
-    /// The version's ID, as printed
+    /// The version's ID
     pub id: String,
     /// The `plain_text` and `json` bindings by name, in binding order; a binding without a
     /// value holds `None`, which matches nothing
@@ -24,11 +24,18 @@ fn field<'a>(value: Option<&'a JsValue>, key: &str) -> Option<&'a JsValue> {
 }
 
 impl DeployedVersion {
-    /// Reads a version from Wrangler's JSON, taking any missing field as absent
+    /// Reads a version from Wrangler's JSON: an object with a string `id` and a `resources`
+    /// object, so an empty answer never passes for a version without vars; the fields under
+    /// `resources` read as absent when missing
     pub fn parse(text: &str) -> Result<Self, NotAVersion> {
-        let deployed: JsValue =
-            serde_json::from_str(text).map_err(|error| NotAVersion(error.to_string()))?;
-        let resources = field(Some(&deployed), "resources");
+        let deployed = JsValue::parse_json(text).map_err(NotAVersion)?;
+        let Some(JsValue::String(id)) = field(Some(&deployed), "id") else {
+            return Err(NotAVersion("it has no string id".to_owned()));
+        };
+        let resources = match field(Some(&deployed), "resources") {
+            Some(resources @ JsValue::Object(_)) => Some(resources),
+            _ => return Err(NotAVersion("it has no resources object".to_owned())),
+        };
         let bindings = match field(resources, "bindings") {
             None | Some(JsValue::Null) => &[][..],
             Some(JsValue::Array(bindings)) => bindings.as_slice(),
@@ -54,7 +61,7 @@ impl DeployedVersion {
             }
         }
         Ok(Self {
-            id: js_display(field(Some(&deployed), "id")),
+            id: id.clone(),
             vars,
             compatibility_date: field(field(resources, "script_runtime"), "compatibility_date")
                 .cloned(),
@@ -143,8 +150,8 @@ mod tests {
         let config =
             parse_config(r#"{ "name": "w", "compatibility_date": "2026-08-06", "vars": {} }"#)
                 .unwrap();
-        let deployed = DeployedVersion::parse("{}").unwrap();
-        assert_eq!(deployed.id, "undefined");
+        let deployed = DeployedVersion::parse(r#"{ "id": "v", "resources": {} }"#).unwrap();
+        assert_eq!(deployed.id, "v");
         assert_eq!(
             deployed.problems(&config),
             ["compatibility_date is undefined, not 2026-08-06"]
@@ -159,7 +166,21 @@ mod tests {
 
     #[test]
     fn output_that_is_not_a_version_is_refused() {
-        assert!(DeployedVersion::parse("not json").is_err());
-        assert!(DeployedVersion::parse(r#"{ "resources": { "bindings": 3 } }"#).is_err());
+        for bad in [
+            "not json",
+            "{}",
+            "[]",
+            r#"{ "id": "v" }"#,
+            r#"{ "id": 3, "resources": {} }"#,
+            r#"{ "id": "v", "resources": [] }"#,
+            r#"{ "id": "v", "resources": { "bindings": 3 } }"#,
+            r#"{ "id": "v", "resources": {}, }"#,
+        ] {
+            assert!(DeployedVersion::parse(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            DeployedVersion::parse("{}").unwrap_err().0,
+            "it has no string id"
+        );
     }
 }

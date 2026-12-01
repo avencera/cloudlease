@@ -22,18 +22,25 @@ That puts `cloudlease` in `~/.cargo/bin`. Run it again after pulling to update.
 Each `cli-vX.Y.Z` tag publishes static Linux binaries, `cloudlease-x86_64-unknown-linux-musl`
 and `cloudlease-aarch64-unknown-linux-musl`, with a `SHA256SUMS` file, as a public GitHub
 release that downloads without a token. Pin a version and the digest of the binary for the
-machine's architecture, and check it before running anything:
+machine's architecture, and check it before running anything. Replace the placeholder with
+the 64-character hex digest on this target's line of the release's `SHA256SUMS`, without the
+file name:
 
 ```sh
 set -eu
 tag=cli-v0.1.0
 target=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl
-sha256=<this target's line in the release's SHA256SUMS>
-curl -fsSL -o /tmp/cloudlease \
+sha256='<64-hex-sha256>'
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+curl -fsSL -o "$dir/cloudlease" \
   "https://github.com/avencera/cloudlease/releases/download/$tag/cloudlease-$target"
-echo "$sha256  /tmp/cloudlease" | sha256sum -c -
-install -m 0755 /tmp/cloudlease /usr/local/bin/cloudlease
+echo "$sha256  $dir/cloudlease" | sha256sum -c -
+install -m 0755 "$dir/cloudlease" /usr/local/bin/cloudlease
 ```
+
+The download lands in a private directory of its own, so nothing else on the machine can
+swap the file between the check and the install.
 
 Keep the digest literal in the job or boot data rather than fetching `SHA256SUMS` alongside
 the binary, so a replaced release asset cannot swap what runs. `infra/aws-machines/README.md`
@@ -84,7 +91,9 @@ An empty variable counts as unset.
 Pushing a `cli-vX.Y.Z` tag runs `.github/workflows/release.yml`: it builds both musl targets
 on native runners with the `dist` profile, checks each binary is static and reports the
 tag's version, and publishes them with `SHA256SUMS`. Bump `version` in the workspace
-`Cargo.toml` to match before tagging.
+`Cargo.toml` to match before tagging. To try the builds first, run the workflow by hand on a
+branch (`gh workflow run release.yml --ref <branch>`): it builds and checks both binaries and
+uploads them as workflow artifacts, but checks no tag and publishes nothing.
 
 ## Tests
 

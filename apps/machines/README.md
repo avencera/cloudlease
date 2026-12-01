@@ -430,10 +430,12 @@ Wrangler reads `wrangler.json` before `wrangler.jsonc` and follows a redirect in
 `npx json5 -c wrangler.jsonc` wrote a `wrangler.json` beside it, and three deploys shipped a
 stale class list and `max_run_hours`. `cloudlease deploy` refuses a directory holding any of those
 files, passes `wrangler.jsonc` with `--config`, then reads the new version back with
-`wrangler versions view --json` and fails, naming each var, unless the version serves exactly
-the file's vars and compatibility date. It passes Wrangler only `--message` and `--tag`, since
-other deploy flags (`--name`, `--env`, `--config`, `--var`, `--keep-vars`, a script path)
-change what is deployed or where; set those in the file instead. The file may use `//` and
+`wrangler versions view --json` and fails, naming each var, unless Wrangler answers with that
+version's ID and the version serves exactly the file's vars and compatibility date. It passes
+Wrangler only `--message` and `--tag`, since other deploy flags (`--name`, `--env`,
+`--config`, `--var`, `--keep-vars`, a script path) change what is deployed or where; set
+those in the file instead. For the same reason neither Wrangler call inherits
+`CLOUDFLARE_ENV` or `WRANGLER_CI_OVERRIDE_NAME` from the shell. The file may use `//` and
 `/* */` comments and trailing commas. `WRANGLER` overrides the command (`npx wrangler`).
 `wrangler deploy` sets every var the file names, so deploy from a file already holding the
 caps a run needs.

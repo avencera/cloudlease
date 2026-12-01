@@ -28,9 +28,6 @@ libc = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 # rsa re-exports the sha2 0.11 it signs with; the Workers keep the workspace sha2 0.10
 rsa = { version = "0.10", features = ["pkcs1v15"] }
-serde.workspace = true
-# never preserve_order: features unify across the workspace and would reorder the Workers' JSON
-serde_json.workspace = true
 tempfile = "3.27"
 thiserror.workspace = true
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "time", "net"] }
@@ -39,6 +36,8 @@ tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "fs", "io-u
 http-body-util = "0.1.5"
 hyper = { version = "1.12", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
+# never preserve_order: features unify across the workspace and would reorder the Workers' JSON
+serde_json.workspace = true
 url.workspace = true
 
 [lints]

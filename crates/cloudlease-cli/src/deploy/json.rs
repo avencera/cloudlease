@@ -2,10 +2,8 @@
 //! compares what Node compared: numbers are doubles, and an object keeps its first key order
 //! with the last value of a repeated key
 
-use std::fmt::{self, Formatter};
-
 use jsonc_parser::ast::{ObjectPropName, Value as JsoncValue};
-use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use jsonc_parser::{CollectOptions, ParseOptions, parse_to_ast};
 
 /// A parsed JSON value
 #[derive(Debug, Clone, PartialEq)]
@@ -68,7 +66,35 @@ impl JsObject {
     }
 }
 
+/// The parse options for plain JSON, as `JSON.parse` reads it: no comments, no trailing
+/// commas and none of jsonc-parser's JSON5 extras
+pub fn strict_json() -> ParseOptions {
+    ParseOptions {
+        allow_comments: false,
+        allow_trailing_commas: false,
+        allow_loose_object_property_names: false,
+        allow_missing_commas: false,
+        allow_single_quoted_strings: false,
+        allow_hexadecimal_numbers: false,
+        allow_unary_plus_numbers: false,
+        allow_bare_decimal_point_numbers: false,
+        allow_non_finite_numbers: false,
+        allow_extended_string_escapes: false,
+    }
+}
+
 impl JsValue {
+    /// Parses JSON text as `JSON.parse` does, through the same number conversion the config
+    /// takes, so the same literal on both sides is always the same double
+    pub fn parse_json(text: &str) -> Result<Self, String> {
+        let parsed = parse_to_ast(text, &CollectOptions::default(), &strict_json())
+            .map_err(|error| error.to_string())?;
+        // JSON.parse refuses text holding no value
+        let root = parsed
+            .value
+            .ok_or_else(|| "Unexpected end of input".to_owned())?;
+        Self::from_jsonc(root)
+    }
     /// Whether two values serialize the same once object keys are sorted
     ///
     /// Numbers compare by value, so `3` and `3.0` match; a string never matches a number
@@ -154,81 +180,34 @@ pub fn js_display(value: Option<&JsValue>) -> String {
     }
 }
 
-impl<'de> Deserialize<'de> for JsValue {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(JsValueVisitor)
-    }
-}
-
-struct JsValueVisitor;
-
-impl<'de> Visitor<'de> for JsValueVisitor {
-    type Value = JsValue;
-
-    fn expecting(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str("a JSON value")
-    }
-
-    fn visit_unit<E>(self) -> Result<JsValue, E> {
-        Ok(JsValue::Null)
-    }
-
-    fn visit_none<E>(self) -> Result<JsValue, E> {
-        Ok(JsValue::Null)
-    }
-
-    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<JsValue, D::Error> {
-        JsValue::deserialize(deserializer)
-    }
-
-    fn visit_bool<E>(self, value: bool) -> Result<JsValue, E> {
-        Ok(JsValue::Bool(value))
-    }
-
-    // JavaScript holds every number as a double, so large integers round the same way
-    fn visit_i64<E>(self, value: i64) -> Result<JsValue, E> {
-        Ok(JsValue::Number(value as f64))
-    }
-
-    fn visit_u64<E>(self, value: u64) -> Result<JsValue, E> {
-        Ok(JsValue::Number(value as f64))
-    }
-
-    fn visit_f64<E>(self, value: f64) -> Result<JsValue, E> {
-        Ok(JsValue::Number(value))
-    }
-
-    fn visit_str<E>(self, value: &str) -> Result<JsValue, E> {
-        Ok(JsValue::String(value.to_owned()))
-    }
-
-    fn visit_string<E>(self, value: String) -> Result<JsValue, E> {
-        Ok(JsValue::String(value))
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<JsValue, A::Error> {
-        let mut items = Vec::new();
-        while let Some(item) = seq.next_element()? {
-            items.push(item);
-        }
-        Ok(JsValue::Array(items))
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<JsValue, A::Error> {
-        let mut object = JsObject::default();
-        while let Some((key, value)) = map.next_entry::<String, JsValue>()? {
-            object.insert(key, value);
-        }
-        Ok(JsValue::Object(object))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{JsValue, js_display};
 
     fn parse(text: &str) -> JsValue {
-        serde_json::from_str(text).unwrap()
+        JsValue::parse_json(text).unwrap()
+    }
+
+    #[test]
+    fn plain_json_refuses_comments_and_trailing_commas() {
+        for bad in [
+            "",
+            "[1,]",
+            "{\"a\":1,}",
+            "1 // x",
+            "/* x */ 1",
+            "'a'",
+            "0x1",
+            "+1",
+            ".5",
+        ] {
+            assert!(JsValue::parse_json(bad).is_err(), "{bad:?}");
+        }
+        // the nearest double, as JSON.parse and str::parse both round
+        assert_eq!(
+            parse("0.12345678901234567"),
+            JsValue::Number("0.12345678901234567".parse().unwrap())
+        );
     }
 
     #[test]

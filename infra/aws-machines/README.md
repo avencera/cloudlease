@@ -192,15 +192,17 @@ mounts scratch:
 ```json
 {
   "run": [
-    ["/bin/sh", "-c", "set -e; curl -fsSL --retry 5 -o /tmp/cloudlease https://github.com/avencera/cloudlease/releases/download/cli-v0.1.0/cloudlease-x86_64-unknown-linux-musl; echo '<sha256>  /tmp/cloudlease' | sha256sum -c -; install -m 0755 /tmp/cloudlease /usr/local/bin/cloudlease"],
+    ["/bin/sh", "-c", "set -e; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; curl -fsSL --retry 5 -o \"$d/cloudlease\" https://github.com/avencera/cloudlease/releases/download/cli-v0.1.0/cloudlease-x86_64-unknown-linux-musl; echo \"<64-hex-sha256>  $d/cloudlease\" | sha256sum -c -; install -m 0755 \"$d/cloudlease\" /usr/local/bin/cloudlease"],
     ["/usr/local/bin/cloudlease", "scratch", "/scratch"],
     ["..."]
   ]
 }
 ```
 
-`<sha256>` is the binary's line in that release's `SHA256SUMS`; Graviton types take the
-`aarch64-unknown-linux-musl` binary and its own hash. Keeping the hash in the boot data means
+`<64-hex-sha256>` is the 64-character hex digest on the binary's line of that release's
+`SHA256SUMS`, without the file name; Graviton types take the `aarch64-unknown-linux-musl`
+binary and its own digest. The download lands in a private `mktemp -d` directory, removed
+when the command ends. Keeping the hash in the boot data means
 a moved tag cannot swap the binary, and the boot stops at the first command that fails. Jobs
 on the machine use the same `/usr/local/bin/cloudlease` for `cloudlease stage`
 (`infra/aws-staging/README.md`).
