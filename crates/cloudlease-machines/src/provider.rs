@@ -406,8 +406,10 @@ where
     }
 
     fn digitalocean(&self) -> ProviderResult<&D> {
-        self.digitalocean
-            .get("DigitalOcean", "DIGITALOCEAN_TOKEN and CLOUDLEASE_TAG_PREFIX")
+        self.digitalocean.get(
+            "DigitalOcean",
+            "DIGITALOCEAN_TOKEN and CLOUDLEASE_TAG_PREFIX",
+        )
     }
 
     fn aws(&self) -> ProviderResult<&A> {

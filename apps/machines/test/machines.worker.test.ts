@@ -512,6 +512,32 @@ describe("cloudlease machines in miniflare", () => {
     expect(ntfy.sent[0]?.body).toContain(run.run_id);
   });
 
+  it("finishes a spend cap shutdown that stopped after saving the run's end", async () => {
+    const run = await createRun();
+    const first = await createMachine(run, "hb-cut-1");
+    const second = await createMachine(run, "hb-cut-2");
+    // the run object saved the spend cap as the run's end, then failed before revoking any
+    // lease, so the next alarm no longer sees a run still to stop
+    await runInDurableObject(runStub(run.run_id), (_instance, state) => {
+      const row = state.storage.sql.exec("SELECT record FROM machines_run WHERE id = 1").one();
+      const record = JSON.parse(row.record as string);
+      record.ended = { reason: "spend_cap", at: Date.now() };
+      state.storage.sql.exec("UPDATE machines_run SET record = ? WHERE id = 1", JSON.stringify(record));
+    });
+
+    // a renew ends its lease instead of extending it
+    await expectError(await call("POST", `/v1/leases/${first.lease_id}/renew`, leaseToken("hb-cut-1"), {}), 410, "lease_ended");
+    expect((await readLease(first.lease_id)).release).toMatchObject({ reason: "spend_cap", by: "cloudlease" });
+
+    // and the alarm revokes the lease left, without a second alert
+    await runDurableObjectAlarm(runStub(run.run_id));
+    const released = await settle(second);
+    expect(released.release).toMatchObject({ reason: "spend_cap", by: "cloudlease" });
+    expect(await settle(first)).toMatchObject({ state: "released" });
+    expect(fake.droplets.size).toBe(0);
+    expect(ntfy.titles()).toEqual([]);
+  });
+
   it("ends a lease whose create failed, and alerts once per run", async () => {
     const run = await createRun();
     fake.failCreates = true;
@@ -519,7 +545,7 @@ describe("cloudlease machines in miniflare", () => {
     const first = await call("POST", `/v1/runs/${run.run_id}/machines`, CLIENT, machineBody("hb-fail-1"));
     expect(first.status).toBe(201);
     const lease = (await first.json()) as LeaseView;
-    expect(lease.release).toMatchObject({ reason: "create_failed", by: "cloudlease" });
+    expect(lease.release).toMatchObject({ reason: "create_failed", by: "cloudlease", out_of_stock: false });
     expect(["releasing", "released"]).toContain(lease.state);
 
     const second = await call("POST", `/v1/runs/${run.run_id}/machines`, CLIENT, machineBody("hb-fail-2"));

@@ -356,20 +356,16 @@ impl Run {
     }
 
     async fn release_run(&self, stores: &Stores, caller: &Caller, now: UnixMillis) -> Answer {
-        let loaded = client_run(stores, caller)?;
+        client_run(stores, caller)?;
         stores
             .runs
             .update_run(|run| {
                 run.ended.get_or_insert(RunEnd::Requested { at: now });
             })
             .map_err(internal)?;
-        let end = LeaseEnd::Revoke {
-            reason: ReleaseReason::RunReleased,
-            by: ReleasedBy::Client,
-        };
-        for machine in loaded.machines() {
-            end_machine(stores, &machine, end, now).await?;
-        }
+        // a shutdown this cuts short resumes on the alarm, which applies the saved end
+        let loaded = client_run(stores, caller)?;
+        revoke_all(stores, &loaded, now).await?;
 
         self.rearm(stores, now).await.map_err(internal)?;
         let loaded = client_run(stores, caller)?;
@@ -790,6 +786,13 @@ impl Run {
             .machine_id(&loaded.run.run_id)
             .lease_id()
             .map_err(internal)?;
+        // a run end saved by a shutdown that stopped partway still ends this lease
+        if let Some(end) = loaded.run.ended
+            && end_machine(stores, &machine, end.lease_end(), now).await?
+        {
+            self.rearm(stores, now).await.map_err(internal)?;
+            return Err(lease_ended());
+        }
         let policy = loaded.run.heartbeat.renew_policy().map_err(internal)?;
 
         match machine.holding.renew(&lease_id, now, &policy) {
@@ -847,8 +850,13 @@ impl Run {
             .load()?
             .ok_or_else(|| CloudleaseError::Storage("the run vanished".into()))?;
         let spend = run_spend(&loaded.run, &loaded.entries(), now);
-        if loaded.run.ended.is_none() && spend.has_reached(loaded.run.spend_cap) {
-            self.hit_spend_cap(stores, &loaded, now).await?;
+        if loaded.run.ended.is_some() {
+            // resumes a shutdown that a failure cut short; leases it already ended are left
+            revoke_all(stores, &loaded, now)
+                .await
+                .map_err(api_failure)?;
+        } else if spend.has_reached(loaded.run.spend_cap) {
+            self.hit_spend_cap(stores, now).await?;
         }
 
         let provider = provider(&self.env);
@@ -954,29 +962,19 @@ impl Run {
         Ok(())
     }
 
-    async fn hit_spend_cap(
-        &self,
-        stores: &Stores,
-        loaded: &Loaded,
-        now: UnixMillis,
-    ) -> CloudleaseResult<()> {
+    /// Saves the spend cap as the run's end, then revokes every live lease
+    ///
+    /// The end is saved first and alerted once. If a revoke fails partway, the next alarm
+    /// applies the saved end to the leases left, and a renew of one of them ends it instead.
+    async fn hit_spend_cap(&self, stores: &Stores, now: UnixMillis) -> CloudleaseResult<()> {
         stores.runs.update_run(|run| {
             run.ended.get_or_insert(RunEnd::SpendCap { at: now });
         })?;
-
-        let end = LeaseEnd::Revoke {
-            reason: ReleaseReason::SpendCap,
-            by: ReleasedBy::Cloudlease,
-        };
-        let mut ended = 0;
-        for machine in loaded.machines() {
-            if end_machine(stores, &machine, end, now)
-                .await
-                .map_err(api_failure)?
-            {
-                ended += 1;
-            }
-        }
+        let loaded = stores
+            .load()?
+            .ok_or_else(|| CloudleaseError::Storage("the run vanished".into()))?;
+        let revoked = revoke_all(stores, &loaded, now).await;
+        let ended = revoked.as_ref().map_or(0, |ended| *ended);
 
         let run = &loaded.run;
         let spend = run_spend(run, &loaded.entries(), now);
@@ -994,7 +992,7 @@ impl Run {
         )
         .await;
 
-        Ok(())
+        revoked.map(drop).map_err(api_failure)
     }
 
     /// Returns the gate permit of every machine whose resources are confirmed gone or whose
@@ -1159,6 +1157,35 @@ fn lease_access<'a>(
     };
 
     Ok((machine, by))
+}
+
+/// Revokes every live lease of an ended run as its saved end says, returning how many it
+/// ended
+///
+/// Leases already ended are left as they are, so applying the end again is safe. Every
+/// lease is tried even when one fails, and the first failure is returned after.
+async fn revoke_all(stores: &Stores, loaded: &Loaded, now: UnixMillis) -> Result<usize, ApiError> {
+    let Some(end) = loaded.run.ended else {
+        return Ok(0);
+    };
+    let mut ended = 0;
+    let mut first_error = None;
+    for machine in loaded.machines() {
+        match end_machine(stores, &machine, end.lease_end(), now).await {
+            Ok(true) => ended += 1,
+            Ok(false) => {}
+            Err(error) => {
+                worker::console_error!(
+                    "revoking {} after the run ended will retry: {}",
+                    machine.record.hostname,
+                    error.message
+                );
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+
+    first_error.map_or(Ok(ended), Err)
 }
 
 /// Ends one machine's lease and stores the record and holding, or returns `false` when
