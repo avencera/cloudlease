@@ -1,0 +1,26 @@
+[package]
+name = "cloudlease-smoke"
+description = "Protocol smoke test that drives a live cloudlease queue deployment over real HTTP"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "cloudlease-smoke"
+path = "src/main.rs"
+
+[dependencies]
+cloudlease-client.workspace = true
+cloudlease-queue.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "time"] }
+url.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true
