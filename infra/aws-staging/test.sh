@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Mints a run's credentials with mint.sh against a fake STS, stages the run with stage.sh into
 # a fake S3 (an `aws` stand-in over a directory), pulls it with pull.sh from a local HTTP server
-# over that directory, and checks the round trip, restaging, reruns, refusals and the URL
-# signature. Needs bash, python3, openssl and curl; touches no AWS account
+# over that directory, and checks the round trip, the BLAKE3 metadata, manifest and ASSEMBLE,
+# restaging, reruns, refusals, a missing b3sum and the URL signature. Needs bash, python3,
+# openssl, curl and b3sum; touches no AWS account
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -18,6 +19,9 @@ fail() {
 	echo "FAIL: $*" >&2
 	exit 1
 }
+
+command -v b3sum >/dev/null || fail "needs b3sum: sudo apt-get install b3sum, or cargo install b3sum --locked"
+b3() { b3sum --no-names "$1"; }
 
 mkdir -p "$work/bin" "$work/s3/bucket" "$work/meta" "$work/src/sub"
 
@@ -136,7 +140,7 @@ staged=$work/s3/bucket/staging/run-1
 "$stage" has big.bin || fail "has should find a file staged as parts"
 ! "$stage" has missing.bin || fail "has should not find an unstaged name"
 ! "$stage" put "$work/src/a.bin" ../escape 2>/dev/null || fail "a '..' name should be refused"
-! "$stage" put "$work/src/a.bin" SHA256SUMS 2>/dev/null || fail "the seal's name should be refused"
+! "$stage" put "$work/src/a.bin" BLAKE3SUMS 2>/dev/null || fail "the seal's name should be refused"
 ! AWS_SESSION_TOKEN='' "$stage" put "$work/src/c.bin" 2>/dev/null || fail "a put without the run's credentials should fail"
 
 # restaging: a split file that shrinks drops its extra parts, and one staged whole after being
@@ -158,7 +162,7 @@ head -c 1500000 /dev/urandom >"$work/src/shrink.bin"
 ! STAGE_RUN=run-4 FAKE_FAIL_DELETE=1 "$stage" put "$work/src/shrink.bin" >/dev/null 2>&1 ||
 	fail "a restage stopped mid-way should fail"
 if STAGE_RUN=run-4 "$stage" has shrink.bin; then
-	shrink_sha=$(STAGE_RUN=run-4 "$stage" seal 2>/dev/null) ||
+	shrink_b3=$(STAGE_RUN=run-4 "$stage" seal 2>/dev/null) ||
 		fail "seal should accept a name that has accepts after an interrupted restage"
 else
 	fail "an interrupted restage that cleared nothing should leave the old file whole"
@@ -170,11 +174,21 @@ STAGE_RUN=run-5 "$stage" put "$work/src/big.bin" whole.bin >/dev/null
 [[ ! -e $work/s3/bucket/staging/run-5/whole.bin ]] ||
 	fail "a file staged whole after being split should go up only once its old parts are gone"
 
-sums_sha=$("$stage" seal)
-[[ $sums_sha == "$(sha256sum "$staged/SHA256SUMS" | cut -d ' ' -f 1)" ]] ||
-	fail "seal should print the sha256 of the SHA256SUMS it staged"
-[[ $(wc -l <"$staged/SHA256SUMS") -eq 6 ]] ||
-	fail "SHA256SUMS should list a.bin, sub/b.bin, c.bin, two parts and ASSEMBLE"
+[[ $(<"$work/meta/bucket/staging/run-1/a.bin") == "blake3=$(b3 "$work/src/a.bin")" ]] ||
+	fail "a staged file should carry its blake3 hash"
+[[ $(<"$work/meta/bucket/staging/run-1/big.bin.part-0001") == "blake3=$(dd if="$work/src/big.bin" bs=1000000 skip=1 count=1 status=none | b3 -)
+whole-blake3=$(b3 "$work/src/big.bin")
+whole-parts=2" ]] || fail "a part should carry its own hash, its file's and the part count"
+
+sums_b3=$("$stage" seal)
+[[ $sums_b3 == "$(b3 "$staged/BLAKE3SUMS")" ]] ||
+	fail "seal should print the blake3 hash of the BLAKE3SUMS it staged"
+[[ $(wc -l <"$staged/BLAKE3SUMS") -eq 6 ]] ||
+	fail "BLAKE3SUMS should list a.bin, sub/b.bin, c.bin, two parts and ASSEMBLE"
+[[ $(<"$staged/ASSEMBLE") == "$(b3 "$work/src/big.bin")  big.bin  2" ]] ||
+	fail "ASSEMBLE should hold big.bin's whole blake3 hash and part count"
+[[ $(<"$staged/BLAKE3SUMS") == "$(LC_ALL=C sort -k 2 "$staged/BLAKE3SUMS")" ]] ||
+	fail "BLAKE3SUMS should be sorted by name"
 
 port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 python3 -I -m http.server "$port" --bind 127.0.0.1 --directory "$work/s3/bucket" >/dev/null 2>&1 &
@@ -194,15 +208,15 @@ same() {
 	done
 }
 
-STAGE_SUMS_SHA256=$sums_sha "$pull" run-1 "$out" >/dev/null
+STAGE_SUMS_BLAKE3=$sums_b3 "$pull" run-1 "$out" >/dev/null
 same "first pull"
-[[ ! -e $out/big.bin.part-0000 && ! -e $out/ASSEMBLE && ! -e $out/SHA256SUMS ]] ||
+[[ ! -e $out/big.bin.part-0000 && ! -e $out/ASSEMBLE && ! -e $out/BLAKE3SUMS ]] ||
 	fail "only the run's files should be left in the output"
 
 # reruns check what is already there: a damaged file and a damaged joined file come back
 printf 'x' >>"$out/a.bin"
 printf 'x' >>"$out/big.bin"
-STAGE_SUMS_SHA256=$sums_sha "$pull" run-1 "$out" >/dev/null 2>&1 || fail "a rerun should repair damaged files"
+STAGE_SUMS_BLAKE3=$sums_b3 "$pull" run-1 "$out" >/dev/null 2>&1 || fail "a rerun should repair damaged files"
 same "rerun over damaged files"
 [[ ! -e $out/big.bin.part-0000 ]] || fail "a rerun should remove the parts it joined"
 
@@ -210,24 +224,35 @@ same "rerun over damaged files"
 mkdir -p "$work/linked" "$work/outside"
 printf 'keep' >"$work/outside/b.bin"
 ln -s "$work/outside" "$work/linked/sub"
-! STAGE_SUMS_SHA256=$sums_sha "$pull" run-1 "$work/linked" >/dev/null 2>&1 ||
+! STAGE_SUMS_BLAKE3=$sums_b3 "$pull" run-1 "$work/linked" >/dev/null 2>&1 ||
 	fail "a pull through a symlinked directory should fail"
 [[ $(cat "$work/outside/b.bin") == keep ]] || fail "a pull should never touch a file outside its output"
 
 # a destination that cannot be replaced fails the pull rather than going missing
 mkdir -p "$work/blocked/a.bin/inside"
-! STAGE_SUMS_SHA256=$sums_sha "$pull" run-1 "$work/blocked" >/dev/null 2>&1 ||
+! STAGE_SUMS_BLAKE3=$sums_b3 "$pull" run-1 "$work/blocked" >/dev/null 2>&1 ||
 	fail "a pull whose file cannot land should fail"
 
 # a run whose only file is split pulls again with nothing left to fetch
-STAGE_SUMS_SHA256=$shrink_sha "$pull" run-4 "$work/only-split" >/dev/null
+STAGE_SUMS_BLAKE3=$shrink_b3 "$pull" run-4 "$work/only-split" >/dev/null
 cmp -s "$work/shrink-staged.bin" "$work/only-split/shrink.bin" || fail "the split file should arrive whole"
-STAGE_SUMS_SHA256=$shrink_sha "$pull" run-4 "$work/only-split" >/dev/null ||
+STAGE_SUMS_BLAKE3=$shrink_b3 "$pull" run-4 "$work/only-split" >/dev/null ||
 	fail "a second pull of an already joined run should succeed"
 
-! STAGE_SUMS_SHA256=$(printf '0%.0s' {1..64}) "$pull" run-1 "$work/wrong-sums" 2>/dev/null ||
-	fail "a SHA256SUMS other than the sealed one should be refused"
-! "$pull" run-2 "$work/unsealed" 2>/dev/null || fail "a run without SHA256SUMS should be refused"
+! STAGE_SUMS_BLAKE3=$(printf '0%.0s' {1..64}) "$pull" run-1 "$work/wrong-sums" 2>/dev/null ||
+	fail "a BLAKE3SUMS other than the sealed one should be refused"
+! "$pull" run-2 "$work/unsealed" 2>/dev/null || fail "a run without BLAKE3SUMS should be refused"
+
+# an ASSEMBLE naming another whole hash, listed consistently in an unpinned BLAKE3SUMS, still
+# fails once the parts are joined
+rejoin=$work/s3/bucket/staging/run-6
+cp -r "$staged" "$rejoin"
+printf '%s  big.bin  2\n' "$(printf '0%.0s' {1..64})" >"$rejoin/ASSEMBLE"
+sed -i "s/^[0-9a-f]\{64\}  ASSEMBLE$/$(b3 "$rejoin/ASSEMBLE")  ASSEMBLE/" "$rejoin/BLAKE3SUMS"
+"$pull" run-6 "$work/rejoined" >/dev/null 2>"$work/rejoined.err" && fail "a joined file with the wrong hash should be refused"
+grep -q "big.bin does not match its blake3 hash once joined" "$work/rejoined.err" ||
+	fail "a refused join should say which file: $(<"$work/rejoined.err")"
+[[ ! -e $work/rejoined/big.bin ]] || fail "a refused join should leave no file in place"
 
 # a name that is also another's directory is refused before anything lands
 nested=$work/s3/bucket/staging/run-3
@@ -235,9 +260,9 @@ mkdir -p "$nested/x"
 printf 'file' >"$nested/x"/y
 printf 'other' >"$work/x-file"
 {
-	printf '%s  x\n' "$(sha256sum "$work/x-file" | cut -d ' ' -f 1)"
-	printf '%s  x/y\n' "$(sha256sum "$nested/x/y" | cut -d ' ' -f 1)"
-} >"$nested/SHA256SUMS"
+	printf '%s  x\n' "$(b3 "$work/x-file")"
+	printf '%s  x/y\n' "$(b3 "$nested/x/y")"
+} >"$nested/BLAKE3SUMS"
 ! "$pull" run-3 "$work/nested" 2>/dev/null || fail "a name that is also a directory should be refused"
 [[ ! -e $work/nested/x ]] || fail "nothing should land when names collide"
 
@@ -245,6 +270,27 @@ printf 'tampered' >>"$staged/sub/b.bin"
 ! "$pull" run-1 "$work/tampered" >/dev/null 2>&1 || fail "a changed object should be refused"
 [[ ! -e $work/tampered/sub/b.bin && -f $work/tampered/a.bin ]] ||
 	fail "only the changed object should be missing after a refused pull"
+
+# a PATH with every tool but b3sum
+no_b3sum=
+IFS=: read -ra dirs <<<"$PATH"
+for dir in "${dirs[@]}"; do
+	if [[ -x $dir/b3sum ]]; then
+		shadow=$(mktemp -d "$work/no-b3sum.XXXX")
+		for tool in "$dir"/*; do [[ ${tool##*/} == b3sum ]] || ln -s "$tool" "$shadow/"; done
+		dir=$shadow
+	fi
+	no_b3sum+=${no_b3sum:+:}$dir
+done
+PATH=$no_b3sum STAGE_RUN=run-7 "$stage" put "$work/src/a.bin" 2>"$work/no-b3sum.err" && fail "put should refuse to run without b3sum"
+grep -q "needs b3sum" "$work/no-b3sum.err" || fail "put without b3sum should say so: $(<"$work/no-b3sum.err")"
+[[ ! -e $work/s3/bucket/staging/run-7 ]] || fail "put without b3sum should stage nothing"
+PATH=$no_b3sum "$stage" seal 2>"$work/no-b3sum.err" && fail "seal should refuse to run without b3sum"
+grep -q "needs b3sum" "$work/no-b3sum.err" || fail "seal without b3sum should say so: $(<"$work/no-b3sum.err")"
+PATH=$no_b3sum "$pull" run-1 "$work/no-b3sum" 2>"$work/no-b3sum.err" && fail "pull should refuse to run without b3sum"
+grep -q "needs b3sum" "$work/no-b3sum.err" || fail "pull without b3sum should say so: $(<"$work/no-b3sum.err")"
+PATH=$no_b3sum "$stage" has a.bin || fail "has should work without b3sum"
+PATH=$no_b3sum "$pull" sign run-1 >/dev/null || fail "sign should work without b3sum"
 
 # the signature must verify against the public key over the exact policy it carries
 query=$("$pull" sign run-1)

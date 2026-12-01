@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
 # Pulls a sealed run from the staging distribution into a local directory, checking every
-# file's sha256 and joining split files.
+# file's BLAKE3 hash and joining split files.
 #
 #   pull.sh <run> <out-dir>   download, check and join the run; safe to rerun after a failure
 #   pull.sh sign <run>        print the signed query string that opens every object of the run
 #
 # Environment: STAGE_DOMAIN (the distribution's domain), STAGE_KEY_PAIR_ID (its public key ID)
 # and STAGE_PRIVATE_KEY (the signer's private key file) are required. Optional:
-# STAGE_SUMS_SHA256, the sha256 that `stage.sh seal` printed, so the run's SHA256SUMS itself is
+# STAGE_SUMS_BLAKE3, the hash that `stage.sh seal` printed, so the run's BLAKE3SUMS itself is
 # checked too; STAGE_PREFIX (staging/); STAGE_URL_HOURS (6), how long the signature works;
 # STAGE_JOBS (8) parallel downloads.
 #
-# The manifests and partial downloads live in <out-dir>/.pull. Needs bash, curl, openssl,
-# and sha256sum. CloudFront checks the signature, so these pulls count against its
+# The manifests and partial downloads live in <out-dir>/.pull. Needs bash, curl, openssl and
+# b3sum (signing needs no b3sum). CloudFront checks the signature, so these pulls count against its
 # always-free 1 TB a month rather than paid S3 egress
 set -euo pipefail
 
-readonly sums=SHA256SUMS
+readonly sums=BLAKE3SUMS
 readonly assemble=ASSEMBLE
 readonly state=.pull
 
@@ -37,6 +37,8 @@ origin=${STAGE_ORIGIN:-https://$domain}
 [[ $hours =~ ^[1-9][0-9]*$ && $hours -le 168 ]] || die "STAGE_URL_HOURS must be 1 to 168"
 [[ $jobs =~ ^[1-9][0-9]*$ ]] || die "STAGE_JOBS must be a positive number"
 [[ -r $private_key ]] || die "cannot read $private_key"
+sums_blake3=${STAGE_SUMS_BLAKE3:-}
+[[ -z $sums_blake3 || $sums_blake3 =~ ^[0-9a-f]{64}$ ]] || die "STAGE_SUMS_BLAKE3 must be 64 lowercase hex digits"
 
 check_run() {
 	[[ $1 =~ ^[A-Za-z0-9_-][A-Za-z0-9._-]*$ ]] || die "run must be letters, digits, '.', '_' and '-': $1"
@@ -65,8 +67,9 @@ sign() {
 		"$key_pair_id"
 }
 
+# b3sum maps a file and hashes it on every core
 hash_of() {
-	sha256sum "$1" | cut -d ' ' -f 1
+	b3sum --no-names "$1"
 }
 
 # makes a file's directories one level at a time and refuses a symlink on the way or as the
@@ -85,7 +88,7 @@ make_parent() {
 	[[ ! -L $1 ]] || die "$1 is a symlink; refusing to follow it out of $out"
 }
 
-# downloads one object into place once its sha256 matches; the partial lives in .pull under
+# downloads one object into place once its BLAKE3 hash matches; the partial lives in .pull under
 # the object's line number, so names that nest or share a prefix never collide mid-download.
 # A file already there that does not match stays until its replacement checks out
 fetch() {
@@ -94,13 +97,13 @@ fetch() {
 	make_parent "$dest"
 	if [[ -f $dest ]]; then
 		[[ $(hash_of "$dest") == "$expected" ]] && return 0
-		echo "pull.sh: $dest does not match its sha256; fetching it again" >&2
+		echo "pull.sh: $dest does not match its blake3 hash; fetching it again" >&2
 	fi
 	curl -fsS --retry 8 --retry-all-errors --retry-delay 2 -C - -o "$partial" \
 		"$origin/$prefix$run/$name?$query"
 	if [[ $(hash_of "$partial") != "$expected" ]]; then
 		rm -f "$partial"
-		echo "pull.sh: $name does not match its sha256; rerun to fetch it again" >&2
+		echo "pull.sh: $name does not match its blake3 hash; rerun to fetch it again" >&2
 		return 1
 	fi
 	mv -T "$partial" "$dest"
@@ -111,16 +114,18 @@ pull() {
 	run=$1 out=${2%/}
 	check_run "$run"
 	[[ -n $out ]] || die "the output directory must not be /"
+	command -v b3sum >/dev/null ||
+		die "needs b3sum to check the run; install it with 'sudo apt-get install b3sum' (Ubuntu 22.04 or later) or 'cargo install b3sum --locked'"
 	mkdir -p "$out"
 	make_parent "$out/$state/x"
 	query=$(sign "$run")
 
-	# a run is sealed once SHA256SUMS exists, and only names in it are ever fetched
+	# a run is sealed once BLAKE3SUMS exists, and only names in it are ever fetched
 	curl -fsS --retry 8 --retry-all-errors --retry-delay 2 -o "$out/$state/$sums.partial" \
 		"$origin/$prefix$run/$sums?$query" ||
 		die "no $sums for run $run: it is not sealed yet, or the run name is wrong"
-	if [[ -n ${STAGE_SUMS_SHA256:-} && $(hash_of "$out/$state/$sums.partial") != "$STAGE_SUMS_SHA256" ]]; then
-		die "$sums does not match STAGE_SUMS_SHA256"
+	if [[ -n $sums_blake3 && $(hash_of "$out/$state/$sums.partial") != "$sums_blake3" ]]; then
+		die "$sums does not match STAGE_SUMS_BLAKE3"
 	fi
 	mv -T "$out/$state/$sums.partial" "$out/$state/$sums"
 
@@ -139,7 +144,7 @@ pull() {
 		[[ $name == "$assemble" ]] && has_assemble=yes
 	done <"$out/$state/$sums"
 
-	# ASSEMBLE counts only when this run's SHA256SUMS lists it, and is checked against it
+	# ASSEMBLE counts only when this run's BLAKE3SUMS lists it, and is checked against it
 	declare -A wholes=() joined=()
 	local whole base parts
 	if [[ $has_assemble == yes ]]; then
@@ -195,7 +200,7 @@ pull() {
 			[[ -n ${names[$name]:-} ]] || die "$base lacks $name in $sums"
 			cat "$out/$name" >>"$partial"
 		done
-		[[ $(hash_of "$partial") == "$whole" ]] || die "$base does not match its sha256 once joined"
+		[[ $(hash_of "$partial") == "$whole" ]] || die "$base does not match its blake3 hash once joined"
 		make_parent "$out/$base"
 		mv -T "$partial" "$out/$base"
 		for ((index_part = 0; index_part < parts; index_part++)); do
