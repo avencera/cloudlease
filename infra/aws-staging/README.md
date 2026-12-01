@@ -243,6 +243,10 @@ output directory. A rerun checks every file already in the output against the ma
 replaces any that does not match once its new copy checks out, so a failed or interrupted
 pull is finished by running it again.
 
+Each object, including each 24 GiB part of a split file, downloads as one `curl` stream, so a
+few large parts bound the pull's speed: the 155 GiB pmc-9m release (2026-12-01) took 49m42s,
+about 90 MB/s with 16 jobs.
+
 `pull.sh sign <run>` prints the signed query string alone, to append to
 `https://<domain>/staging/<run>/<name>?` for `curl` or a browser.
 
