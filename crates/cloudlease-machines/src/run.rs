@@ -413,8 +413,8 @@ pub fn admit(
 /// The machine needs the run's boot grace plus `min_runtime` before its lease's hard
 /// deadline: the run's deadline, or `max_lifetime` from now. The run must also be able to pay
 /// for that window and the machine's [`TEARDOWN_RESERVE`] on top of what it has committed,
-/// with every live machine billed for the same window, so its spend cap does not stop the
-/// machine first. Both only shrink as the run goes on, so a refusal holds for every later
+/// with every live machine's bill extended to the window's end, so its spend cap does not
+/// stop the machine first. Both only shrink as the run goes on, so a refusal holds for every later
 /// create of the same need.
 pub fn check_runtime(
     run: &RunRecord,
@@ -440,21 +440,26 @@ pub fn check_runtime(
     }
 
     let until = now.saturating_add(window);
-    let live = machines
+    let price = run.price_per_hour;
+    // a live machine has paid up to now in what the run committed, so only the bill it adds
+    // by `until` counts: whole hours already started cost nothing more
+    let (live, more) = machines
         .iter()
         .filter_map(MachineEntry::billed_life)
         .filter(|life| life.gone_at.is_none())
-        .count();
-    let each_live = run.billing.billed(run.price_per_hour, now, until);
-    let new = run.billing.billed(
-        run.price_per_hour,
-        now,
-        until.saturating_add(TEARDOWN_RESERVE),
-    );
-    let projected = (0..live).fold(
-        committed(run, machines, now).saturating_add(new),
-        |total, _| total.saturating_add(each_live),
-    );
+        .fold((0_usize, MicroUsd::ZERO), |(live, more), life| {
+            let added = run
+                .billing
+                .billed(price, life.from, until)
+                .saturating_sub(run.billing.billed(price, life.from, now));
+            (live + 1, more.saturating_add(added))
+        });
+    let new = run
+        .billing
+        .billed(price, now, until.saturating_add(TEARDOWN_RESERVE));
+    let projected = committed(run, machines, now)
+        .saturating_add(more)
+        .saturating_add(new);
     if projected > run.spend_cap {
         return Err(ApiError::new(
             ErrorCode::SpendCapReached,
@@ -936,8 +941,8 @@ mod tests {
             Err(ErrorCode::RunEnded)
         );
 
-        // a live machine bills $5.40 for the same 9 minutes on top of its $0.60 minimum, so
-        // the $13 cap cannot also carry the new machine's $8.40
+        // a live machine's $0.60 minimum grows by $4.80 to cover the same 9 minutes, so the
+        // $13 cap cannot also carry the new machine's $8.40
         let (record, _, holding) = admitted_machine(1, at(0));
         let live = entries(&[(&record, Some(&holding))]);
         assert_eq!(check(&live, minute, 0), Err(ErrorCode::SpendCapReached));
@@ -949,6 +954,21 @@ mod tests {
             check_runtime(&roomy, &live, lifetime, minute, at(0)).map(drop),
             Ok(())
         );
+
+        // an hour a live machine already started costs nothing more, so $2 covers its first
+        // hour and a new machine's first hour while both stay inside them
+        let hourly = RunRecord {
+            price_per_hour: MicroUsd::parse_dollars("1").unwrap(),
+            billing: Billing::PHOENIXNAP,
+            spend_cap: MicroUsd::parse_dollars("2").unwrap(),
+            ..run.clone()
+        };
+        let hourly_check = |need: Duration| {
+            check_runtime(&hourly, &live, lifetime, need, at(5 * MINUTE)).map_err(|e| e.code)
+        };
+        assert_eq!(hourly_check(30 * minute), Ok(()));
+        // working 50 minutes carries the live machine into its second hour
+        assert_eq!(hourly_check(50 * minute), Err(ErrorCode::SpendCapReached));
     }
 
     #[test]

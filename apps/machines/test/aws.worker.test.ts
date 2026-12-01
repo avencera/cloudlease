@@ -334,6 +334,40 @@ describe("AWS Spot machines in miniflare", () => {
     expect(ec2.launches()).toHaveLength(1);
   });
 
+  it("checks a create's minimum runtime again once the gate answers", async () => {
+    const run = await spotRun({ spend_cap_cents: 2 });
+    let openGate!: () => void;
+    const gateClosed = new Promise<void>((resolve) => {
+      openGate = resolve;
+    });
+    const stall = runInDurableObject(gateStub(), (_instance, state) => state.blockConcurrencyWhile(() => gateClosed));
+
+    // each 20 minute need fits the cap while the other is only pending, but not both live
+    const creates = ["hb-spot-race-1", "hb-spot-race-2"].map((hostname) =>
+      call("POST", `/v1/runs/${run.run_id}/machines`, CLIENT, { ...machineBody(hostname), min_runtime_secs: 20 * 60 }),
+    );
+    await vi.waitUntil(
+      () =>
+        runInDurableObject(runStub(run.run_id), (_instance, state) => {
+          return state.storage.sql.exec("SELECT generation FROM machines_requests").toArray().length === 2;
+        }),
+      { timeout: 5_000, interval: 20 },
+    );
+    openGate();
+    await stall;
+
+    const statuses = await Promise.all(creates.map(async (create) => (await create).status));
+    expect(statuses.sort()).toEqual([201, 429]);
+    expect(ec2.launches()).toHaveLength(1);
+    // the refused create gave its permit back and left no pending record
+    expect(await permits()).toHaveLength(1);
+    expect(
+      await runInDurableObject(runStub(run.run_id), (_instance, state) =>
+        state.storage.sql.exec("SELECT generation FROM machines_requests").toArray(),
+      ),
+    ).toHaveLength(1);
+  }, 20_000);
+
   it("refuses boot data that fits a droplet but not EC2's 16 KiB of user data", async () => {
     const run = await spotRun();
     // about 17 KB of script, which a DigitalOcean class takes

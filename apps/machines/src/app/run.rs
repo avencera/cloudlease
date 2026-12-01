@@ -182,6 +182,14 @@ impl Loaded {
             .collect()
     }
 
+    /// The run's machines other than the create at `generation`, which a runtime check
+    /// prices as the new machine instead of as a pending one
+    fn entries_besides(&self, generation: Option<Generation>) -> Vec<MachineEntry<'_>> {
+        let mut entries = self.entries();
+        entries.retain(|entry| Some(entry.record.generation) != generation);
+        entries
+    }
+
     fn view(&self, now: UnixMillis) -> RunView {
         run_view(&self.run, &self.entries(), now)
     }
@@ -394,20 +402,28 @@ impl Run {
             .and_then(|script| class.provider.check_user_data(&script))
             .map_err(|error| ApiError::new(ErrorCode::InvalidBoot, error.to_string()))?;
 
+        let min_runtime = request
+            .min_runtime_secs
+            .map(|secs| Duration::from_secs(secs.get()));
+        let check_need = |generation: Option<Generation>| match min_runtime {
+            Some(min_runtime) => check_runtime(
+                &loaded.run,
+                &loaded.entries_besides(generation),
+                class.max_lifetime,
+                min_runtime,
+                now,
+            ),
+            None => Ok(()),
+        };
         let record = match existing {
-            Some(record) => record,
+            // a resumed create was checked before its stall, but the run has spent since
+            Some(record) => {
+                check_need(Some(record.generation))?;
+                record
+            }
             None => {
                 admit(&loaded.run, &loaded.entries(), now)?;
-                if let Some(min_runtime) = request.min_runtime_secs {
-                    let min_runtime = Duration::from_secs(min_runtime.get());
-                    check_runtime(
-                        &loaded.run,
-                        &loaded.entries(),
-                        class.max_lifetime,
-                        min_runtime,
-                        now,
-                    )?;
-                }
+                check_need(None)?;
                 let generation = stores.runs.next_generation().map_err(internal)?;
                 let record = MachineRecord::pending(generation, &request, now);
                 stores.runs.put_record(&record).map_err(internal)?;
@@ -422,6 +438,7 @@ impl Run {
             config: &config,
             class,
             boot: &boot,
+            min_runtime,
         };
         let answered = self.admit_and_provision(stores, record, &create, now).await;
         // a pending record counts toward max_machines, so one left by a failure must still
@@ -447,6 +464,7 @@ impl Run {
             config,
             class,
             boot,
+            min_runtime,
         } = *create;
         let generation = record.generation;
         let loaded = stores
@@ -497,6 +515,16 @@ impl Run {
         }
 
         let started = confirm(&loaded.run, &loaded.entries(), now).and_then(|()| {
+            // other creates may have taken the room the need was checked against
+            if let Some(min_runtime) = min_runtime {
+                check_runtime(
+                    &loaded.run,
+                    &loaded.entries_besides(Some(generation)),
+                    class.max_lifetime,
+                    min_runtime,
+                    now,
+                )?;
+            }
             let lease_id = current
                 .machine_id(&loaded.run.run_id)
                 .lease_id()
@@ -1058,6 +1086,8 @@ struct Create<'a> {
     config: &'a MachinesConfig,
     class: &'a MachineClass,
     boot: &'a Boot,
+    /// How long the machine must be able to work once booted, as the client asked
+    min_runtime: Option<Duration>,
 }
 
 /// Returns the run's class as configured now, if it still costs and bills what the run was
