@@ -104,15 +104,19 @@ data, so the compiler refuses a mismatch:
 
 A Vast.ai host and every holder of the account key can read an instance's image, command
 and environment, so an untrusted boot has no field for secrets. Its environment is exactly
-the four `BootstrapEnv` variables: `CLOUDECK_BOOTSTRAP_URL` (HTTPS, or HTTP to a loopback
-host for tests), the one-time `CLOUDECK_BOOTSTRAP_TOKEN`, `CLOUDECK_WORK_QUEUE_ID` and
-`CLOUDECK_WORKER_ID`. The worker fetches anything else after it bootstraps. Debug output
-redacts the token and the registry credentials.
+the four `BootstrapEnv` variables: `CLOUDECK_BOOTSTRAP_URL` (HTTPS without credentials or
+a query, or HTTP to a loopback host for tests), the one-time `CLOUDECK_BOOTSTRAP_TOKEN`,
+`CLOUDECK_WORK_QUEUE_ID` and `CLOUDECK_WORKER_ID`. The worker fetches anything else after it
+bootstraps. Debug output redacts the token and the registry credentials, and only the
+adapter can send a rent request, so nothing bypasses `UntrustedBoot`. Two things stay the
+caller's job: the registry token must be scoped to pulls, and the command must not carry a
+secret.
 
 The zone trait is sealed, so no other crate can add a zone. The `compile_fail` examples in
 `cloudlease_provider::trust` check that Vast.ai cannot satisfy a `Trust = Trusted` bound,
 DigitalOcean and AWS cannot satisfy `Trust = Untrusted`, a Vast.ai spec cannot take a
-`TrustedBoot`, and an `UntrustedBoot` has no `allowed_secrets` field.
+`TrustedBoot`, a provider cannot pair an untrusted zone with a trusted spec, and an
+`UntrustedBoot` has no `allowed_secrets` field.
 
 ## Wiring an app
 

@@ -149,6 +149,95 @@
 //! }
 //! ```
 //!
+//! A provider's spec must take its zone's boot data, so an untrusted provider cannot be
+//! given a trusted spec:
+//!
+//! ```
+//! use cloudlease_core::{
+//!     ids::{Generation, OwnerId, ResourceId},
+//!     sweep::Inventory,
+//!     tags::OwnerTags,
+//! };
+//! use cloudlease_provider::{
+//!     digitalocean::{DoKind, DoSpec},
+//!     error::ProviderResult,
+//!     provider::{CloudProvider, Presence},
+//!     trust::Trusted,
+//! };
+//!
+//! struct Fake;
+//!
+//! impl CloudProvider for Fake {
+//!     type Trust = Trusted;
+//!     type Kind = DoKind;
+//!     type Spec = DoSpec;
+//!
+//!     async fn create(&self, _: &OwnerTags, _: &DoSpec) -> ProviderResult<ResourceId> {
+//!         unimplemented!()
+//!     }
+//!     async fn delete(&self, _: DoKind, _: &ResourceId) -> ProviderResult<()> {
+//!         unimplemented!()
+//!     }
+//!     async fn presence(&self, _: DoKind, _: &ResourceId) -> ProviderResult<Presence> {
+//!         unimplemented!()
+//!     }
+//!     async fn find(
+//!         &self,
+//!         _: &OwnerId,
+//!         _: Generation,
+//!         _: DoKind,
+//!     ) -> ProviderResult<Vec<ResourceId>> {
+//!         unimplemented!()
+//!     }
+//!     async fn inventory(&self) -> ProviderResult<Inventory<DoKind>> {
+//!         unimplemented!()
+//!     }
+//! }
+//! ```
+//!
+//! ```compile_fail,E0271
+//! use cloudlease_core::{
+//!     ids::{Generation, OwnerId, ResourceId},
+//!     sweep::Inventory,
+//!     tags::OwnerTags,
+//! };
+//! use cloudlease_provider::{
+//!     digitalocean::{DoKind, DoSpec},
+//!     error::ProviderResult,
+//!     provider::{CloudProvider, Presence},
+//!     trust::Untrusted,
+//! };
+//!
+//! struct Fake;
+//!
+//! impl CloudProvider for Fake {
+//!     type Trust = Untrusted;
+//!     type Kind = DoKind;
+//!     type Spec = DoSpec;
+//!
+//!     async fn create(&self, _: &OwnerTags, _: &DoSpec) -> ProviderResult<ResourceId> {
+//!         unimplemented!()
+//!     }
+//!     async fn delete(&self, _: DoKind, _: &ResourceId) -> ProviderResult<()> {
+//!         unimplemented!()
+//!     }
+//!     async fn presence(&self, _: DoKind, _: &ResourceId) -> ProviderResult<Presence> {
+//!         unimplemented!()
+//!     }
+//!     async fn find(
+//!         &self,
+//!         _: &OwnerId,
+//!         _: Generation,
+//!         _: DoKind,
+//!     ) -> ProviderResult<Vec<ResourceId>> {
+//!         unimplemented!()
+//!     }
+//!     async fn inventory(&self) -> ProviderResult<Inventory<DoKind>> {
+//!         unimplemented!()
+//!     }
+//! }
+//! ```
+//!
 //! No crate outside this one can declare a zone:
 //!
 //! ```compile_fail,E0277
@@ -407,7 +496,8 @@ fn valid_image_ref(value: &str) -> bool {
 
 /// Pull-only registry credentials, rendered as `-u USER -p PASS REGISTRY`
 ///
-/// Vast.ai splits that string into arguments, so the user and password must be printable
+/// The host can read them, so the caller must issue a token the registry scopes to pulls
+/// only; no type here can check that. Vast.ai splits that string into arguments, so the user and password must be printable
 /// ASCII without spaces, quotes, backslashes or `$`. Never appears in debug output.
 #[derive(Clone, Eq, PartialEq)]
 pub struct ImageLogin {
@@ -510,8 +600,9 @@ pub struct BootstrapEnv {
 impl BootstrapEnv {
     /// Validates the bootstrap fields
     ///
-    /// The URL must be HTTPS without credentials or a fragment; plain HTTP is allowed only
-    /// to a loopback host, for tests. The token and IDs must be non-blank and free of
+    /// The URL must be HTTPS without credentials, a query or a fragment, so it cannot be a
+    /// signed URL that smuggles a second secret; plain HTTP is allowed only to a loopback
+    /// host, for tests. The token and IDs must be non-blank and free of
     /// control characters.
     pub fn new(
         bootstrap_url: &str,
@@ -577,8 +668,8 @@ impl fmt::Debug for BootstrapEnv {
 fn parse_bootstrap_url(value: &str) -> ProviderResult<Url> {
     let invalid = || {
         ProviderError::validation(
-            "a bootstrap URL must be HTTPS, or HTTP to a loopback host, without credentials or \
-             a fragment",
+            "a bootstrap URL must be HTTPS, or HTTP to a loopback host, without credentials, a \
+             query or a fragment",
         )
     };
     let url = Url::parse(value).map_err(|_| invalid())?;
@@ -593,6 +684,7 @@ fn parse_bootstrap_url(value: &str) -> ProviderResult<Url> {
         || url.host().is_none()
         || !url.username().is_empty()
         || url.password().is_some()
+        || url.query().is_some()
         || url.fragment().is_some()
     {
         return Err(invalid());
@@ -717,7 +809,7 @@ mod tests {
     fn bootstrap_urls_must_be_https_or_loopback_http() {
         for valid in [
             "https://queue.example.test/",
-            "https://queue.example.test:8443/v1/bootstrap?v=3",
+            "https://queue.example.test:8443/v1/bootstrap",
             "http://127.0.0.1:8787/",
             "http://localhost:8787/",
             "http://[::1]:8787/",
@@ -735,6 +827,7 @@ mod tests {
             "https://user:pass@queue.example.test/",
             "https://token@queue.example.test/",
             "https://queue.example.test/#fragment",
+            "https://queue.example.test/v1/bootstrap?signature=abc",
             "queue.example.test",
             "",
             "file:///etc/passwd",

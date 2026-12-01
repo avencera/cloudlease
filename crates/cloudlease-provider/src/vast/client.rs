@@ -243,7 +243,14 @@ impl<T: HttpTransport, R: Runtime> VastClient<T, R> {
     /// An error whose answer did not prove the rent failed, such as a `5xx`, a lost response
     /// or a `200` without `new_contract`, is not retryable: the contract may exist, and only a
     /// search by label finds it.
-    pub async fn create_instance(&self, offer: OfferId, body: Value) -> ProviderResult<Rented> {
+    ///
+    /// Crate-private: a rent body must come from an [`UntrustedBoot`](crate::trust::UntrustedBoot)
+    /// through [`Vast`](crate::vast::Vast), so no caller can hand a host other secrets.
+    pub(crate) async fn create_instance(
+        &self,
+        offer: OfferId,
+        body: Value,
+    ) -> ProviderResult<Rented> {
         let operation = "create instance";
         let url = self.url_for(&format!("api/v0/asks/{}/", offer.0))?;
         let body = encode(&body)?;
