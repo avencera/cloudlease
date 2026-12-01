@@ -49,6 +49,11 @@ pub struct CreateMachineRequest {
     pub hostname: Hostname,
     /// Files to write and commands to run at first boot
     pub boot: BootPayload,
+    /// How long the machine must be able to work once booted, such as the job's kill-after;
+    /// a create whose run deadline or spend cap leaves less is refused before any capacity
+    /// is bought
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_runtime_secs: Option<NonZeroU64>,
 }
 
 /// Why a client releases a run

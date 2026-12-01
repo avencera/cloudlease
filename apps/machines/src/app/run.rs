@@ -27,7 +27,8 @@ use cloudlease_machines::{
     provider::{LatPlacement, LatitudeSpec, MachineKind, MachineSpec, PnapPlacement},
     run::{
         Admission, Admitted, LeaseEnd, MachineEntry, MachineRecord, RunEnd, RunRecord, admit,
-        confirm, end_lease, lease_view, presence_target, presence_wake, run_spend, run_view,
+        check_runtime, confirm, end_lease, lease_view, presence_target, presence_wake, run_spend,
+        run_view,
     },
     time::Timestamp,
     token::LeaseToken,
@@ -397,6 +398,16 @@ impl Run {
             Some(record) => record,
             None => {
                 admit(&loaded.run, &loaded.entries(), now)?;
+                if let Some(min_runtime) = request.min_runtime_secs {
+                    let min_runtime = Duration::from_secs(min_runtime.get());
+                    check_runtime(
+                        &loaded.run,
+                        &loaded.entries(),
+                        class.max_lifetime,
+                        min_runtime,
+                        now,
+                    )?;
+                }
                 let generation = stores.runs.next_generation().map_err(internal)?;
                 let record = MachineRecord::pending(generation, &request, now);
                 stores.runs.put_record(&record).map_err(internal)?;
