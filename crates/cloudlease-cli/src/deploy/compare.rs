@@ -24,7 +24,7 @@ fn field<'a>(value: Option<&'a JsValue>, key: &str) -> Option<&'a JsValue> {
 }
 
 impl DeployedVersion {
-    /// Reads a version from Wrangler's JSON, the way deploy.sh's optional chaining read it
+    /// Reads a version from Wrangler's JSON, taking any missing field as absent
     pub fn parse(text: &str) -> Result<Self, NotAVersion> {
         let deployed: JsValue =
             serde_json::from_str(text).map_err(|error| NotAVersion(error.to_string()))?;
@@ -61,7 +61,7 @@ impl DeployedVersion {
         })
     }
 
-    /// Every way this version differs from `config`, in deploy.sh's order: config vars missing
+    /// Every way this version differs from `config`, in this order: config vars missing
     /// or different, deployed vars the config lacks, then the compatibility date
     pub fn problems(&self, config: &WranglerConfig) -> Vec<String> {
         let live = |name: &str| {

@@ -116,7 +116,7 @@ impl Manifest {
         self.get(ASSEMBLE_NAME)
     }
 
-    /// Parses `ASSEMBLE` as bash's `read -r whole base parts` split it: whitespace-separated,
+    /// Parses `ASSEMBLE` as shell's `read -r whole base parts` splits it: whitespace-separated,
     /// with the rest of the line in the last field
     ///
     /// A joined file may not also be listed in `BLAKE3SUMS` or joined twice

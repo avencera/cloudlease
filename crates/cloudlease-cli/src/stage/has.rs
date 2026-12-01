@@ -7,8 +7,8 @@ use crate::types::{Blake3Hex, ObjectName, PartCount, PartIndex};
 /// Whether `name` is staged in full; an S3 failure other than "not found" is an error, never
 /// a "no"
 ///
-/// Like the bash, this checks that every part names the same whole file, not each part's own
-/// hash or stale parts past the count: `seal` is the full check
+/// This checks that every part names the same whole file, not each part's own hash or stale
+/// parts past the count: `seal` is the full check
 pub(super) async fn has(
     stage: &StageEnv,
     bucket: &Bucket,

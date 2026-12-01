@@ -1,5 +1,5 @@
 {
-  // the machines Worker; deploy it with apps/machines/deploy.sh, as
+  // the machines Worker; deploy it with cloudlease deploy, as
   // ~/code/private-workbench/ops/cloudlease/machines-deploy.md describes
   "name": "cloudlease-machines",
   "main": "build/index.js",

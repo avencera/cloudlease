@@ -1,5 +1,5 @@
-//! The environment, read the way the bash scripts' `${VAR:-default}` and `${VAR:?msg}` read it:
-//! an empty variable counts as unset
+//! The environment, read the way shell's `${VAR:-default}` and `${VAR:?msg}` read it: an
+//! empty variable counts as unset, so `VAR= cloudlease …` falls back to the default
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};

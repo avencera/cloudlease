@@ -29,7 +29,7 @@ pub(super) async fn watch(imds: &str, flag: &Path) -> Result<(), StageError> {
         }
         let notice = client
             .get(format!("{imds}/meta-data/spot/instance-action"))
-            // sent even when empty, as the bash did
+            // sent even when no token came; a 401 drops the token so the next poll fetches one
             .header("X-aws-ec2-metadata-token", token.as_deref().unwrap_or(""))
             .send()
             .await

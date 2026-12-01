@@ -1,7 +1,7 @@
 //! Names, hashes and indices parsed once from untrusted input, so the code that stages, seals
 //! and pulls never re-checks raw strings
 //!
-//! Every rule is a full-string, ASCII-only match, as the bash scripts' `[[ =~ ]]` tests were
+//! Every rule is a full-string, ASCII-only match
 
 use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;

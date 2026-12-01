@@ -106,7 +106,7 @@ pub struct MintEnv {
 }
 
 impl MintEnv {
-    /// Reads the four required variables, then checks the run and each value in the bash
+    /// Reads the four required variables, then checks the run and each value in a fixed
     /// order: run, bucket, region, prefix, endpoint, hours
     pub fn parse(env: &Env, run: &str) -> Result<(Self, RunName), MintError> {
         let bucket = env.required("STAGE_BUCKET")?;

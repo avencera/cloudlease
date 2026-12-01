@@ -473,7 +473,7 @@ fn numbers_match_by_value() {
     );
 }
 
-// a plain_text "550" is not the number 550, as the bash compare found
+// a plain_text "550" is not the number 550
 #[test]
 fn a_string_never_matches_a_number() {
     let fixture = Fixture::new();

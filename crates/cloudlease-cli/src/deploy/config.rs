@@ -5,7 +5,7 @@ use jsonc_parser::{CollectOptions, ParseOptions, parse_to_ast};
 
 use crate::deploy::json::{JsObject, JsValue};
 
-/// The parse options for JSONC as Wrangler and deploy.sh read it: JSON plus comments and
+/// The parse options for JSONC as Wrangler reads it: JSON plus comments and
 /// trailing commas, and none of jsonc-parser's JSON5 extras, which `JSON.parse` refuses
 pub fn strict_jsonc() -> ParseOptions {
     ParseOptions {
@@ -57,7 +57,7 @@ pub fn parse_config(text: &str) -> Result<WranglerConfig, ConfigError> {
     let Some(JsValue::String(name)) = config.take("name") else {
         return Err(ConfigError::NoWorkerOrVars);
     };
-    // an array passed deploy.sh's typeof check, but Wrangler reads vars only as an object
+    // an array is an object to JavaScript's typeof, but Wrangler reads vars only as an object
     let Some(JsValue::Object(vars)) = config.take("vars") else {
         return Err(ConfigError::NoWorkerOrVars);
     };

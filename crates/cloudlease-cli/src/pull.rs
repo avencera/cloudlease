@@ -84,7 +84,8 @@ pub struct PullEnv {
 }
 
 impl PullEnv {
-    /// Reads the three required variables, then checks every value, the bash checks first
+    /// Reads the three required variables, then checks every value, so a missing variable is
+    /// reported before a malformed one
     pub fn parse(env: &Env) -> Result<Self, PullError> {
         let domain = env.required("STAGE_DOMAIN")?;
         let key_pair_id = env.required("STAGE_KEY_PAIR_ID")?;

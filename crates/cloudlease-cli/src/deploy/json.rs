@@ -69,8 +69,7 @@ impl JsObject {
 }
 
 impl JsValue {
-    /// Whether two values serialize the same once object keys are sorted, the comparison
-    /// deploy.sh made with its `canonical` function
+    /// Whether two values serialize the same once object keys are sorted
     ///
     /// Numbers compare by value, so `3` and `3.0` match; a string never matches a number
     pub fn same_json(&self, other: &JsValue) -> bool {

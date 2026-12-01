@@ -1,8 +1,8 @@
 //! The sidecar a ranged download keeps beside its partial, `.pull/<line>.ranges`, so a rerun
 //! fetches only the ranges that never finished
 //!
-//! A partial with no sidecar, as bash `pull.sh` or a single-stream download leaves it, holds
-//! a contiguous prefix of the object, which is what curl `-C -` assumed
+//! A partial with no sidecar, as a single-stream download or an older pull leaves it, holds
+//! a contiguous prefix of the object
 
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};

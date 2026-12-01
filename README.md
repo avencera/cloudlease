@@ -13,11 +13,13 @@ existed, such as leftovers from a crashed create.
 | `cloudlease-core` | Lease, holding, tag, capacity and sweep rules. No I/O, no clock | any |
 | `cloudlease-provider` | The `CloudProvider` trait, the reaper, the sweep executor, the DigitalOcean, phoenixNAP, Latitude.sh and AWS adapters, and the `IngressPolicy` firewall extension | any, given an HTTP transport |
 | `cloudlease-worker` | workers-rs glue: owner alarms, holding storage, the capacity gate, the sweep driver, and building the DigitalOcean, phoenixNAP, Latitude.sh and AWS adapters from bindings | Cloudflare Workers (`worker =0.8.5`) |
+| `cloudlease-cli` | The `cloudlease` binary: staging and pulling runs, scratch disks on AWS machines, and the guarded machines Worker deploy. See its [README](crates/cloudlease-cli/README.md) | native Linux and macOS |
 
 `infra/` holds the AWS side as Terraform: `aws-machines` (the machines Worker's network, launch
 template and IAM user), `aws-operator` (permissions boundaries and the operator's IAM grants)
 and `aws-staging` (a private S3 bucket and a signed CloudFront distribution that machines stage
-outputs through).
+outputs through). The `cloudlease` CLI drives the operational side of it: minting a run's
+credentials, staging, pulling and mounting scratch.
 
 The app declares its own Durable Object classes and wraps the handlers in
 `cloudlease-worker`, so it keeps its own class names, bindings and settings.
@@ -108,15 +110,13 @@ never reads it as a deadline or as the absence of one, and asks the owner instea
 ## Development
 
 Requirements: stable Rust with the `wasm32-unknown-unknown` target, `worker-build` 0.8.5
-(`cargo install worker-build --version 0.8.5 --locked`), Node 22 and pnpm, and `b3sum` for
-`just test-staging` (`sudo apt-get install b3sum` or `cargo install b3sum --locked`).
+(`cargo install worker-build --version 0.8.5 --locked`), Node 22 and pnpm.
 
 ```sh
 just fmt          # check formatting (just fmt-write applies it)
 just clippy       # native and wasm32, warnings as errors
-just test         # Rust unit and integration tests
+just test         # Rust unit and integration tests, the cloudlease CLI's included
 just test-worker  # builds tests/worker and apps/machines and runs their miniflare suites
-just test-staging # stages and pulls a run through fakes with the infra/aws-staging scripts
 just check        # all of the above
 ```
 

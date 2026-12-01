@@ -21,7 +21,8 @@ struct ObjectMeta {
 }
 
 impl ObjectMeta {
-    // compares as the bash did, field by field with absent fields as ""
+    // field by field with absent fields as "", so a part's whole-file fields never match a
+    // whole object's, nor the other way round
     fn matches(&self, staged: &Metadata) -> bool {
         let (whole, parts) = match &self.whole {
             Some((whole, parts)) => (whole.to_string(), parts.to_string()),

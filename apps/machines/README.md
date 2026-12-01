@@ -230,8 +230,8 @@ its tags.
 
 For build scratch, a class either offers types with local NVMe instance store (`c6id`, `m6id`,
 `i4i`) and keeps a small root, or provisions a large, fast gp3 root on types without it (`c8a`);
-`infra/aws-machines/scratch.sh` mounts whichever the machine has at `/scratch` from its boot
-commands (`infra/aws-machines/README.md`, "Large scratch").
+`cloudlease scratch` mounts whichever the machine has at `/scratch` from its boot commands
+(`infra/aws-machines/README.md`, "Large scratch").
 
 The launch template's security group should allow no inbound traffic: a machine reaches its
 coordinator outbound. The Worker never changes a security group or a launch template. The
@@ -417,18 +417,18 @@ keeps it. Not yet run on a live machine.
 ## Deploy
 
 Deploy from a directory holding the Worker's `wrangler.jsonc` and `build/`, through
-`deploy.sh`:
+`cloudlease deploy` (`cargo install --locked --path crates/cloudlease-cli` installs it):
 
 ```sh
-apps/machines/deploy.sh check ~/p4d-deploy    # before editing secrets or rolling back there
-apps/machines/deploy.sh deploy ~/p4d-deploy --message "why"   # --message and --tag only
-apps/machines/deploy.sh verify ~/p4d-deploy <version-id>
+cloudlease deploy check ~/p4d-deploy    # before editing secrets or rolling back there
+cloudlease deploy deploy ~/p4d-deploy --message "why"   # --message and --tag only
+cloudlease deploy verify ~/p4d-deploy <version-id>
 ```
 
 Wrangler reads `wrangler.json` before `wrangler.jsonc` and follows a redirect in
 `.wrangler/deploy/config.json`, so a stray file silently replaces the config: on 2026-12-01
 `npx json5 -c wrangler.jsonc` wrote a `wrangler.json` beside it, and three deploys shipped a
-stale class list and `max_run_hours`. `deploy.sh` refuses a directory holding any of those
+stale class list and `max_run_hours`. `cloudlease deploy` refuses a directory holding any of those
 files, passes `wrangler.jsonc` with `--config`, then reads the new version back with
 `wrangler versions view --json` and fails, naming each var, unless the version serves exactly
 the file's vars and compatibility date. It passes Wrangler only `--message` and `--tag`, since
@@ -444,5 +444,5 @@ caps a run needs.
 DigitalOcean, phoenixNAP, Latitude.sh and EC2 APIs and a fake ntfy topic; each test's name
 says what it covers. `test/optional-providers.bare.test.ts` runs the same Worker without
 phoenixNAP, Latitude.sh or AWS credentials, and `test/broken-digitalocean.nodo.test.ts` runs it
-with AWS credentials and an empty DigitalOcean token. `deploy-test.sh` (`just test-deploy`)
-runs `deploy.sh` against a fake Wrangler.
+with AWS credentials and an empty DigitalOcean token. `crates/cloudlease-cli/tests/deploy.rs`
+(part of `just test`) runs `cloudlease deploy` against a fake Wrangler.

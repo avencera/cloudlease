@@ -139,8 +139,8 @@ pub struct StageEnv {
 }
 
 impl StageEnv {
-    /// Reads and checks the environment in the order the bash script did: the required
-    /// variables first, then each value
+    /// Reads and checks the environment: the required variables first, then each value, so a
+    /// missing variable is reported before a malformed one
     pub fn parse(env: &Env) -> Result<Self, StageError> {
         let bucket = env.required("STAGE_BUCKET")?;
         let run = env.required("STAGE_RUN")?;

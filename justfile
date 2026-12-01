@@ -22,13 +22,5 @@ test-worker:
     pnpm run test:worker
     pnpm run test:machines
 
-# stage and pull a run through fake S3 and CloudFront with the infra/aws-staging scripts
-test-staging:
-    infra/aws-staging/test.sh
-
-# check the machines deploy guard against a fake Wrangler
-test-deploy:
-    apps/machines/deploy-test.sh
-
 # everything CI runs
-check: fmt clippy test test-worker test-staging test-deploy
+check: fmt clippy test test-worker

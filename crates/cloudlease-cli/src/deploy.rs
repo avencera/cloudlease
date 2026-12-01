@@ -268,7 +268,7 @@ pub fn deploy(dir: &DeployDir, args: &[String], env: &Env) -> Result<String, Dep
     let version = last_version_id(&String::from_utf8_lossy(&output))
         .ok_or_else(|| DeployError::NoVersion(dir.as_path().to_owned()))?;
     verify(dir, version.as_str(), env).map_err(|error| {
-        // the reason prints first, as deploy.sh's compare did before the rollback hint
+        // the reason prints first, so the rollback hint is the last thing on screen
         eprintln!("cloudlease deploy: {error}");
         DeployError::NotLive {
             version,

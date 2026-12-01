@@ -43,7 +43,7 @@ pub enum S3Error {
 pub(super) struct Metadata(HashMap<String, String>);
 
 impl Metadata {
-    /// A field's value, or `""` when it is absent, as the bash `meta` read it
+    /// A field's value, or `""` when it is absent
     pub(super) fn field(&self, name: &str) -> &str {
         self.0.get(name).map_or("", String::as_str)
     }

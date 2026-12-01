@@ -4,12 +4,11 @@
 //! ASSEMBLE, restaging, reruns, ranged and resumed downloads, refusals and the URL signature.
 //! Touches no AWS account
 //!
-//! Every command runs with a `PATH` holding nothing at all, so none of them needs `b3sum`,
-//! `aws`, `curl` or `openssl` (T-B1 to T-B5). That no hash ever maps a file (T-P02) is a build
+//! Every command runs with a `PATH` holding nothing at all, so none of them needs another
+//! tool installed (T-B1 to T-B5). That no hash ever maps a file (T-P02) is a build
 //! property: blake3 is built without its `mmap` feature (`cargo tree -e features -i blake3`)
 //!
-//! IDs in comments name the assertions of the bash harness this replaces (T-*) and the new
-//! ones (N-*)
+//! IDs in comments (T-*, N-*) label the assertions
 
 #[path = "staging/fakes.rs"]
 mod fakes;
@@ -231,7 +230,7 @@ impl Harness {
         self.pull_command(extra).arg(run).arg(out).output().unwrap()
     }
 
-    /// Stages the sample run the bash harness pulled: two whole files, and two split ones
+    /// Stages the sample run: two whole files, and two split ones
     fn stage_sample(&self, run: &str) -> Sample {
         let src = self.path(&format!("sample-{run}"));
         let files = [
@@ -418,7 +417,7 @@ fn mint_writes_one_runs_credentials_to_a_private_env_file() {
     assert_eq!(lock(&h.fakes.state.sts_calls).len(), 4);
 }
 
-// the bash harness's staging half, in its order
+// staging the sample run, whole and split
 #[test]
 fn stage_uploads_whole_and_split_files_with_their_hashes() {
     let h = Harness::new();
@@ -1377,7 +1376,7 @@ fn pull_parses_manifests_strictly() {
 
 // N-P6, N-P8: the output directory and the run arguments
 #[test]
-fn pull_arguments_follow_the_bash_rules() {
+fn pull_checks_its_output_and_run_arguments() {
     let h = Harness::new();
     h.publish("-x", &[("a", b"alpha")], &line_for("a", b"alpha"));
     h.publish("run-1", &[("a", b"alpha")], &line_for("a", b"alpha"));
@@ -1703,7 +1702,7 @@ fn a_killed_ranged_pull_resumes_where_it_stopped() {
     assert_eq!(ranges_of(&h, key), [Some("bytes=500000-599999".to_owned())]);
 }
 
-// N-P1, N-P3, G15: a partial with no sidecar is a contiguous prefix, as bash pull.sh left it;
+// N-P1, N-P3, G15: a partial with no sidecar is a contiguous prefix, as an older pull left it;
 // an origin that ignores Range gets the object afresh
 #[test]
 fn single_streams_resume_prefixes_and_survive_origins_without_ranges() {

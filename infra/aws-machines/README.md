@@ -156,7 +156,7 @@ instance is gone.
 ## Large scratch
 
 A build that writes hundreds of GB of scratch has two choices of disk, and a class may offer
-types of either kind, since `scratch.sh` handles both:
+types of either kind, since `cloudlease scratch` handles both:
 
 - **Local NVMe instance store** (`c6id`, `m6id`, `i4i`, in `allowed_instance_type_patterns` by
   default): EC2 attaches every NVMe instance-store disk of the type at launch without any block
@@ -181,18 +181,29 @@ baseline) until someone deletes it. The same key could run instances, which cost
 this adds little to that risk; look for `available` volumes tagged by cloudlease after
 revoking a leaked key.
 
-`scratch.sh` mounts the scratch disk from a machine's boot commands, as root: it stripes every
-instance-store disk into RAID 0 (`mdadm`, installed if missing; one disk is used as is),
-formats it ext4 without discard and mounts it at `/scratch` with `noatime`. On a type without
-instance store it makes `/scratch` a directory on the root volume instead. A client ships it as
-a boot file and runs it first:
+`cloudlease scratch` mounts the scratch disk from a machine's boot commands, as root: it
+stripes every instance-store disk into RAID 0 (`mdadm`, installed if missing; one disk is used
+as is), formats it ext4 without discard and mounts it at `/scratch` with `noatime`. On a type
+without instance store it makes `/scratch` a directory on the root volume instead. The binary
+is too large for boot data (32 KiB at most as JSON), so a client's first boot command
+downloads a pinned release and checks its sha256 before anything runs it, and the next one
+mounts scratch:
 
 ```json
 {
-  "files": [{ "path": "/usr/local/sbin/cloudlease-scratch", "mode": "0755", "content": "<scratch.sh>" }],
-  "run": [["/usr/local/sbin/cloudlease-scratch", "/scratch"], ["..."]]
+  "run": [
+    ["/bin/sh", "-c", "set -e; curl -fsSL --retry 5 -o /tmp/cloudlease https://github.com/avencera/cloudlease/releases/download/cli-v0.1.0/cloudlease-x86_64-unknown-linux-musl; echo '<sha256>  /tmp/cloudlease' | sha256sum -c -; install -m 0755 /tmp/cloudlease /usr/local/bin/cloudlease"],
+    ["/usr/local/bin/cloudlease", "scratch", "/scratch"],
+    ["..."]
+  ]
 }
 ```
+
+`<sha256>` is the binary's line in that release's `SHA256SUMS`; Graviton types take the
+`aarch64-unknown-linux-musl` binary and its own hash. Keeping the hash in the boot data means
+a moved tag cannot swap the binary, and the boot stops at the first command that fails. Jobs
+on the machine use the same `/usr/local/bin/cloudlease` for `cloudlease stage`
+(`infra/aws-staging/README.md`).
 
 The largest types need the Spot vCPU quota for them: one `c8a.48xlarge` is 192 vCPUs and one
 `c6id.32xlarge` is 128, against a quota of 256 in us-east-1 on 2026-11-24, so one such machine
