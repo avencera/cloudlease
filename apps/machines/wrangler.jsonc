@@ -189,6 +189,35 @@
           // the instance store is in the instance price
           "price_per_hour_usd": "3.61",
           "max_hours": 2
+        },
+        // the 9.39M PMC pack builder: c6id.24xlarge only (96 vCPU, 192 GiB, 4 x 1,425 GB NVMe
+        // instance store striped into /scratch by the infra/aws-machines boot helper, so the
+        // EBS root stays a small baseline gp3 volume). Its Spot price was $1.16 to $1.39 in
+        // these zones on 2026-11-30; check it again with `aws ec2 describe-spot-price-history`
+        // on the day before a run. One machine needs HOURLY_SPEND_CAP_CENTS of at least 146
+        // and a run spend cap of at least the pool's (homebased --spend-cap 2.30, about 95
+        // minutes of it), so with the values above the Worker answers spend_cap_reached until
+        // both are raised for the run
+        "aws-c6id-24xl": {
+          "provider": "aws",
+          "region": "us-east-1",
+          "instance_types": ["c6id.24xlarge"],
+          "zones": [
+            { "zone": "us-east-1f", "subnet_id": "subnet-014c36450d3136b24" },
+            { "zone": "us-east-1b", "subnet_id": "subnet-02b6fa6fd5f8cd1f8" },
+            { "zone": "us-east-1d", "subnet_id": "subnet-0b26c15634470738c" }
+          ],
+          // Canonical's Ubuntu 24.04 amd64 gp3 image, pinned in infra/aws-machines
+          "image_id": "ami-0a951420c495183dc",
+          "root_device_name": "/dev/sda1",
+          "root_volume_gib": 40,
+          "launch_template_id": "lt-010f6147c2e816163",
+          "launch_template_version": 1,
+          "spot_max_price_usd": "1.45",
+          // the max price plus about $0.0094 an hour, rounded up: $0.0044 for 40 GiB of gp3
+          // at $0.08 per GiB-month (730 hours a month) and $0.005 for the public IPv4 address
+          "price_per_hour_usd": "1.46",
+          "max_hours": 2
         }
       },
       "apps": {
@@ -200,7 +229,8 @@
             "lat-m4-medium",
             "aws-c8a-4xl",
             "aws-c8a-48xl",
-            "aws-c6id-32xl"
+            "aws-c6id-32xl",
+            "aws-c6id-24xl"
           ]
         }
       }
