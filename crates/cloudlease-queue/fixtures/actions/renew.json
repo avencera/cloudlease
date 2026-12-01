@@ -1,0 +1,1 @@
+{"version":2,"action":"renew","payload":{"lease":{"queue_id":"01912345-6789-7abc-8def-0123456789ab","unit_id":"unit-a","worker_id":"worker-a","lease_id":"01010101010101010101010101010101"},"mutation_id":"01912345-6789-7abc-8def-0123456789ac","progress":{"completed_units":3,"total_units":10,"rate":null}}}
