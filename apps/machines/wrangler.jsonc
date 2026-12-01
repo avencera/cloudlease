@@ -1,5 +1,8 @@
 {
-  // the machines Worker; deploy it with ~/code/private-workbench/ops/cloudlease/machines-deploy.md
+  // the machines Worker; deploy it with ~/code/private-workbench/ops/cloudlease/machines-deploy.md.
+  // A build refuses a config in another build's form (an AWS class naming its own zones or
+  // launch template, or a class_vars var left unset) with 503 on every route, so deploy the
+  // build with the vars of the same commit
   "name": "cloudlease-machines",
   "main": "build/index.js",
   "compatibility_date": "2026-08-06",
@@ -26,7 +29,11 @@
     // cloudlease app may use it
     "CLOUDLEASE_TAG_PREFIX": "clm",
     // the most the machines not yet confirmed gone may cost per hour, in US cents: 96 fits
-    // two aws-c8a-4xl or two s2.c2.large with their IP blocks, but not lat-m4-medium
+    // two aws-c8a-4xl or two s2.c2.large with their IP blocks, but not lat-m4-medium. The
+    // Worker refuses any class above $0.96 an hour (12 AWS classes, up to aws-m6id-32xl at
+    // $4.29) with spend_cap_reached until this covers the machines alive at once and
+    // run_spend_cap_usd covers the run; raise both in the deploy's copy of this file for the
+    // run, as `wrangler deploy` sets every var it names
     "HOURLY_SPEND_CAP_CENTS": "96",
     // the regions the AWS classes launch in and the sweep lists; infra/aws-machines covers
     // only us-east-1

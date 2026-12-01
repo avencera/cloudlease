@@ -1,12 +1,13 @@
 //! The committed Worker config must parse, since a deploy that ships a config the code
 //! refuses answers `503` on every route until the next deploy
 
-use std::path::Path;
+use std::{collections::BTreeSet, fmt, path::Path};
 
 use cloudlease_machines::{
     config::MachinesConfig,
     ids::{AppName, ClassName},
 };
+use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
 /// Drops `//` and `/* */` comments outside strings, the only JSONC the file uses besides JSON
@@ -74,6 +75,66 @@ fn wrangler_vars() -> serde_json::Map<String, Value> {
     wrangler["vars"].as_object().expect("vars").clone()
 }
 
+/// JSON in which no object names a key twice; serde_json and Wrangler both keep the last
+/// value silently, so a repeated class would replace the first without a word
+struct NoRepeatedKeys;
+
+impl<'de> Deserialize<'de> for NoRepeatedKeys {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(NoRepeatedKeysVisitor)
+    }
+}
+
+struct NoRepeatedKeysVisitor;
+
+impl<'de> Visitor<'de> for NoRepeatedKeysVisitor {
+    type Value = NoRepeatedKeys;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<NoRepeatedKeys, E> {
+        Ok(NoRepeatedKeys)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<NoRepeatedKeys, E> {
+        Ok(NoRepeatedKeys)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<NoRepeatedKeys, E> {
+        Ok(NoRepeatedKeys)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<NoRepeatedKeys, E> {
+        Ok(NoRepeatedKeys)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<NoRepeatedKeys, E> {
+        Ok(NoRepeatedKeys)
+    }
+
+    fn visit_unit<E>(self) -> Result<NoRepeatedKeys, E> {
+        Ok(NoRepeatedKeys)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<NoRepeatedKeys, A::Error> {
+        while seq.next_element::<NoRepeatedKeys>()?.is_some() {}
+        Ok(NoRepeatedKeys)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<NoRepeatedKeys, A::Error> {
+        let mut keys = BTreeSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !keys.insert(key.clone()) {
+                return Err(A::Error::custom(format!("{key} is named twice")));
+            }
+            map.next_value::<NoRepeatedKeys>()?;
+        }
+        Ok(NoRepeatedKeys)
+    }
+}
+
 /// Matches an IAM `StringLike` pattern, where `*` is any run of characters and `?` any one
 fn iam_like(pattern: &[u8], value: &[u8]) -> bool {
     match (pattern.split_first(), value.split_first()) {
@@ -119,6 +180,19 @@ fn the_committed_machines_config_parses_and_offers_its_classes() {
             assert!(config.class_for(&app, &class).is_ok(), "{class:?}");
         }
     }
+}
+
+#[test]
+fn the_committed_config_names_no_key_twice_in_one_object() {
+    let jsonc = repo_file("apps/machines/wrangler.jsonc");
+    serde_json::from_str::<NoRepeatedKeys>(&strip_comments(&jsonc))
+        .unwrap_or_else(|error| panic!("wrangler.jsonc: {error}"));
+
+    let repeated = r#"{"vars": {"classes": {"aws-c6id-l": {}, "aws-c6id-l": {}}}}"#;
+    let error = serde_json::from_str::<NoRepeatedKeys>(repeated)
+        .err()
+        .expect("a repeated class is refused");
+    assert!(error.to_string().contains("aws-c6id-l is named twice"));
 }
 
 #[test]
