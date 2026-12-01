@@ -99,8 +99,9 @@ AWS's own `aws:` tags too: EC2 adds `aws:ec2launchtemplate:id`,
 `aws:ec2launchtemplate:version` and `aws:ec2:fleet-id` to every instance a fleet launches,
 and no caller can set or remove an `aws:` key. A fleet cannot tag the Spot request it opens
 (both live fleets' requests on 2026-11-25 had no tags), so cleanup accepts an untagged
-one-time request as its instance's own and cancels it after the terminate if EC2 left it open;
-a request with any managed tag must carry exactly the instance's.
+one-time request as its instance's own and tries to cancel it after the terminate if EC2 left it
+open, never waiting on that cancel; a request with any managed tag must carry exactly the
+instance's.
 
 Vast.ai has no tags, so a Vast.ai instance carries the same set as its label, joined by
 single spaces. A label whose words include `cl-managed` but are separated by anything else

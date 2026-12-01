@@ -285,8 +285,10 @@ network interface deleted with it. The instance, its root volume and the fleet c
 key-value tags `{prefix}-managed=true`, `-owner`, `-gen`, `-kind=instance`, `-until` and
 `Name` (the hostname). A fleet cannot tag the Spot request it opens, so cleanup accepts an
 untagged one-time request as the instance's own. EC2 can leave that request
-`active`/`fulfilled` after the instance terminates, so cleanup cancels it after the terminate;
-a cancel the IAM policy refuses never holds up the cleanup (see
+`active`/`fulfilled` after the instance terminates, so cleanup tries to cancel it after the
+terminate. The IAM policy allows only cancels of tagged requests, so EC2 refuses this one
+today; cleanup lets any cancel failure go, since the request costs nothing and launches
+nothing, so it never holds up the cleanup or the permit (see
 [`infra/aws-machines`](../../infra/aws-machines/README.md)).
 
 EC2's reads lag its writes, so an instance it just launched can read as not found. Cleanup
@@ -321,7 +323,8 @@ asks for `prepare.scratch` mounts whichever it has at `/scratch` (see [Boot](#bo
 
 The launch template's security group should allow no inbound traffic: a machine reaches its
 coordinator outbound. The Worker never changes a security group or a launch template. The
-sweep lists instances only: a one-time request closes with its instance, the root volume and
+sweep lists instances only: a one-time request launches nothing once its instance is gone
+and costs nothing even when EC2 leaves it open, the root volume and
 network interface are deleted with it, and EC2 deletes an instant fleet on its own some time
 after its instance terminates, so none of them can be left behind.
 
