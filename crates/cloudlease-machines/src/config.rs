@@ -5,9 +5,15 @@
 //! spend cap is the capacity gate's limit (`HOURLY_SPEND_CAP_CENTS`), not part of this
 //! object, so it can be lowered with the gate's override without a deploy.
 //!
+//! Cloudflare caps each Worker variable at 5 KB, so `class_vars` may name more variables,
+//! each starting with [`CLASS_VAR_PREFIX`] and holding a JSON object of further classes. A
+//! class name may appear only once across all of them.
+//!
 //! Each class names its provider (`digitalocean` when it names none) and that provider's
 //! machine, its price, its billing increment and its boot grace; the last two default to the
-//! provider's.
+//! provider's. An AWS class names its region, and takes the zones, AMI and launch template
+//! from that region's `aws_launch` entry: the `class_fields` output of `infra/aws-machines`
+//! without its `provider` and `region`.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -77,6 +83,10 @@ pub const MIN_HEARTBEAT_TTL: Duration = Duration::from_secs(60);
 /// The longest run deadline any configuration may allow
 pub const MAX_RUN_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
+/// The prefix of every variable `class_vars` may name, so the config can never point the
+/// parser, and its error messages, at a secret
+pub const CLASS_VAR_PREFIX: &str = "MACHINES_CLASSES_";
+
 const HOUR: u64 = 60 * 60;
 
 /// A configuration the Worker refuses to run with
@@ -116,6 +126,11 @@ struct RawConfig {
     // the default of DigitalOcean classes only, which predates per-class boot graces
     #[serde(default)]
     boot_grace_secs: Option<u64>,
+    // keyed by region; every AWS class of the region launches with these
+    #[serde(default)]
+    aws_launch: BTreeMap<String, RawAwsLaunch>,
+    #[serde(default)]
+    class_vars: Vec<String>,
     classes: BTreeMap<ClassName, Value>,
     apps: BTreeMap<AppName, RawApp>,
 }
@@ -165,18 +180,24 @@ struct RawLatitudeClass {
 struct RawAwsClass {
     region: String,
     instance_types: Vec<String>,
-    zones: Vec<RawAwsZone>,
-    image_id: String,
-    #[serde(default)]
-    root_device_name: Option<String>,
     root_volume_gib: u16,
     #[serde(default)]
     root_volume_iops: Option<u32>,
     #[serde(default)]
     root_volume_throughput_mibps: Option<u32>,
+    spot_max_price_usd: String,
+}
+
+// the class_fields output of infra/aws-machines, less the provider and region
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAwsLaunch {
+    zones: Vec<RawAwsZone>,
+    image_id: String,
+    #[serde(default)]
+    root_device_name: Option<String>,
     launch_template_id: String,
     launch_template_version: u32,
-    spot_max_price_usd: String,
 }
 
 #[derive(Deserialize)]
@@ -427,10 +448,23 @@ pub struct MachinesConfig {
 pub struct UnknownClass;
 
 impl MachinesConfig {
-    /// Parses and checks `MACHINES_CONFIG`
+    /// Parses and checks `MACHINES_CONFIG` alone, refusing a config that names `class_vars`
     pub fn parse(json: &str) -> Result<Self, ConfigError> {
-        let raw: RawConfig =
+        Self::parse_with_vars(json, |_| None)
+    }
+
+    /// Parses and checks `MACHINES_CONFIG` with the classes of every variable its
+    /// `class_vars` names, which `var` returns as JSON text, or `None` when it is not set
+    pub fn parse_with_vars(
+        json: &str,
+        var: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, ConfigError> {
+        let mut raw: RawConfig =
             serde_json::from_str(json).map_err(|error| ConfigError::Json(error.to_string()))?;
+        let class_vars = std::mem::take(&mut raw.class_vars);
+        for name in &class_vars {
+            add_class_var(&mut raw.classes, &class_vars, name, &var)?;
+        }
 
         if !raw.api_base.starts_with("https://") || raw.api_base.ends_with('/') {
             return Err(ConfigError::invalid(
@@ -455,9 +489,21 @@ impl MachinesConfig {
             .boot_grace_secs
             .map_or(DEFAULT_BOOT_GRACE, Duration::from_secs);
         Heartbeat::new(heartbeat_ttl, digitalocean_boot_grace)?;
+        let aws_launch = raw
+            .aws_launch
+            .into_iter()
+            .map(|(region, launch)| {
+                let launch = aws_launch(&region, launch)?;
+                let region = AwsRegion::parse(region.as_str()).map_err(|error| {
+                    ConfigError::invalid(format!("aws_launch.{region}"), error.message())
+                })?;
+                Ok((region, launch))
+            })
+            .collect::<Result<BTreeMap<_, _>, ConfigError>>()?;
         let defaults = ClassDefaults {
             heartbeat_ttl,
             digitalocean_boot_grace,
+            aws_launch: &aws_launch,
         };
 
         let classes = raw
@@ -544,17 +590,108 @@ fn hours(field: &str, value: u64) -> Result<Duration, ConfigError> {
     Ok(duration)
 }
 
+/// Adds the classes of the variable `name`, one of `class_vars`, to `classes`
+fn add_class_var(
+    classes: &mut BTreeMap<ClassName, Value>,
+    class_vars: &[String],
+    name: &str,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<(), ConfigError> {
+    let field = || format!("class_vars.{name}");
+    let named = name
+        .strip_prefix(CLASS_VAR_PREFIX)
+        .is_some_and(|rest| !rest.is_empty());
+    if !named {
+        return Err(ConfigError::invalid(
+            field(),
+            format!("must be a variable name starting with {CLASS_VAR_PREFIX}"),
+        ));
+    }
+    if class_vars.iter().filter(|other| *other == name).count() > 1 {
+        return Err(ConfigError::invalid(field(), "is named twice"));
+    }
+    let json = var(name).ok_or_else(|| ConfigError::invalid(field(), "is not set"))?;
+    let more: BTreeMap<ClassName, Value> =
+        serde_json::from_str(&json).map_err(|error| ConfigError::invalid(field(), error))?;
+    for (class, value) in more {
+        if classes.contains_key(&class) {
+            return Err(ConfigError::invalid(
+                field(),
+                format!("{class} is configured twice"),
+            ));
+        }
+        classes.insert(class, value);
+    }
+
+    Ok(())
+}
+
 /// What a class takes from the configuration's top level
 #[derive(Clone, Copy)]
-struct ClassDefaults {
+struct ClassDefaults<'a> {
     heartbeat_ttl: Duration,
     digitalocean_boot_grace: Duration,
+    aws_launch: &'a BTreeMap<AwsRegion, AwsLaunch>,
+}
+
+/// What every AWS class of one region launches with
+struct AwsLaunch {
+    zones: Locations<AwsZone>,
+    image_id: AmiId,
+    root_device_name: String,
+    launch_template: LaunchTemplate,
+}
+
+fn aws_launch(region: &str, raw: RawAwsLaunch) -> Result<AwsLaunch, ConfigError> {
+    let field = |key: &str| format!("aws_launch.{region}.{key}");
+    let invalid = |key: &str| {
+        let field = field(key);
+        move |error: cloudlease_provider::error::ProviderError| {
+            ConfigError::invalid(field, error.message())
+        }
+    };
+
+    let zones = raw
+        .zones
+        .into_iter()
+        .map(|zone| {
+            Ok(AwsZone {
+                zone: AvailabilityZone::parse(zone.zone).map_err(invalid("zones"))?,
+                subnet_id: SubnetId::parse(zone.subnet_id).map_err(invalid("zones"))?,
+            })
+        })
+        .collect::<Result<Vec<_>, ConfigError>>()?;
+    let zones =
+        Locations::new(zones).map_err(|error| ConfigError::invalid(field("zones"), error))?;
+    let root_device_name = raw
+        .root_device_name
+        .unwrap_or_else(|| UBUNTU_ROOT_DEVICE.to_owned());
+    if !root_device_name.starts_with("/dev/") {
+        return Err(ConfigError::invalid(
+            field("root_device_name"),
+            "must be a device path such as /dev/sda1",
+        ));
+    }
+
+    Ok(AwsLaunch {
+        zones,
+        image_id: AmiId::parse(raw.image_id).map_err(invalid("image_id"))?,
+        root_device_name,
+        launch_template: LaunchTemplate {
+            id: LaunchTemplateId::parse(raw.launch_template_id)
+                .map_err(invalid("launch_template_id"))?,
+            // a number only: `$Latest` would let a template edit change running deployments
+            version: NonZeroU32::new(raw.launch_template_version).ok_or_else(|| {
+                ConfigError::invalid(field("launch_template_version"), "must be at least 1")
+            })?,
+        },
+    })
 }
 
 fn machine_class(
     name: &ClassName,
     raw: Value,
-    defaults: ClassDefaults,
+    defaults: ClassDefaults<'_>,
 ) -> Result<MachineClass, ConfigError> {
     let field = |key: &str| format!("classes.{name}.{key}");
     let Value::Object(mut raw) = raw else {
@@ -597,7 +734,11 @@ fn machine_class(
             LATITUDE_BOOT_GRACE,
         ),
         ProviderName::Aws => (
-            ProviderClass::Aws(aws_class(name, parse_class(name, raw)?)?),
+            ProviderClass::Aws(aws_class(
+                name,
+                parse_class(name, raw)?,
+                defaults.aws_launch,
+            )?),
             Billing::AWS,
             AWS_BOOT_GRACE,
         ),
@@ -731,7 +872,11 @@ fn latitude_class(name: &ClassName, raw: RawLatitudeClass) -> Result<LatitudeCla
     })
 }
 
-fn aws_class(name: &ClassName, raw: RawAwsClass) -> Result<AwsClass, ConfigError> {
+fn aws_class(
+    name: &ClassName,
+    raw: RawAwsClass,
+    launches: &BTreeMap<AwsRegion, AwsLaunch>,
+) -> Result<AwsClass, ConfigError> {
     let field = |key: &str| format!("classes.{name}.{key}");
     let invalid = |key: &str| {
         let field = field(key);
@@ -740,6 +885,13 @@ fn aws_class(name: &ClassName, raw: RawAwsClass) -> Result<AwsClass, ConfigError
         }
     };
 
+    let region = AwsRegion::parse(raw.region).map_err(invalid("region"))?;
+    let launch = launches.get(&region).ok_or_else(|| {
+        ConfigError::invalid(
+            field("region"),
+            format!("aws_launch has no entry for {}", region.as_str()),
+        )
+    })?;
     let instance_types = raw
         .instance_types
         .into_iter()
@@ -748,23 +900,11 @@ fn aws_class(name: &ClassName, raw: RawAwsClass) -> Result<AwsClass, ConfigError
         .map_err(invalid("instance_types"))?;
     let instance_types = InstanceTypes::new(instance_types)
         .map_err(|error| ConfigError::invalid(field("instance_types"), error))?;
-    let zones = raw
-        .zones
-        .into_iter()
-        .map(|zone| {
-            Ok(AwsZone {
-                zone: AvailabilityZone::parse(zone.zone).map_err(invalid("zones"))?,
-                subnet_id: SubnetId::parse(zone.subnet_id).map_err(invalid("zones"))?,
-            })
-        })
-        .collect::<Result<Vec<_>, ConfigError>>()?;
-    let zones =
-        Locations::new(zones).map_err(|error| ConfigError::invalid(field("zones"), error))?;
     let pools = instance_types
         .as_slice()
         .iter()
         .flat_map(|instance_type| {
-            zones.as_slice().iter().map(|zone| SpotPool {
+            launch.zones.as_slice().iter().map(|zone| SpotPool {
                 instance_type: instance_type.clone(),
                 availability_zone: zone.zone.clone(),
                 subnet_id: zone.subnet_id.clone(),
@@ -772,15 +912,6 @@ fn aws_class(name: &ClassName, raw: RawAwsClass) -> Result<AwsClass, ConfigError
         })
         .collect();
     let pools = LaunchPools::new(pools).map_err(invalid("instance_types"))?;
-    let root_device_name = raw
-        .root_device_name
-        .unwrap_or_else(|| UBUNTU_ROOT_DEVICE.to_owned());
-    if !root_device_name.starts_with("/dev/") {
-        return Err(ConfigError::invalid(
-            field("root_device_name"),
-            "must be a device path such as /dev/sda1",
-        ));
-    }
     // gp3 allows up to 65,536 GiB, above any u16, so only the floor needs a check
     let root_volume_gib = NonZeroU16::new(raw.root_volume_gib)
         .filter(|size| size.get() >= MIN_ROOT_VOLUME_GIB)
@@ -810,19 +941,12 @@ fn aws_class(name: &ClassName, raw: RawAwsClass) -> Result<AwsClass, ConfigError
     };
 
     Ok(AwsClass {
-        region: AwsRegion::parse(raw.region).map_err(invalid("region"))?,
+        region,
         pools,
-        image_id: AmiId::parse(raw.image_id).map_err(invalid("image_id"))?,
-        root_device_name,
+        image_id: launch.image_id.clone(),
+        root_device_name: launch.root_device_name.clone(),
         root_volume,
-        launch_template: LaunchTemplate {
-            id: LaunchTemplateId::parse(raw.launch_template_id)
-                .map_err(invalid("launch_template_id"))?,
-            // a number only: `$Latest` would let a template edit change running deployments
-            version: NonZeroU32::new(raw.launch_template_version).ok_or_else(|| {
-                ConfigError::invalid(field("launch_template_version"), "must be at least 1")
-            })?,
-        },
+        launch_template: launch.launch_template.clone(),
         spot_max_price: SpotMaxPrice::parse(raw.spot_max_price_usd)
             .map_err(invalid("spot_max_price_usd"))?,
     })
@@ -856,6 +980,17 @@ pub(crate) mod tests {
             "max_run_hours": 24,
             "max_machines_per_run": 64,
             "run_spend_cap_usd": "25.00",
+            "aws_launch": {
+                "us-east-1": {
+                    "zones": [
+                        { "zone": "us-east-1a", "subnet_id": "subnet-0123456789abcdef0" },
+                        { "zone": "us-east-1b", "subnet_id": "subnet-0123456789abcdef1" }
+                    ],
+                    "image_id": "ami-0123456789abcdef0",
+                    "launch_template_id": "lt-0123456789abcdef0",
+                    "launch_template_version": 2
+                }
+            },
             "classes": {
                 "do-c16": {
                     "region": "nyc3",
@@ -893,14 +1028,7 @@ pub(crate) mod tests {
                     "provider": "aws",
                     "region": "us-east-1",
                     "instance_types": ["c8a.4xlarge", "c7a.4xlarge"],
-                    "zones": [
-                        { "zone": "us-east-1a", "subnet_id": "subnet-0123456789abcdef0" },
-                        { "zone": "us-east-1b", "subnet_id": "subnet-0123456789abcdef1" }
-                    ],
-                    "image_id": "ami-0123456789abcdef0",
                     "root_volume_gib": 150,
-                    "launch_template_id": "lt-0123456789abcdef0",
-                    "launch_template_version": 2,
                     "spot_max_price_usd": "0.45",
                     "price_per_hour_usd": "0.48",
                     "max_hours": 12
@@ -1005,6 +1133,67 @@ pub(crate) mod tests {
             config.class_for(&homebased, &ClassName::parse("do-gpu").unwrap()),
             Err(UnknownClass)
         );
+    }
+
+    #[test]
+    fn classes_may_come_from_the_class_vars_the_config_names() {
+        let homebased = AppName::parse("homebased").unwrap();
+        let mut config = sample();
+        let spot = config["classes"]
+            .as_object_mut()
+            .unwrap()
+            .remove("aws-c8a")
+            .unwrap();
+        config["class_vars"] = json!(["MACHINES_CLASSES_AWS"]);
+        let aws_var = json!({ "aws-c8a": spot }).to_string();
+        let parse = |config: &Value, aws_var: &str| {
+            MachinesConfig::parse_with_vars(&config.to_string(), |name| {
+                assert_eq!(
+                    name, "MACHINES_CLASSES_AWS",
+                    "only named class vars are read"
+                );
+                Some(aws_var.to_owned())
+            })
+        };
+        let refused_field = |result: Result<MachinesConfig, ConfigError>| match result {
+            Err(ConfigError::Invalid { field, message }) => format!("{field}: {message}"),
+            other => panic!("expected a refused field, got {other:?}"),
+        };
+
+        let merged = parse(&config, &aws_var).unwrap();
+        let class = merged
+            .class_for(&homebased, &ClassName::parse("aws-c8a").unwrap())
+            .unwrap();
+        assert_eq!(class.gate_units.get(), 48);
+        assert_eq!(class.provider.name(), crate::provider::ProviderName::Aws);
+        // the class var's classes are checked like any other
+        assert!(parse(&config, r#"{"aws-c8a": {"provider": "aws"}}"#).is_err());
+
+        assert_eq!(
+            refused_field(MachinesConfig::parse(&config.to_string())),
+            "class_vars.MACHINES_CLASSES_AWS: is not set"
+        );
+        // a class may be configured once only, wherever it is
+        let mut twice = config.clone();
+        twice["classes"]["aws-c8a"] = json!({ "size": "c-16" });
+        assert_eq!(
+            refused_field(parse(&twice, &aws_var)),
+            "class_vars.MACHINES_CLASSES_AWS: aws-c8a is configured twice"
+        );
+        let mut repeated = config.clone();
+        repeated["class_vars"] = json!(["MACHINES_CLASSES_AWS", "MACHINES_CLASSES_AWS"]);
+        assert_eq!(
+            refused_field(parse(&repeated, &aws_var)),
+            "class_vars.MACHINES_CLASSES_AWS: is named twice"
+        );
+        // a secret is never read as classes, so its value cannot reach an error message
+        let mut secret = config.clone();
+        secret["class_vars"] = json!(["CLIENT_TOKENS"]);
+        assert_eq!(
+            refused_field(parse(&secret, &aws_var)),
+            "class_vars.CLIENT_TOKENS: must be a variable name starting with MACHINES_CLASSES_"
+        );
+        assert!(parse(&config, r#"["aws-c8a"]"#).is_err());
     }
 
     #[test]
@@ -1124,24 +1313,52 @@ pub(crate) mod tests {
             )
             .is_err()
         );
-        assert!(broken(&["classes", "aws-c8a", "zones"], json!([])).is_err());
-        assert!(broken(&["classes", "aws-c8a", "root_volume_gib"], json!(4)).is_err());
-        assert!(broken(&["classes", "aws-c8a", "image_id"], json!("ubuntu")).is_err());
-        assert!(broken(&["classes", "aws-c8a", "region"], json!("US East")).is_err());
-        assert!(broken(&["classes", "aws-c8a", "root_device_name"], json!("sda1")).is_err());
+        let launch = ["aws_launch", "us-east-1"];
+        assert!(broken(&[launch[0], launch[1], "zones"], json!([])).is_err());
         assert!(
             broken(
-                &["classes", "aws-c8a", "launch_template_id"],
+                &[launch[0], launch[1], "zones"],
+                json!([
+                    { "zone": "us-east-1a", "subnet_id": "subnet-0123456789abcdef0" },
+                    { "zone": "us-east-1a", "subnet_id": "subnet-0123456789abcdef1" }
+                ])
+            )
+            .is_err()
+        );
+        assert!(broken(&["classes", "aws-c8a", "root_volume_gib"], json!(4)).is_err());
+        assert!(broken(&[launch[0], launch[1], "image_id"], json!("ubuntu")).is_err());
+        assert!(broken(&["classes", "aws-c8a", "region"], json!("US East")).is_err());
+        // a class's region needs its launch fields
+        assert!(broken(&["classes", "aws-c8a", "region"], json!("us-west-2")).is_err());
+        assert!(
+            broken(
+                &["aws_launch", "US East"],
+                sample()["aws_launch"]["us-east-1"].clone()
+            )
+            .is_err()
+        );
+        assert!(broken(&[launch[0], launch[1], "root_device_name"], json!("sda1")).is_err());
+        assert!(
+            broken(
+                &[launch[0], launch[1], "launch_template_id"],
                 json!("sg-01234567")
             )
             .is_err()
         );
         // a version is a number: `$Latest` would follow every template edit
-        assert!(broken(&["classes", "aws-c8a", "launch_template_version"], json!(0)).is_err());
+        assert!(broken(&[launch[0], launch[1], "launch_template_version"], json!(0)).is_err());
         assert!(
             broken(
-                &["classes", "aws-c8a", "launch_template_version"],
+                &[launch[0], launch[1], "launch_template_version"],
                 json!("$Latest")
+            )
+            .is_err()
+        );
+        // the launch fields belong to the region, not to one class
+        assert!(
+            broken(
+                &["classes", "aws-c8a", "image_id"],
+                json!("ami-0123456789abcdef0")
             )
             .is_err()
         );

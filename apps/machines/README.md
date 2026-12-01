@@ -154,13 +154,17 @@ A Worker without `LATITUDE_API_KEY` and `LATITUDE_PROJECT` refuses a Latitude.sh
 
 ## AWS
 
-An AWS class names a `region`, up to 4 `instance_types`, up to 3 `zones` each with the
-`subnet_id` to launch into, an `image_id` (Canonical's Ubuntu 24.04, pinned; see
-`infra/aws-machines`), an optional `root_device_name` (`/dev/sda1`, as on Canonical's images,
-when absent), a `root_volume_gib` of at least 8, a `launch_template_id` and its
-`launch_template_version` (a number, never `$Latest` or `$Default`, so a template edit
-changes nothing until the class names the new version), and a `spot_max_price_usd` from
-0.001 (EC2's minimum) to its `price_per_hour_usd`.
+An AWS class names a `region`, up to 4 `instance_types`, a `root_volume_gib` of at least 8,
+and a `spot_max_price_usd` from 0.001 (EC2's minimum) to its `price_per_hour_usd`. The rest
+comes from the region's entry in `aws_launch`, which every AWS class of that region shares:
+up to 3 `zones` each with the `subnet_id` to launch into, an `image_id` (Canonical's Ubuntu
+24.04, pinned; see `infra/aws-machines`), an optional `root_device_name` (`/dev/sda1`, as on
+Canonical's images, when absent), a `launch_template_id` and its `launch_template_version`
+(a number, never `$Latest` or `$Default`, so a template edit changes nothing until
+`aws_launch` names the new version). The entry is `terraform output -json class_fields` of
+`infra/aws-machines` without its `provider` and `region`. Every type a class names must be
+offered in every zone of its region's entry, or EC2 fails that pool with a non-capacity
+error.
 
 The root volume is gp3 at its baseline of 3,000 IOPS and 125 MiB/s unless the class sets
 both `root_volume_iops` and `root_volume_throughput_mibps`, as one that uses a large root
@@ -335,7 +339,8 @@ alarm for every priority 5 message.
 | `NTFY_TOKEN` | secret, optional | an ntfy access token |
 | `CLOUDLEASE_TAG_PREFIX` | var | the tag prefix; no other cloudlease app may share it |
 | `HOURLY_SPEND_CAP_CENTS` | var | the hourly cap, default 100 |
-| `MACHINES_CONFIG` | var, JSON | `api_base`, `max_run_hours`, `max_machines_per_run`, `run_spend_cap_usd`, `heartbeat_ttl_secs` (default 180, at least 60), `boot_grace_secs` (the boot grace of DigitalOcean classes, default 480, at least the heartbeat window), `classes` and the classes each app may use |
+| `MACHINES_CONFIG` | var, JSON | `api_base`, `max_run_hours`, `max_machines_per_run`, `run_spend_cap_usd`, `heartbeat_ttl_secs` (default 180, at least 60), `boot_grace_secs` (the boot grace of DigitalOcean classes, default 480, at least the heartbeat window), `aws_launch` (by region, see AWS), `class_vars`, `classes` and the classes each app may use |
+| `MACHINES_CLASSES_*` | vars, JSON | more classes, `{name: class}`, read only when `MACHINES_CONFIG.class_vars` names the var |
 
 Every class has `price_per_hour_usd` and `max_hours`; its billing increment and boot grace
 are its provider's. Then by `provider`:
@@ -349,10 +354,19 @@ are its provider's. Then by `provider`:
 - `latitude`: `{plan, sites, operating_system, ssh_key_ids?}`, with `plan` such as
   `m4-metal-medium`, `sites` such as `["DAL", "CHI"]` and `ssh_key_ids` the IDs of project
   SSH keys
-- `aws`: `{region, instance_types, zones: [{zone, subnet_id}], image_id, root_device_name?,
-  root_volume_gib, root_volume_iops?, root_volume_throughput_mibps?, launch_template_id,
-  launch_template_version, spot_max_price_usd}`, such as `instance_types: ["c8a.4xlarge",
-  "c7a.4xlarge"]`, with the IOPS and throughput set together or not at all; see AWS above
+- `aws`: `{region, instance_types, root_volume_gib, root_volume_iops?,
+  root_volume_throughput_mibps?, spot_max_price_usd}`, such as `instance_types:
+  ["c8a.4xlarge", "c7a.4xlarge"]`, with the IOPS and throughput set together or not at all,
+  and `aws_launch` holding `{region: {zones: [{zone, subnet_id}], image_id,
+  root_device_name?, launch_template_id, launch_template_version}}`; see AWS above
+
+Cloudflare caps each Worker variable at 5 KB, so `class_vars` may name more variables,
+each starting with `MACHINES_CLASSES_` and holding a JSON object of classes in the same
+form as `classes`. A class name may appear only once across `classes` and every class var,
+and the Worker refuses a config whose class var is not set. A test checks that every JSON
+var in `wrangler.jsonc` stays under 5,000 bytes as compact JSON, and that every committed
+AWS class fits the instance type patterns and root volume limits of
+`infra/aws-machines/terraform.tfvars.example`.
 
 `api_base` is the URL machines renew at, written into their `lease.json`. See
 `wrangler.jsonc` for an example.

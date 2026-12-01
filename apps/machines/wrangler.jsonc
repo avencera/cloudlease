@@ -44,6 +44,29 @@
       // the boot grace of DigitalOcean classes; a phoenixNAP class waits 20 minutes, a
       // Latitude.sh class 15, and any class may set its own boot_grace_secs
       "boot_grace_secs": 480,
+      // every AWS class of a region launches with its entry here: `terraform output -json
+      // class_fields` of infra/aws-machines without its provider and region. An AWS class also
+      // needs AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and its region in AWS_REGIONS, and
+      // every type it names must be offered in every zone here: EC2 fails the pool of a type
+      // a zone lacks with a non-capacity error. The applied stack allows c6id, m6id, i4i, c7a,
+      // c8a, m7a and c7i types, roots up to 1,500 GiB, 16,000 IOPS and 1,000 MiB/s
+      "aws_launch": {
+        "us-east-1": {
+          "zones": [
+            { "zone": "us-east-1f", "subnet_id": "subnet-014c36450d3136b24" },
+            { "zone": "us-east-1b", "subnet_id": "subnet-02b6fa6fd5f8cd1f8" },
+            { "zone": "us-east-1d", "subnet_id": "subnet-0b26c15634470738c" }
+          ],
+          // Canonical's Ubuntu 24.04 amd64 gp3 image, pinned in infra/aws-machines
+          "image_id": "ami-0a951420c495183dc",
+          "root_device_name": "/dev/sda1",
+          "launch_template_id": "lt-010f6147c2e816163",
+          "launch_template_version": 1
+        }
+      },
+      // Cloudflare caps each var at 5 KB, so the AWS classes live in the vars these name,
+      // after MACHINES_CONFIG; a class name may appear only once across them all
+      "class_vars": ["MACHINES_CLASSES_AWS_EBS", "MACHINES_CLASSES_AWS_NVME"],
       // prices are list prices per hour; check DigitalOcean's with `doctl compute size list`
       // and phoenixNAP's with its product availability API before deploying. DigitalOcean's
       // are from 2026-11-24. A homebased machine needs 10 GiB free disk by default to take CI
@@ -94,132 +117,6 @@
           "operating_system": "ubuntu_24_04_x64_lts",
           "price_per_hour_usd": "1.25",
           "max_hours": 1
-        },
-        // an AWS class needs AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and its region in
-        // AWS_REGIONS; the network, launch template and AMI come from infra/aws-machines
-        // (`terraform output -json class_fields`). One instant fleet offers every type in
-        // every zone, and EC2 picks the pool least likely to be interrupted. Spot in us-east-1
-        // on 2026-11-24:
-        // c8a.4xlarge $0.29 in 1f, $0.37 in 1b, $0.40 in 1d; c7a.4xlarge $0.27 to $0.40
-        "aws-c8a-4xl": {
-          "provider": "aws",
-          "region": "us-east-1",
-          "instance_types": ["c8a.4xlarge", "c7a.4xlarge"],
-          "zones": [
-            { "zone": "us-east-1f", "subnet_id": "subnet-014c36450d3136b24" },
-            { "zone": "us-east-1b", "subnet_id": "subnet-02b6fa6fd5f8cd1f8" },
-            { "zone": "us-east-1d", "subnet_id": "subnet-0b26c15634470738c" }
-          ],
-          // Canonical's Ubuntu 24.04 amd64 gp3 image, pinned in infra/aws-machines
-          "image_id": "ami-0a951420c495183dc",
-          "root_device_name": "/dev/sda1",
-          "root_volume_gib": 50,
-          "launch_template_id": "lt-010f6147c2e816163",
-          "launch_template_version": 1,
-          // above the Spot prices; EC2 never charges more than this for the instance
-          "spot_max_price_usd": "0.45",
-          // the max price plus about $0.01 for the 50 GiB gp3 root volume and the public IPv4
-          // address, rounded up
-          "price_per_hour_usd": "0.48",
-          "max_hours": 1
-        },
-        // a 192 vCPU builder whose scratch is its EBS root: a build writes 500 to 800 GB in
-        // 30 to 45 minutes, which gp3's baseline 3,000 IOPS and 125 MiB/s cannot keep up
-        // with, so the root provisions 16,000 IOPS and 1,000 MiB/s (at most 0.25 MiB/s per
-        // IOPS) on 1,200 GiB. The Spot max price sits above both types' Spot prices in these
-        // zones on 2026-11-30 ($2.38 to $3.36); check them again with
-        // `aws ec2 describe-spot-price-history` on the day before a run. One machine costs
-        // more than HOURLY_SPEND_CAP_CENTS (96) and run_spend_cap_usd ($1) allow, so the
-        // Worker answers spend_cap_reached until both are raised for a real run, and
-        // infra/aws-machines must allow the types in allowed_instance_type_patterns, the size
-        // in max_root_volume_gib, and the IOPS and throughput
-        "aws-c8a-48xl": {
-          "provider": "aws",
-          "region": "us-east-1",
-          "instance_types": ["c8a.48xlarge", "c7a.48xlarge"],
-          "zones": [
-            { "zone": "us-east-1f", "subnet_id": "subnet-014c36450d3136b24" },
-            { "zone": "us-east-1b", "subnet_id": "subnet-02b6fa6fd5f8cd1f8" },
-            { "zone": "us-east-1d", "subnet_id": "subnet-0b26c15634470738c" }
-          ],
-          // Canonical's Ubuntu 24.04 amd64 gp3 image, pinned in infra/aws-machines
-          "image_id": "ami-0a951420c495183dc",
-          "root_device_name": "/dev/sda1",
-          "root_volume_gib": 1200,
-          "root_volume_iops": 16000,
-          "root_volume_throughput_mibps": 1000,
-          "launch_template_id": "lt-010f6147c2e816163",
-          "launch_template_version": 1,
-          "spot_max_price_usd": "3.60",
-          // the max price plus about $0.274 an hour, rounded up: $0.1315 for 1,200 GiB of gp3
-          // at $0.08 per GiB-month, $0.0890 for the 13,000 IOPS above 3,000 at $0.005 per
-          // IOPS-month, $0.0479 for the 875 MiB/s above 125 at $0.04 per MiB/s-month (730
-          // hours a month), and $0.005 for the public IPv4 address
-          "price_per_hour_usd": "3.88",
-          "max_hours": 2
-        },
-        // a 128 vCPU builder whose scratch is its local NVMe instance store, which a boot
-        // helper from infra/aws-machines stripes into /scratch, so the EBS root stays a small
-        // baseline gp3 volume; each type carries NVMe disks. c6id.32xlarge is left out: its
-        // Spot price was about its On-Demand price ($6.21 to $6.22) on 2026-11-30. The Spot
-        // max price sits above the other two types' Spot prices then ($1.16 to $3.47); check
-        // every type with `aws ec2 describe-spot-price-history` on the day before a run. One
-        // machine costs more than HOURLY_SPEND_CAP_CENTS (96) and
-        // run_spend_cap_usd ($1) allow, so the Worker answers spend_cap_reached until both
-        // are raised for a real run, and infra/aws-machines must allow the types in
-        // allowed_instance_type_patterns
-        "aws-c6id-32xl": {
-          "provider": "aws",
-          "region": "us-east-1",
-          "instance_types": ["m6id.32xlarge", "c6id.24xlarge"],
-          "zones": [
-            { "zone": "us-east-1f", "subnet_id": "subnet-014c36450d3136b24" },
-            { "zone": "us-east-1b", "subnet_id": "subnet-02b6fa6fd5f8cd1f8" },
-            { "zone": "us-east-1d", "subnet_id": "subnet-0b26c15634470738c" }
-          ],
-          // Canonical's Ubuntu 24.04 amd64 gp3 image, pinned in infra/aws-machines
-          "image_id": "ami-0a951420c495183dc",
-          "root_device_name": "/dev/sda1",
-          "root_volume_gib": 40,
-          "launch_template_id": "lt-010f6147c2e816163",
-          "launch_template_version": 1,
-          "spot_max_price_usd": "3.60",
-          // the max price plus about $0.0094 an hour, rounded up: $0.0044 for 40 GiB of gp3
-          // at $0.08 per GiB-month (730 hours a month) and $0.005 for the public IPv4 address;
-          // the instance store is in the instance price
-          "price_per_hour_usd": "3.61",
-          "max_hours": 2
-        },
-        // the 9.39M PMC pack builder: c6id.24xlarge only (96 vCPU, 192 GiB, 4 x 1,425 GB NVMe
-        // instance store striped into /scratch by the infra/aws-machines boot helper, so the
-        // EBS root stays a small baseline gp3 volume). Its Spot price was $1.16 to $1.39 in
-        // these zones on 2026-11-30; check it again with `aws ec2 describe-spot-price-history`
-        // on the day before a run. One machine needs HOURLY_SPEND_CAP_CENTS of at least 146
-        // and a run spend cap of at least the pool's (homebased --spend-cap 2.60, about 105
-        // minutes of it), so with the values above the Worker answers spend_cap_reached until
-        // both are raised for the run. Deploy it from a config that already holds the run's
-        // caps: `wrangler deploy` sets every var this file names, --keep-vars included, so
-        // deploying this file as is lowers live caps to the values above
-        "aws-c6id-24xl": {
-          "provider": "aws",
-          "region": "us-east-1",
-          "instance_types": ["c6id.24xlarge"],
-          "zones": [
-            { "zone": "us-east-1f", "subnet_id": "subnet-014c36450d3136b24" },
-            { "zone": "us-east-1b", "subnet_id": "subnet-02b6fa6fd5f8cd1f8" },
-            { "zone": "us-east-1d", "subnet_id": "subnet-0b26c15634470738c" }
-          ],
-          // Canonical's Ubuntu 24.04 amd64 gp3 image, pinned in infra/aws-machines
-          "image_id": "ami-0a951420c495183dc",
-          "root_device_name": "/dev/sda1",
-          "root_volume_gib": 40,
-          "launch_template_id": "lt-010f6147c2e816163",
-          "launch_template_version": 1,
-          "spot_max_price_usd": "1.45",
-          // the max price plus about $0.0094 an hour, rounded up: $0.0044 for 40 GiB of gp3
-          // at $0.08 per GiB-month (730 hours a month) and $0.005 for the public IPv4 address
-          "price_per_hour_usd": "1.46",
-          "max_hours": 2
         }
       },
       "apps": {
@@ -231,10 +128,99 @@
             "lat-m4-medium",
             "aws-c8a-4xl",
             "aws-c8a-48xl",
-            "aws-c6id-32xl",
-            "aws-c6id-24xl"
+            "aws-c6id-24xl",
+            "aws-c6id-32xl"
           ]
         }
+      }
+    },
+    "MACHINES_CLASSES_AWS_EBS": {
+      // AWS classes whose scratch, if any, is their EBS root
+      // Spot in us-east-1 on 2026-11-24: c8a.4xlarge $0.29 in 1f, $0.37 in 1b, $0.40 in 1d;
+      // c7a.4xlarge $0.27 to $0.40
+      "aws-c8a-4xl": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "instance_types": ["c8a.4xlarge", "c7a.4xlarge"],
+        "root_volume_gib": 50,
+        // above the Spot prices; EC2 never charges more than this for the instance
+        "spot_max_price_usd": "0.45",
+        // the max price plus about $0.01 for the 50 GiB gp3 root volume and the public IPv4
+        // address, rounded up
+        "price_per_hour_usd": "0.48",
+        "max_hours": 1
+      },
+      // a 192 vCPU builder whose scratch is its EBS root: a build writes 500 to 800 GB in
+      // 30 to 45 minutes, which gp3's baseline 3,000 IOPS and 125 MiB/s cannot keep up
+      // with, so the root provisions 16,000 IOPS and 1,000 MiB/s (at most 0.25 MiB/s per
+      // IOPS) on 1,200 GiB. The Spot max price sits above both types' Spot prices in these
+      // zones on 2026-11-30 ($2.38 to $3.36); check them again with
+      // `aws ec2 describe-spot-price-history` on the day before a run. One machine costs
+      // more than HOURLY_SPEND_CAP_CENTS (96) and run_spend_cap_usd ($1) allow, so the
+      // Worker answers spend_cap_reached until both are raised for a real run, and
+      // infra/aws-machines must allow the types in allowed_instance_type_patterns, the size
+      // in max_root_volume_gib, and the IOPS and throughput
+      "aws-c8a-48xl": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "instance_types": ["c8a.48xlarge", "c7a.48xlarge"],
+        "root_volume_gib": 1200,
+        "root_volume_iops": 16000,
+        "root_volume_throughput_mibps": 1000,
+        "spot_max_price_usd": "3.60",
+        // the max price plus about $0.274 an hour, rounded up: $0.1315 for 1,200 GiB of gp3
+        // at $0.08 per GiB-month, $0.0890 for the 13,000 IOPS above 3,000 at $0.005 per
+        // IOPS-month, $0.0479 for the 875 MiB/s above 125 at $0.04 per MiB/s-month (730
+        // hours a month), and $0.005 for the public IPv4 address
+        "price_per_hour_usd": "3.88",
+        "max_hours": 2
+      }
+    },
+    "MACHINES_CLASSES_AWS_NVME": {
+      // AWS classes whose scratch is local NVMe instance store, which scratch.sh from
+      // infra/aws-machines stripes into /scratch, so the root stays a small baseline gp3 volume
+      // the 9.39M PMC pack builder: c6id.24xlarge only (96 vCPU, 192 GiB, 4 x 1,425 GB NVMe
+      // instance store striped into /scratch by the infra/aws-machines boot helper, so the
+      // EBS root stays a small baseline gp3 volume). Its Spot price was $1.16 to $1.39 in
+      // these zones on 2026-11-30; check it again with `aws ec2 describe-spot-price-history`
+      // on the day before a run. One machine needs HOURLY_SPEND_CAP_CENTS of at least 146
+      // and a run spend cap of at least the pool's (homebased --spend-cap 2.60, about 105
+      // minutes of it), so with the values above the Worker answers spend_cap_reached until
+      // both are raised for the run. Deploy it from a config that already holds the run's
+      // caps: `wrangler deploy` sets every var this file names, --keep-vars included, so
+      // deploying this file as is lowers live caps to the values above
+      "aws-c6id-24xl": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "instance_types": ["c6id.24xlarge"],
+        "root_volume_gib": 40,
+        "spot_max_price_usd": "1.45",
+        // the max price plus about $0.0094 an hour, rounded up: $0.0044 for 40 GiB of gp3
+        // at $0.08 per GiB-month (730 hours a month) and $0.005 for the public IPv4 address
+        "price_per_hour_usd": "1.46",
+        "max_hours": 2
+      },
+      // a 128 vCPU builder whose scratch is its local NVMe instance store, which a boot
+      // helper from infra/aws-machines stripes into /scratch, so the EBS root stays a small
+      // baseline gp3 volume; each type carries NVMe disks. c6id.32xlarge is left out: its
+      // Spot price was about its On-Demand price ($6.21 to $6.22) on 2026-11-30. The Spot
+      // max price sits above the other two types' Spot prices then ($1.16 to $3.47); check
+      // every type with `aws ec2 describe-spot-price-history` on the day before a run. One
+      // machine costs more than HOURLY_SPEND_CAP_CENTS (96) and
+      // run_spend_cap_usd ($1) allow, so the Worker answers spend_cap_reached until both
+      // are raised for a real run, and infra/aws-machines must allow the types in
+      // allowed_instance_type_patterns
+      "aws-c6id-32xl": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "instance_types": ["m6id.32xlarge", "c6id.24xlarge"],
+        "root_volume_gib": 40,
+        "spot_max_price_usd": "3.60",
+        // the max price plus about $0.0094 an hour, rounded up: $0.0044 for 40 GiB of gp3
+        // at $0.08 per GiB-month (730 hours a month) and $0.005 for the public IPv4 address;
+        // the instance store is in the instance price
+        "price_per_hour_usd": "3.61",
+        "max_hours": 2
       }
     }
   }

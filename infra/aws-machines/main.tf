@@ -106,8 +106,8 @@ resource "aws_security_group" "machines" {
 
 # what every launch shares. A fleet cannot override the security group, so it lives here, and
 # no network interface block, so the subnets' automatic public IPv4 applies. Each launch pins a
-# version number, so a change here takes effect only once the AWS classes in MACHINES_CONFIG
-# name the new version. The image, subnet, root volume, IMDSv2 and user data come with each
+# version number, so a change here takes effect only once aws_launch in MACHINES_CONFIG
+# names the new version. The image, subnet, root volume, IMDSv2 and user data come with each
 # launch as overrides
 resource "aws_launch_template" "machines" {
   name        = "cloudlease-machines"

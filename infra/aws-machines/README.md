@@ -25,15 +25,16 @@ terminate or cancel the other app's instances.
 - one IAM user, `cloudlease-machines`, with four managed policies, named with the region
 
 The `class_fields` output holds the region, AMI, root device, launch template ID and version,
-and zones with their subnet IDs that an AWS class in `MACHINES_CONFIG` names. The
+and zones with their subnet IDs that every AWS class of the region launches with: without its
+`provider` and `region`, it is the region's entry in `aws_launch` of `MACHINES_CONFIG`
+(`terraform output -json class_fields | jq '{(.region): del(.provider, .region)}'`). The
 `staging_network` output holds the VPC and route table `infra/aws-staging` attaches its S3
-endpoint to. A class pins the
-template version as a number, so a template change takes effect only once the classes name its
-new `latest_version`.
+endpoint to. `aws_launch` pins the template version as a number, so a template change takes
+effect only once it names the new `latest_version`.
 
 **Applied 2026-11-25** with the default profile, after `infra/aws-operator` widened the boundary:
 the launch template (`lt-010f6147c2e816163`, version 1), the `fleet` policy and its attachment,
-and the launch policy's template grant. The AWS classes of `MACHINES_CONFIG` name that template
+and the launch policy's template grant. `aws_launch` in `MACHINES_CONFIG` names that template
 and version.
 
 **Fixed 2026-11-25** with the default profile, after the first live fleets were refused: the
@@ -200,8 +201,8 @@ aws ssm get-parameter --region us-east-1 \
   --query Parameter.Value --output text
 ```
 
-To move to a newer image, set `ami_id`, apply, and put the same ID in the AWS classes of
-`MACHINES_CONFIG` before deploying the Worker. A launch of an image the policy does not name is
+To move to a newer image, set `ami_id`, apply, and put the same ID in the region's
+`aws_launch` entry of `MACHINES_CONFIG` before deploying the Worker. A launch of an image the policy does not name is
 refused with `UnauthorizedOperation`, which ends the create as `create_failed`.
 
 ## Apply
