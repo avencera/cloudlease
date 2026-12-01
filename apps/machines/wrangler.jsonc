@@ -195,9 +195,11 @@
         // EBS root stays a small baseline gp3 volume). Its Spot price was $1.16 to $1.39 in
         // these zones on 2026-11-30; check it again with `aws ec2 describe-spot-price-history`
         // on the day before a run. One machine needs HOURLY_SPEND_CAP_CENTS of at least 146
-        // and a run spend cap of at least the pool's (homebased --spend-cap 2.30, about 95
+        // and a run spend cap of at least the pool's (homebased --spend-cap 2.60, about 105
         // minutes of it), so with the values above the Worker answers spend_cap_reached until
-        // both are raised for the run
+        // both are raised for the run. Deploy it from a config that already holds the run's
+        // caps: `wrangler deploy` sets every var this file names, --keep-vars included, so
+        // deploying this file as is lowers live caps to the values above
         "aws-c6id-24xl": {
           "provider": "aws",
           "region": "us-east-1",
