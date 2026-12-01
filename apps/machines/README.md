@@ -321,10 +321,12 @@ the Worker log either way:
   (priority 4), a resource the sweep fails to delete or still finds after its delete, such
   as one whose provider refuses the delete (priority 4), or the sweep failing outright for
   another reason (priority 4), on the third
-  sweep in a row and then hourly (the `Monitor` object counts the streaks). An optional
-  provider whose settings are broken, such as one secret set without the other, counts as
-  one the sweep cannot list, since it may still have machines; its classes are refused with
-  `400 unknown_class`, and the sweep returns no permit while it lasts
+  sweep in a row and then hourly (the `Monitor` object counts the streaks). A provider whose
+  settings are broken, such as a missing DigitalOcean token or one AWS secret set without
+  the other, counts as one the sweep cannot list, since it may still have machines; its
+  classes are refused with `400 unknown_class`, and the sweep returns no permit while it
+  lasts. Each provider is built from its own settings, so the other providers' lease alarms,
+  deletes and sweep carry on
 
 No alert uses priority 5: the topic may be one a Superalert Mac app follows, which sounds its
 alarm for every priority 5 message.
@@ -377,4 +379,5 @@ and `heartbeat_ttl_secs`) with mode `0600`, writes the client's files under a `0
 `just test-worker` builds this Worker and runs the suites in `test/` in miniflare against fake
 DigitalOcean, phoenixNAP, Latitude.sh and EC2 APIs and a fake ntfy topic; each test's name
 says what it covers. `test/optional-providers.bare.test.ts` runs the same Worker without
-phoenixNAP, Latitude.sh or AWS credentials.
+phoenixNAP, Latitude.sh or AWS credentials, and `test/broken-digitalocean.nodo.test.ts` runs it
+with AWS credentials and an empty DigitalOcean token.

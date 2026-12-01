@@ -81,19 +81,20 @@ pub fn aws(env: &Env) -> CloudleaseResult<Option<WorkersAws>> {
     aws::from_env(env, AWS)
 }
 
-/// Builds the provider of every class: DigitalOcean always, phoenixNAP, Latitude.sh and AWS
-/// when configured
+/// Builds the provider of every class, each from its own settings
 ///
-/// Broken optional settings, such as one secret set without the other, leave that provider
-/// unusable rather than failing, so they never stop the other providers' deletes; the sweep
-/// reports it as unlisted, and health reports it too.
-pub fn provider(env: &Env) -> CloudleaseResult<MachineProviders> {
-    Ok(Providers::new(
-        digitalocean(env)?,
+/// Broken settings, such as a missing DigitalOcean token or one AWS secret set without the
+/// other, leave that provider unusable rather than failing, so they never stop the other
+/// providers' deletes, lease alarms or sweep; the sweep reports it as unlisted, and health
+/// reports it too. DigitalOcean was always configured, so its missing token counts as broken
+/// rather than unset: it may still have droplets.
+pub fn provider(env: &Env) -> MachineProviders {
+    Providers::new(
+        optional("DigitalOcean", digitalocean(env).map(Some)),
         optional("phoenixNAP", phoenixnap(env)),
         optional("Latitude.sh", latitude(env)),
         optional("AWS", aws(env)),
-    ))
+    )
 }
 
 fn optional<P>(name: &str, settings: CloudleaseResult<Option<P>>) -> Optional<P> {

@@ -390,12 +390,12 @@ fn broken(name: &str, error: &str) -> ProviderError {
 
 /// Every provider the machines app can use, as one [`CloudProvider`]
 ///
-/// DigitalOcean is always configured. phoenixNAP, Latitude.sh and AWS are optional: without
-/// one, its creates, deletes, reads and tag searches fail with a validation error. The
-/// inventory leaves an unset provider out, and lists a broken one as unlisted, since it may
-/// still have machines.
+/// Each provider is built on its own, so one provider's broken settings never stop another's
+/// creates, deletes or sweep: without a provider, its own creates, deletes, reads and tag
+/// searches fail with a validation error. The inventory leaves an unset provider out, and
+/// lists a broken one as unlisted, since it may still have machines.
 pub struct Providers<D, P, L, A> {
-    digitalocean: D,
+    digitalocean: Optional<D>,
     phoenixnap: Optional<P>,
     latitude: Optional<L>,
     aws: Optional<A>,
@@ -410,7 +410,7 @@ where
 {
     /// Combines the configured adapters
     pub const fn new(
-        digitalocean: D,
+        digitalocean: Optional<D>,
         phoenixnap: Optional<P>,
         latitude: Optional<L>,
         aws: Optional<A>,
@@ -427,11 +427,16 @@ where
     #[must_use]
     pub const fn has(&self, provider: ProviderName) -> bool {
         match provider {
-            ProviderName::DigitalOcean => true,
+            ProviderName::DigitalOcean => matches!(self.digitalocean, Optional::Configured(_)),
             ProviderName::PhoenixNap => matches!(self.phoenixnap, Optional::Configured(_)),
             ProviderName::Latitude => matches!(self.latitude, Optional::Configured(_)),
             ProviderName::Aws => matches!(self.aws, Optional::Configured(_)),
         }
+    }
+
+    fn digitalocean(&self) -> ProviderResult<&D> {
+        self.digitalocean
+            .get("DigitalOcean", "DIGITALOCEAN_TOKEN and CLOUDLEASE_TAG_PREFIX")
     }
 
     fn aws(&self) -> ProviderResult<&A> {
@@ -602,7 +607,7 @@ where
 
     async fn create(&self, owner: &OwnerTags, spec: &MachineSpec) -> ProviderResult<ResourceId> {
         match spec {
-            MachineSpec::DigitalOcean(spec) => self.digitalocean.create(owner, spec).await,
+            MachineSpec::DigitalOcean(spec) => self.digitalocean()?.create(owner, spec).await,
             MachineSpec::PhoenixNap(placement) => self.create_server(owner, placement).await,
             MachineSpec::Latitude(LatitudeSpec::UserData(spec)) => {
                 self.latitude()?
@@ -619,7 +624,7 @@ where
 
     async fn delete(&self, kind: MachineKind, id: &ResourceId) -> ProviderResult<()> {
         match kind.into() {
-            ProviderKind::DigitalOcean(kind) => self.digitalocean.delete(kind, id).await,
+            ProviderKind::DigitalOcean(kind) => self.digitalocean()?.delete(kind, id).await,
             ProviderKind::PhoenixNap(kind) => self.phoenixnap()?.delete(kind, id).await,
             ProviderKind::Latitude(kind) => self.latitude()?.delete(kind, id).await,
             ProviderKind::Aws(kind) => self.aws()?.delete(kind, id).await,
@@ -628,7 +633,7 @@ where
 
     async fn presence(&self, kind: MachineKind, id: &ResourceId) -> ProviderResult<Presence> {
         match kind.into() {
-            ProviderKind::DigitalOcean(kind) => self.digitalocean.presence(kind, id).await,
+            ProviderKind::DigitalOcean(kind) => self.digitalocean()?.presence(kind, id).await,
             ProviderKind::PhoenixNap(kind) => self.phoenixnap()?.presence(kind, id).await,
             ProviderKind::Latitude(kind) => self.latitude()?.presence(kind, id).await,
             ProviderKind::Aws(kind) => self.aws()?.presence(kind, id).await,
@@ -643,7 +648,7 @@ where
     ) -> ProviderResult<Vec<ResourceId>> {
         match kind.into() {
             ProviderKind::DigitalOcean(kind) => {
-                self.digitalocean.find(owner, generation, kind).await
+                self.digitalocean()?.find(owner, generation, kind).await
             }
             ProviderKind::PhoenixNap(kind) => {
                 self.phoenixnap()?.find(owner, generation, kind).await
@@ -665,8 +670,12 @@ where
             unrecognized: Vec::new(),
             unlisted: Vec::new(),
         };
-        let digitalocean = self.digitalocean.inventory().await;
-        add(&mut inventory, ProviderName::DigitalOcean, digitalocean);
+        add_optional(
+            &mut inventory,
+            ProviderName::DigitalOcean,
+            &self.digitalocean,
+        )
+        .await;
         add_optional(&mut inventory, ProviderName::PhoenixNap, &self.phoenixnap).await;
         add_optional(&mut inventory, ProviderName::Latitude, &self.latitude).await;
         add_optional(&mut inventory, ProviderName::Aws, &self.aws).await;

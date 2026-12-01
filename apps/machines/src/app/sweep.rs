@@ -71,7 +71,7 @@ pub async fn run(env: &Env) {
 }
 
 async fn sweep(env: &Env) -> CloudleaseResult<SweepReport<MachineKind>> {
-    let provider = provider(env)?;
+    let provider = provider(env);
 
     run_sweep(env, &provider, &WorkersRuntime, SWEEP, now()).await
 }
