@@ -107,10 +107,10 @@ and environment, so an untrusted boot has no field for secrets. Its environment 
 the four `BootstrapEnv` variables: `CLOUDECK_BOOTSTRAP_URL` (HTTPS without credentials or
 a query, or HTTP to a loopback host for tests), the one-time `CLOUDECK_BOOTSTRAP_TOKEN`,
 `CLOUDECK_WORK_QUEUE_ID` and `CLOUDECK_WORKER_ID`. The worker fetches anything else after it
-bootstraps. Debug output redacts the token and the registry credentials, and only the
-adapter can send a rent request, so nothing bypasses `UntrustedBoot`. Two things stay the
-caller's job: the registry token must be scoped to pulls, and the command must not carry a
-secret.
+bootstraps. Debug output redacts the token, the registry credentials, the command arguments
+and the URL path, and only the adapter can send a rent request, so nothing bypasses
+`UntrustedBoot`. Two things stay the caller's job: the registry token must be scoped to
+pulls, and neither the command nor the URL path may carry a secret.
 
 The zone trait is sealed, so no other crate can add a zone. The `compile_fail` examples in
 `cloudlease_provider::trust` check that Vast.ai cannot satisfy a `Trust = Trusted` bound,

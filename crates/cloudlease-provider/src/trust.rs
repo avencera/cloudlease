@@ -431,8 +431,9 @@ fn check_mode(mode: &str) -> Result<(), TrustedBootError> {
 ///
 /// Everything here is readable by the host and by any holder of the provider account key,
 /// so it carries no secret beyond the one-time bootstrap token and pull-only registry
-/// credentials. Debug output redacts both.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// credentials. The caller must keep secrets out of the command too, which no type can
+/// check. Debug output shows only the image and the argument count.
+#[derive(Clone, Eq, PartialEq)]
 pub struct UntrustedBoot {
     /// The image the container runs
     pub image: ImageRef,
@@ -653,11 +654,28 @@ impl BootstrapEnv {
     }
 }
 
+impl fmt::Debug for UntrustedBoot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // a caller may still pass a secret as an argument, so arguments never reach logs
+        formatter
+            .debug_struct("UntrustedBoot")
+            .field("image", &self.image)
+            .field("command_args", &self.command.len())
+            .field("bootstrap", &self.bootstrap)
+            .field("registry_auth", &self.registry_auth)
+            .finish()
+    }
+}
+
 impl fmt::Debug for BootstrapEnv {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // a path segment could still hold a token, so logs get the origin only
         formatter
             .debug_struct("BootstrapEnv")
-            .field("bootstrap_url", &self.bootstrap_url.as_str())
+            .field(
+                "bootstrap_origin",
+                &self.bootstrap_url.origin().ascii_serialization(),
+            )
             .field("bootstrap_token", &"<redacted>")
             .field("queue_id", &self.queue_id)
             .field("worker_id", &self.worker_id)
@@ -862,16 +880,37 @@ mod tests {
     fn untrusted_boot_debug_redacts_the_token_and_registry_credentials() {
         let boot = UntrustedBoot {
             image: ImageRef::parse(format!("ghcr.io/acme/worker@sha256:{DIGEST}")).unwrap(),
-            command: vec!["/usr/local/bin/worker".to_owned()],
-            bootstrap: bootstrap(),
+            command: vec![
+                "/usr/local/bin/worker".to_owned(),
+                "--flag=ARG-SECRET".to_owned(),
+            ],
+            bootstrap: BootstrapEnv::new(
+                "https://queue.example.test/v1/bootstrap/PATH-SECRET",
+                "cdb_one-time-SECRET",
+                "q_gpu",
+                "w_0123",
+            )
+            .unwrap(),
             registry_auth: Some(ImageLogin::parse("bot", "ghp_PULL-SECRET", "ghcr.io").unwrap()),
         };
 
         let debug = format!("{boot:?}");
-        for secret in ["cdb_one-time-SECRET", "ghp_PULL-SECRET", "bot"] {
+        for secret in [
+            "cdb_one-time-SECRET",
+            "ghp_PULL-SECRET",
+            "bot",
+            "ARG-SECRET",
+            "PATH-SECRET",
+        ] {
             assert!(!debug.contains(secret), "{secret} leaked into {debug}");
         }
-        for shown in ["q_gpu", "w_0123", "ghcr.io", "queue.example.test"] {
+        for shown in [
+            "q_gpu",
+            "w_0123",
+            "ghcr.io",
+            "https://queue.example.test",
+            "command_args: 2",
+        ] {
             assert!(debug.contains(shown), "{shown} missing from {debug}");
         }
     }
