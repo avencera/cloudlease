@@ -81,8 +81,8 @@ AWS's own `aws:` tags too: EC2 adds `aws:ec2launchtemplate:id`,
 `aws:ec2launchtemplate:version` and `aws:ec2:fleet-id` to every instance a fleet launches,
 and no caller can set or remove an `aws:` key. A fleet cannot tag the Spot request it opens
 (both live fleets' requests on 2026-11-25 had no tags), so cleanup accepts an untagged
-one-time request as its instance's own; a request with any managed tag must carry exactly the
-instance's.
+one-time request as its instance's own and cancels it after the terminate if EC2 left it open;
+a request with any managed tag must carry exactly the instance's.
 
 A resource with the managed tag but any other tag shape is reported as unrecognized and
 left alone. The exception is a malformed `until` tag on an otherwise exact set: the sweep

@@ -872,7 +872,10 @@ impl Run {
         for (generation, kind, id) in targets {
             match provider.presence(kind, &id).await {
                 Ok(Presence::Present) => {}
-                Ok(Presence::Absent) => self.end_absent(stores, generation, &id, now).await?,
+                // checks start PRESENCE_GRACE after the create, past EC2's read delay
+                Ok(Presence::Absent | Presence::Unseen) => {
+                    self.end_absent(stores, generation, &id, now).await?;
+                }
                 Err(error) => {
                     worker::console_warn!("presence check of {id} will retry: {error}");
                 }

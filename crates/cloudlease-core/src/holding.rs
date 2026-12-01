@@ -125,7 +125,8 @@ pub enum HoldingState<K> {
 /// by then; if one still lands later, the sweep deletes it as unclaimed.
 pub const TAG_SEARCH_SETTLE: Duration = Duration::from_secs(120);
 
-/// When a tag search was sent and when its answer arrived
+/// When a tag search, or a read that found no record of an ID, was sent and when its answer
+/// arrived
 ///
 /// The provider's snapshot can be as old as `sent`, so only that time shows whether the
 /// search came after [`TAG_SEARCH_SETTLE`]; `answered` is when cleanup learned the result.
@@ -360,6 +361,25 @@ impl<K: ResourceKind> Holding<K> {
         let (reason, since, deletes) = self.releasing("confirm a deletion for")?;
 
         Ok(self.after_progress(reason, since, deletes.confirm_gone(target)?, now))
+    }
+
+    /// Removes a target whose provider had no record of its ID, once that proves absence
+    ///
+    /// Returns `None` for a read sent within [`TAG_SEARCH_SETTLE`] of the lease's end: an
+    /// eventually consistent provider may not show a resource created just before then, so
+    /// the target stays pending and the owner retries, as for an empty tag search. A
+    /// holding this releases records `read.answered`.
+    pub fn confirm_unseen(
+        &self,
+        target: &DeleteTarget<K>,
+        read: TagSearch,
+    ) -> Result<Option<Self>, HoldingError> {
+        let (_, since, _) = self.releasing("confirm a deletion for")?;
+        if read.sent < since.saturating_add(TAG_SEARCH_SETTLE) {
+            return Ok(None);
+        }
+
+        self.confirm_gone(target, read.answered).map(Some)
     }
 
     /// Replaces a tagged target with the IDs a tag search found
