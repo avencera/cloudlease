@@ -1,0 +1,12 @@
+{
+  "keys": [
+    {
+      "kty": "RSA",
+      "alg": "RS256",
+      "kid": "cloudlease-e2e-access-test-key",
+      "use": "sig",
+      "n": "4L7v89a4DVz0L60a4v8nGbJyvpdcokPPCN3XjBSsGJgbyhY-P1h4io6G93ay22jqo1QW2G4aCmmj_JoXVr2rUlqSRouENiGp3kU9-bFG_aYUKlffGuwLeq8mEAqCHYfA5V7bSKc53m162MlWOmkwvrUShgTGt7sunuvNszDHnooPYjGdXMnFQZo0EMfUfy_LkeePsnbgCkv7hO_2C6NV-5f6pD1ziIupY2qWHJ5sCDAwMhX-GoFzA-SW6toxGK1_bP0eHfXGYHVNGd99KNIOAeJSdpDNuomWr5T9QySv2msKZLHjx7FqJQCJMtywatcG1AfZqY8V7cWARs4ke7JIXQ",
+      "e": "AQAB"
+    }
+  ]
+}

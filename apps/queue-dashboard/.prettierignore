@@ -1,0 +1,8 @@
+.svelte-kit
+.wrangler
+build
+node_modules
+playwright-report
+pnpm-lock.yaml
+test-results
+worker-configuration.d.ts

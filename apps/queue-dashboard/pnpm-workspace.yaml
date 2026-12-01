@@ -1,0 +1,10 @@
+allowBuilds:
+  esbuild: true
+  workerd: true
+
+# every exemption must state why the vulnerable code path is unreachable
+auditConfig:
+  ignoreGhsas:
+    # SvelteKit remote-function `form` parsing DoS, fixed only in 3.1.1; the
+    # dashboard enables no remote functions and has no `.remote` modules
+    - GHSA-3r8g-jcqq-3p5j
