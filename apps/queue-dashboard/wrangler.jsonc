@@ -1,0 +1,13 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "cloudlease-queue-dashboard",
+  "workers_dev": false,
+  "preview_urls": false,
+  "main": ".svelte-kit/cloudflare/_worker.js",
+  "compatibility_date": "2026-08-07",
+  "compatibility_flags": ["nodejs_compat"],
+  "routes": [{ "pattern": "cd.avencera.com", "custom_domain": true }],
+  "assets": { "binding": "ASSETS", "directory": ".svelte-kit/cloudflare" },
+  "services": [{ "binding": "CLOUDLEASE_QUEUE", "service": "cloudlease-queue" }],
+  "observability": { "enabled": true }
+}
