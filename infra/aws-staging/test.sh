@@ -244,8 +244,20 @@ same() {
 	done
 }
 
-STAGE_SUMS_BLAKE3=$sums_b3 "$pull" run-1 "$out" >/dev/null
+# a b3sum that records its arguments, to check that pull never maps a file
+real_b3sum=$(command -v b3sum)
+mkdir -p "$work/b3log-bin"
+cat >"$work/b3log-bin/b3sum" <<B3LOG
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$work/b3sum.args"
+exec "$real_b3sum" "\$@"
+B3LOG
+chmod +x "$work/b3log-bin/b3sum"
+PATH=$work/b3log-bin:$PATH STAGE_SUMS_BLAKE3=$sums_b3 "$pull" run-1 "$out" >/dev/null
 same "first pull"
+[[ -s $work/b3sum.args ]] || fail "pull should hash with b3sum"
+! grep -v -- '--no-mmap' "$work/b3sum.args" >/dev/null ||
+	fail "pull should stream every hash so parallel jobs never map multi-GiB files: $(grep -v -- --no-mmap "$work/b3sum.args")"
 [[ ! -e $out/big.bin.part-0000 && ! -e $out/ASSEMBLE && ! -e $out/BLAKE3SUMS ]] ||
 	fail "only the run's files should be left in the output"
 

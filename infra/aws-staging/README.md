@@ -147,9 +147,12 @@ the run; the credentials expire on their own.
 ## Hashing with BLAKE3
 
 Every checksum is BLAKE3, computed by `b3sum`: object metadata, the `BLAKE3SUMS` manifest,
-`ASSEMBLE` and the hash `seal` prints. `b3sum` maps a file on disk and hashes it on every core,
-so a pack of hundreds of GB hashes at about disk speed rather than on the one core `sha256sum`
-uses. Only a split file's parts, streamed from their offsets, hash on one core.
+`ASSEMBLE` and the hash `seal` prints. On the machine, `stage.sh` lets `b3sum` map a file on
+disk and hash it on every core, so a pack of hundreds of GB hashes at about disk speed rather
+than on the one core `sha256sum` uses. Only a split file's parts, streamed from their offsets,
+hash on one core. `pull.sh` always streams (`b3sum --no-mmap`, one core per hash): it runs
+`STAGE_JOBS` hashes at once on a shared host, and mapping several 24 GiB parts together once
+pushed a 59 GiB host into swap. One core per hash still outruns the download.
 
 `stage.sh put` and `seal` and `pull.sh` need it; `stage.sh has`, `stage.sh watch` and
 `pull.sh sign` do not. Without it they stop before touching the bucket and say how to get it.
