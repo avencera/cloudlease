@@ -5,6 +5,7 @@
 //! and [`http::Runtime`], so the cleanup rules run under plain `cargo test`.
 //!
 //! - [`provider::CloudProvider`]: create, delete, presence, find by tags, inventory
+//! - [`trust`]: the trusted and untrusted zones, and the boot data each accepts
 //! - [`reaper::reap`]: one delete-and-confirm pass over a releasing holding
 //! - [`sweep::delete_doomed`]: deletes the resources a sweep doomed, lowest rank first
 //! - [`firewall::IngressPolicy`]: inbound access for one generation, an optional capability
@@ -26,5 +27,6 @@ pub mod provider;
 pub mod reaper;
 pub mod rest;
 pub mod sweep;
+pub mod trust;
 mod validated;
 pub mod vast;

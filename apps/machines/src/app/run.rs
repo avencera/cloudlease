@@ -17,7 +17,7 @@ use cloudlease_core::{
 };
 use cloudlease_machines::{
     alert::{Alert, Priority},
-    boot::{Boot, LeaseFile, check_fits, render_user_data},
+    boot::{LeaseFile, TrustedBoot, check_fits, render_user_data},
     config::{
         AwsClass, DigitalOceanClass, LatitudeClass, MachineClass, MachinesConfig, PhoenixNapClass,
         ProviderClass,
@@ -361,7 +361,7 @@ impl Run {
         now: UnixMillis,
     ) -> Answer {
         let loaded = client_run(stores, caller)?;
-        let boot = Boot::new(request.boot.clone())
+        let boot = TrustedBoot::new(request.boot.clone())
             .map_err(|error| ApiError::new(ErrorCode::InvalidBoot, error.to_string()))?;
 
         let existing = stores
@@ -566,7 +566,7 @@ impl Run {
         record: &MachineRecord,
         admitted: &Admitted,
         token: &LeaseToken,
-        boot: &Boot,
+        boot: &TrustedBoot,
     ) -> Result<(), CreateFailure> {
         let provider = provider(&self.env)?;
         let lease_id = record.machine_id(&run.run_id).to_string();
@@ -1045,7 +1045,7 @@ impl Run {
 struct Create<'a> {
     config: &'a MachinesConfig,
     class: &'a MachineClass,
-    boot: &'a Boot,
+    boot: &'a TrustedBoot,
 }
 
 /// Returns the run's class as configured now, if it still costs and bills what the run was
@@ -1237,7 +1237,7 @@ struct Provisioning<'a> {
     provider: &'a MachineProviders,
     record: &'a MachineRecord,
     lease: &'a LeaseFile<'a>,
-    boot: &'a Boot,
+    boot: &'a TrustedBoot,
     // whether any billed resource of the machine was created, after which a failure may have
     // something billed behind it
     created: Cell<bool>,

@@ -44,6 +44,7 @@ use crate::{
     error::{ProviderError, ProviderErrorCode, ProviderResult},
     http::{HttpTransport, Runtime},
     provider::{CloudProvider, CreateSpec, Presence},
+    trust::{Trusted, TrustedBoot},
     validated::validated,
 };
 
@@ -197,6 +198,7 @@ pub enum PnapSpec {
 
 impl CreateSpec for PnapSpec {
     type Kind = PnapKind;
+    type Boot = TrustedBoot;
 
     fn kind(&self) -> PnapKind {
         match self {
@@ -430,6 +432,7 @@ fn server_body(spec: &ServerSpec, tags: Vec<PnapTag>) -> Value {
 }
 
 impl<T: HttpTransport, R: Runtime> CloudProvider for PhoenixNap<T, R> {
+    type Trust = Trusted;
     type Kind = PnapKind;
     type Spec = PnapSpec;
 

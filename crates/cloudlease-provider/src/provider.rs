@@ -8,12 +8,15 @@ use cloudlease_core::{
     tags::{OwnerTags, ResourceKind},
 };
 
-use crate::error::ProviderResult;
+use crate::{error::ProviderResult, trust::TrustZone};
 
 /// A create request for one resource, which knows its own kind
 pub trait CreateSpec {
     /// The kind enum the spec belongs to
     type Kind: ResourceKind;
+    /// The boot data the spec is built from, which must be its provider's
+    /// [`TrustZone::Boot`]
+    type Boot;
 
     /// Returns the kind this spec creates
     fn kind(&self) -> Self::Kind;
@@ -34,11 +37,17 @@ pub enum Presence {
 /// and applies its exact tags to everything it creates, so a caller cannot create an
 /// untagged resource or label it with the wrong kind. Optional capabilities, such as
 /// firewalls, belong in extension traits rather than here.
+///
+/// Its [`TrustZone`] fixes the boot data its specs take, so a secret-bearing
+/// [`TrustedBoot`](crate::trust::TrustedBoot) can never reach an untrusted host; see
+/// [`trust`](crate::trust).
 pub trait CloudProvider {
+    /// How far this provider's machines are trusted
+    type Trust: TrustZone;
     /// The resource kinds this provider manages
     type Kind: ResourceKind;
     /// The create request for one resource
-    type Spec: CreateSpec<Kind = Self::Kind>;
+    type Spec: CreateSpec<Kind = Self::Kind, Boot = <Self::Trust as TrustZone>::Boot>;
 
     /// Creates one resource with the owner's tags and the spec's kind tag
     ///

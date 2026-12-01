@@ -53,6 +53,7 @@ use crate::{
     error::{ProviderError, ProviderResult},
     http::{HttpTransport, Runtime},
     provider::{CloudProvider, CreateSpec, Presence},
+    trust::{Trusted, TrustedBoot},
     validated::validated,
 };
 
@@ -196,6 +197,7 @@ pub enum LatSpec {
 
 impl CreateSpec for LatSpec {
     type Kind = LatKind;
+    type Boot = TrustedBoot;
 
     fn kind(&self) -> LatKind {
         match self {
@@ -494,6 +496,7 @@ fn presence(present: bool) -> Presence {
 }
 
 impl<T: HttpTransport, R: Runtime> CloudProvider for Latitude<T, R> {
+    type Trust = Trusted;
     type Kind = LatKind;
     type Spec = LatSpec;
 

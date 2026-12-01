@@ -19,6 +19,7 @@ use crate::{
     error::{ProviderError, ProviderResult},
     http::{HttpTransport, Runtime},
     provider::{CloudProvider, CreateSpec, Presence},
+    trust::{Trusted, TrustedBoot},
     validated::validated,
 };
 
@@ -119,6 +120,7 @@ pub enum DoSpec {
 
 impl CreateSpec for DoSpec {
     type Kind = DoKind;
+    type Boot = TrustedBoot;
 
     fn kind(&self) -> DoKind {
         match self {
@@ -237,6 +239,7 @@ fn resource_id(value: impl Into<String>) -> ProviderResult<ResourceId> {
 }
 
 impl<T: HttpTransport, R: Runtime> CloudProvider for DigitalOcean<T, R> {
+    type Trust = Trusted;
     type Kind = DoKind;
     type Spec = DoSpec;
 
