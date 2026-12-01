@@ -3,7 +3,8 @@
 # and checks that the version Cloudflare now serves carries that file's vars.
 #
 #   deploy.sh check <dir>             refuse a directory Wrangler would read another config from
-#   deploy.sh deploy <dir> [args...]  check, deploy with that wrangler.jsonc, then verify
+#   deploy.sh deploy <dir> [--message <text>] [--tag <tag>]
+#                                     check, deploy with that wrangler.jsonc, then verify
 #   deploy.sh verify <dir> <version>  compare a deployed version's vars with the wrangler.jsonc
 #
 # Wrangler looks for wrangler.json before wrangler.jsonc, and follows a redirect in
@@ -11,7 +12,9 @@
 # `npx json5 -c wrangler.jsonc` wrote a wrangler.json beside it and three deploys shipped a
 # stale config. This script passes the config with --config, which Wrangler reads as given,
 # and refuses a directory holding any file that could shadow it for a bare `wrangler`
-# command, such as `wrangler secret put` or `wrangler rollback`.
+# command, such as `wrangler secret put` or `wrangler rollback`. It passes Wrangler only the
+# version's message and tag, since most other deploy flags (--name, --env, --var,
+# --keep-vars, --compatibility-date, a script path) change what is deployed or where.
 #
 # Environment: WRANGLER, the Wrangler command (default `npx wrangler`). Needs bash and node.
 set -euo pipefail
@@ -44,7 +47,7 @@ vars() {
 const fs = require("node:fs");
 const path = process.argv[2];
 const text = fs.readFileSync(path, "utf8");
-// drops // and /* */ comments outside strings, the only JSONC the file uses besides JSON
+// drops // and /* */ comments and trailing commas outside strings, all JSONC adds to JSON
 let out = "", inString = false;
 for (let i = 0; i < text.length; i++) {
   const c = text[i], next = text[i + 1];
@@ -65,9 +68,24 @@ for (let i = 0; i < text.length; i++) {
     out += c;
   }
 }
+let json = "";
+inString = false;
+for (let i = 0; i < out.length; i++) {
+  const c = out[i];
+  if (inString) {
+    json += c;
+    if (c === "\\") json += out[++i] ?? "";
+    else if (c === '"') inString = false;
+  } else if (c === '"') {
+    inString = true;
+    json += c;
+  } else if (c !== "," || !/^\s*[}\]]/.test(out.slice(i + 1))) {
+    json += c;
+  }
+}
 let config;
 try {
-  config = JSON.parse(out);
+  config = JSON.parse(json);
 } catch (error) {
   console.error(`deploy.sh: ${path} does not parse: ${error.message}`);
   process.exit(1);
@@ -124,9 +142,22 @@ verify() {
 	compare "$intended" "$deployed"
 }
 
+# refuses every deploy argument but a version message and tag, so nothing on the command line
+# can pick another Worker, environment or config, or change the vars verify compares
+deploy_args() {
+	while (($# > 0)); do
+		case $1 in
+		--message=* | --tag=*) shift ;;
+		--message | --tag) (($# >= 2)) || die "$1 needs a value"; shift 2 ;;
+		*) die "deploy passes wrangler only --message and --tag, not '$1'; set everything else in wrangler.jsonc" ;;
+		esac
+	done
+}
+
 deploy() {
 	local dir=$1 output version
 	shift
+	deploy_args "$@"
 	check "$dir"
 	output=$("${wrangler[@]}" deploy --config "$dir/wrangler.jsonc" "$@" 2>&1 | tee /dev/stderr) ||
 		die "wrangler deploy failed"
@@ -139,7 +170,7 @@ deploy() {
 command -v node >/dev/null || die "needs node"
 case ${1:-} in
 check) (($# == 2)) || die "usage: deploy.sh check <dir>"; check "$2"; echo "deploy.sh: $2/wrangler.jsonc is the only config there" ;;
-deploy) (($# >= 2)) || die "usage: deploy.sh deploy <dir> [wrangler deploy args...]"; deploy "${@:2}" ;;
+deploy) (($# >= 2)) || die "usage: deploy.sh deploy <dir> [--message <text>] [--tag <tag>]"; deploy "${@:2}" ;;
 verify) (($# == 3)) || die "usage: deploy.sh verify <dir> <version>"; check "$2"; verify "$2" "$3" ;;
-*) die "usage: deploy.sh check <dir> | deploy <dir> [args...] | verify <dir> <version>" ;;
+*) die "usage: deploy.sh check <dir> | deploy <dir> [--message <text>] [--tag <tag>] | verify <dir> <version>" ;;
 esac

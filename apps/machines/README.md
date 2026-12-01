@@ -419,7 +419,7 @@ Deploy from a directory holding the Worker's `wrangler.jsonc` and `build/`, thro
 
 ```sh
 apps/machines/deploy.sh check ~/p4d-deploy    # before editing secrets or rolling back there
-apps/machines/deploy.sh deploy ~/p4d-deploy   # extra arguments go to wrangler deploy
+apps/machines/deploy.sh deploy ~/p4d-deploy --message "why"   # --message and --tag only
 apps/machines/deploy.sh verify ~/p4d-deploy <version-id>
 ```
 
@@ -429,7 +429,10 @@ Wrangler reads `wrangler.json` before `wrangler.jsonc` and follows a redirect in
 stale class list and `max_run_hours`. `deploy.sh` refuses a directory holding any of those
 files, passes `wrangler.jsonc` with `--config`, then reads the new version back with
 `wrangler versions view --json` and fails, naming each var, unless the version serves exactly
-the file's vars and compatibility date. `WRANGLER` overrides the command (`npx wrangler`).
+the file's vars and compatibility date. It passes Wrangler only `--message` and `--tag`, since
+other deploy flags (`--name`, `--env`, `--config`, `--var`, `--keep-vars`, a script path)
+change what is deployed or where; set those in the file instead. The file may use `//` and
+`/* */` comments and trailing commas. `WRANGLER` overrides the command (`npx wrangler`).
 `wrangler deploy` sets every var the file names, so deploy from a file already holding the
 caps a run needs.
 
