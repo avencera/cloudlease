@@ -46,5 +46,9 @@ test-dashboard:
 test-staging:
     infra/aws-staging/test.sh
 
+# check the machines deploy guard against a fake Wrangler
+test-deploy:
+    apps/machines/deploy-test.sh
+
 # everything CI runs
-check: fmt clippy test test-worker test-staging test-modal test-dashboard
+check: fmt clippy test test-worker test-staging test-modal test-dashboard test-deploy
