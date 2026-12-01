@@ -199,7 +199,7 @@ stage.sh seal                                  # prints the BLAKE3 hash to repor
 
 - `put` uploads a finished file (multipart, 32 parts in parallel; `STAGE_CONCURRENCY` changes
   it) with its BLAKE3 hash in the object's metadata, and skips one already staged unchanged, so a
-  replacement machine can rerun the same loop. A file over 24 GiB goes up as parts, each
+  replacement machine can rerun the same loop. A symlink stages its target. A file over 24 GiB goes up as parts, each
   read with `dd` by exact byte range. A restaged file first drops the parts (or the whole
   object) it no longer has, so a machine stopped partway never leaves a name that `has`
   accepts and `seal` rejects.
@@ -247,7 +247,8 @@ pull is finished by running it again.
 and checks their session policy, stages the run with `stage.sh` into a fake S3, pulls it with
 `pull.sh` from a local HTTP server, and checks the round trip, the BLAKE3 metadata, manifest
 and `ASSEMBLE`, the split and join, restaging, reruns over damaged files, refusal of tampered
-objects, a wrong manifest, a wrongly joined file, colliding names and an unsealed run, that
+objects, a wrong manifest, a wrongly joined file, a symlinked file, colliding names and an unsealed run, that
 the scripts refuse to hash without `b3sum`, and that the URL signature verifies with the public
-key. It needs `b3sum` and touches no AWS account. What only
+key. It runs with SIGPIPE at its default, so a range read that closes its pipe early fails
+as it would on a machine. It needs `b3sum` and touches no AWS account. What only
 a live apply can confirm is listed under the deploy runbook's staging test.
