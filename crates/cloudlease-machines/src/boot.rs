@@ -297,7 +297,8 @@ mod tests {
     use cloudlease_core::time::UnixMillis;
 
     use super::{
-        Boot, BootError, BootFile, BootPayload, LeaseFile, check_fits, quote, render_user_data,
+        Boot, BootError, BootFile, BootPayload, LeaseFile, NOFILE_DROP_IN, check_fits, quote,
+        render_user_data,
     };
     use crate::time::Timestamp;
 
@@ -367,6 +368,69 @@ mod tests {
             "{stdout}"
         );
         assert!(!stdout.contains("carried-on"));
+    }
+
+    #[test]
+    fn the_boot_script_writes_systemds_limit_and_stops_unless_systemd_reports_it() {
+        let script = render_user_data(&lease(), &Boot::new(payload()).unwrap()).unwrap();
+        let start = script.as_str().find("if command -v systemctl").unwrap();
+        let end = start + script.as_str()[start..].find("\nfi\n").unwrap() + "\nfi\n".len();
+        let work = std::env::temp_dir().join(format!("cloudlease-nofile-{}", std::process::id()));
+        let drop_in_dir = NOFILE_DROP_IN.rsplit_once('/').unwrap().0;
+        let block = script.as_str()[start..end].replace(drop_in_dir, work.to_str().unwrap());
+
+        // a fake systemctl logs its calls and reports the limit the test hands it
+        let bin = work.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let systemctl = bin.join("systemctl");
+        std::fs::write(
+            &systemctl,
+            "#!/bin/sh\necho \"$*\" >>\"$CALLS\"\n[ \"$1\" = show ] && echo \"$REPORTED\"\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &systemctl,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let run = |reported: &str| {
+            let calls = work.join(format!("calls-{reported}"));
+            let output = Command::new("sh")
+                .arg("-c")
+                .arg(format!("set -eu; {block}echo carried-on"))
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env("CALLS", &calls)
+                .env("REPORTED", reported)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let calls = std::fs::read_to_string(calls).unwrap_or_default();
+            (output.status.success(), stdout, calls)
+        };
+
+        let (ok, stdout, calls) = run("1048576");
+        assert!(ok, "{stdout}");
+        assert!(stdout.contains("carried-on"));
+        assert_eq!(
+            calls,
+            "daemon-reexec\nshow --property=DefaultLimitNOFILESoft --value\n"
+        );
+        let drop_in = work.join(NOFILE_DROP_IN.rsplit_once('/').unwrap().1);
+        assert_eq!(
+            std::fs::read_to_string(&drop_in).unwrap(),
+            "[Manager]\nDefaultLimitNOFILE=1048576\n"
+        );
+
+        // systemd still reporting its old default stops the boot before any client command
+        let (ok, stdout, _) = run("524288");
+        assert!(!ok);
+        assert!(
+            stdout.contains("systemd did not raise DefaultLimitNOFILE"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("carried-on"));
+
+        std::fs::remove_dir_all(&work).unwrap();
     }
 
     #[test]
