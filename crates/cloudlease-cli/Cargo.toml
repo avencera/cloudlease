@@ -1,0 +1,34 @@
+[package]
+name = "cloudlease-cli"
+description = "The cloudlease operator command line for queues, workers, units, pools and profiles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "cloudlease"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+cloudlease-queue.workspace = true
+directories.workspace = true
+reqwest = { workspace = true, features = ["blocking"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[target.'cfg(any(target_vendor = "apple", target_os = "linux", target_os = "redox"))'.dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

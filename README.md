@@ -13,6 +13,11 @@ existed, such as leftovers from a crashed create.
 | `cloudlease-core` | Lease, holding, tag, capacity and sweep rules. No I/O, no clock | any |
 | `cloudlease-provider` | The `CloudProvider` trait, the reaper, the sweep executor, the DigitalOcean, phoenixNAP, Latitude.sh, AWS and Vast.ai adapters, and the `IngressPolicy` firewall extension | any, given an HTTP transport |
 | `cloudlease-worker` | workers-rs glue: owner alarms, holding storage, the capacity gate, the sweep driver, and building the DigitalOcean, phoenixNAP, Latitude.sh, AWS and Vast.ai adapters from bindings | Cloudflare Workers (`worker =0.8.5`) |
+| `cloudlease-queue` | The leased-work queue: units, leases, progress, artifacts, capability handshakes, worker profiles, managed pools with optional spend caps, the external adapter contract, and the Vast.ai profile-to-`VastInstanceSpec` conversion. Work protocols v2 and v3 match CloudDeck's byte for byte | any, including `wasm32-unknown-unknown` |
+| `cloudlease-client` | Async HTTP client for workers and operators over the work protocols, including managed bootstrap | native |
+| `cloudlease-worker-runtime` | A reusable worker loop: claim, renew, heartbeat, artifacts, observations and log push. See its [README](crates/cloudlease-worker-runtime/README.md) | native |
+| `cloudlease-cli` | The `cloudlease` operator command line for queues, workers, units, pools, profiles and provider cleanup | native |
+| `cloudlease-smoke` | `cloudlease-smoke`, which drives a live queue deployment over real HTTP | native |
 
 `infra/` holds the AWS side as Terraform: `aws-machines` (the machines Worker's network, launch
 template and IAM user), `aws-operator` (permissions boundaries and the operator's IAM grants)
@@ -117,6 +122,32 @@ The zone trait is sealed, so no other crate can add a zone. The `compile_fail` e
 DigitalOcean and AWS cannot satisfy `Trust = Untrusted`, a Vast.ai spec cannot take a
 `TrustedBoot`, a provider cannot pair an untrusted zone with a trusted spec, and an
 `UntrustedBoot` has no `allowed_secrets` field.
+
+## Queue compatibility
+
+The queue crates came from CloudDeck, and existing workers and callers keep working:
+
+- Work protocols v2 and v3 (`/v1/work`, `/v1/work/handshake`, `/v1/work/bootstrap`),
+  artifact access, capability digests and mutation replay keep CloudDeck's wire bytes.
+  Golden fixtures in `crates/cloudlease-queue/fixtures` pin them.
+- Workers still read `CLOUDECK_API_BASE_URL`, `CLOUDECK_WORK_QUEUE_ID`,
+  `CLOUDECK_WORKER_ID` and `CLOUDECK_WORK_CREDENTIAL`, or `CLOUDECK_BOOTSTRAP_URL` and
+  `CLOUDECK_BOOTSTRAP_TOKEN` when managed.
+- The `cloudlease` CLI reads `CLOUDLEASE_CONFIG`, `CLOUDLEASE_PROFILE`,
+  `CLOUDLEASE_API_BASE_URL`, `CLOUDLEASE_ADMIN_TOKEN`, `CLOUDLEASE_OPERATOR_TOKEN` and
+  `CLOUDLEASE_CLEANUP_CONFIG`, and falls back to the `CLOUDECK_*` name of each when the
+  new one is unset. Its config file lives in the `cloudlease` config directory, and the
+  `cloudeck` one is read while only that exists.
+- Managed workers run a command only. The Modal private-IPv6 service workers are gone, so
+  the `egress_private_ipv6` network policy no longer parses, and a pool request or
+  inspection whose `service` or `service_endpoint` is anything but `null` or omitted is
+  refused. Requests still serialize `"service": null`, so their digests do not change.
+- A managed pool request may carry `spend_cap_cents`. It is omitted when absent, so a
+  request without one keeps its bytes and digest.
+- A Vast.ai worker profile cannot name `allowed_secrets`, since its host can read them, and
+  the queue renders it only through `WorkerProfile::vast_instance_spec` into a
+  `VastInstanceSpec` with an `UntrustedBoot`. Modal profiles keep naming Modal-side
+  secrets, never their values.
 
 ## Wiring an app
 
