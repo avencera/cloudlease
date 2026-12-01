@@ -11,8 +11,8 @@ existed, such as leftovers from a crashed create.
 | Crate | What it holds | Runtime |
 | --- | --- | --- |
 | `cloudlease-core` | Lease, holding, tag, capacity and sweep rules. No I/O, no clock | any |
-| `cloudlease-provider` | The `CloudProvider` trait, the reaper, the sweep executor, the DigitalOcean, phoenixNAP, Latitude.sh and AWS adapters, and the `IngressPolicy` firewall extension | any, given an HTTP transport |
-| `cloudlease-worker` | workers-rs glue: owner alarms, holding storage, the capacity gate, the sweep driver, and building the DigitalOcean, phoenixNAP, Latitude.sh and AWS adapters from bindings | Cloudflare Workers (`worker =0.8.5`) |
+| `cloudlease-provider` | The `CloudProvider` trait, the reaper, the sweep executor, the DigitalOcean, phoenixNAP, Latitude.sh, AWS and Vast.ai adapters, and the `IngressPolicy` firewall extension | any, given an HTTP transport |
+| `cloudlease-worker` | workers-rs glue: owner alarms, holding storage, the capacity gate, the sweep driver, and building the DigitalOcean, phoenixNAP, Latitude.sh, AWS and Vast.ai adapters from bindings | Cloudflare Workers (`worker =0.8.5`) |
 
 The app declares its own Durable Object classes and wraps the handlers in
 `cloudlease-worker`, so it keeps its own class names, bindings and settings.
@@ -79,6 +79,10 @@ and no caller can set or remove an `aws:` key. A fleet cannot tag the Spot reque
 one-time request as its instance's own; a request with any managed tag must carry exactly the
 instance's.
 
+Vast.ai has no tags, so a Vast.ai instance carries the same set as its label, joined by
+single spaces. A label whose words include `cl-managed` but are separated by anything else
+is unrecognized.
+
 A resource with the managed tag but any other tag shape is reported as unrecognized and
 left alone. The exception is a malformed `until` tag on an otherwise exact set: the sweep
 never reads it as a deadline or as the absence of one, and asks the owner instead.
@@ -96,8 +100,9 @@ never reads it as a deadline or as the absence of one, and asks the owner instea
    through `capacity::CapacityClient`.
 3. A cron trigger that calls `sweep::run_sweep` with a `SweepConfig` naming the owner
    namespace and the capacity object.
-4. A provider built with `digitalocean::from_env`, or `phoenixnap::from_env` or
-   `latitude::from_env`, which return `None` when the Worker has no settings for them.
+4. A provider built with `digitalocean::from_env`, or `phoenixnap::from_env`,
+   `latitude::from_env` or `vast::from_env`, which return `None` when the Worker has no
+   settings for them.
 
 ## Development
 
@@ -120,6 +125,9 @@ account or token; `tests/worker/test` and `apps/machines/test` hold them.
 - Some live paths. Each provider has run a live machine through the machines Worker, but
   heartbeat-lapse and hard-deadline deletes ran live only on DigitalOcean, and out-of-stock
   fall-through only on Latitude.sh. How long EC2 keeps a `ClientToken` is unconfirmed
+- Vast.ai through a Worker. The adapter's REST calls were probed live, but no machine has
+  run through the machines Worker, and `gpu_name` filtering is unprobed: the adapter sends
+  underscores as spaces, the form offers report
 - Firewalls on DigitalOcean, phoenixNAP and Latitude.sh. `firewall::IngressPolicy` has only
   the AWS shared security group implementation
 - Batch-job records and exit status. These belong to the app, which builds on holdings

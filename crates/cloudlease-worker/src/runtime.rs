@@ -105,6 +105,7 @@ const fn method(method: HttpMethod) -> Method {
     match method {
         HttpMethod::Get => Method::Get,
         HttpMethod::Post => Method::Post,
+        HttpMethod::Put => Method::Put,
         HttpMethod::Delete => Method::Delete,
     }
 }
