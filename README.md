@@ -107,7 +107,8 @@ never reads it as a deadline or as the absence of one, and asks the owner instea
 ## Development
 
 Requirements: stable Rust with the `wasm32-unknown-unknown` target, `worker-build` 0.8.5
-(`cargo install worker-build --version 0.8.5 --locked`), Node 22 and pnpm.
+(`cargo install worker-build --version 0.8.5 --locked`), Node 22 and pnpm, and `b3sum` for
+`just test-staging` (`sudo apt-get install b3sum` or `cargo install b3sum --locked`).
 
 ```sh
 just fmt          # check formatting (just fmt-write applies it)

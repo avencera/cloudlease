@@ -71,9 +71,9 @@ already staged and carry on, and deletes so a restaged file can drop parts it no
 The lifecycle rule removes everything else.
 
 A machine of the run can still overwrite that run's objects, so nothing in the bucket is
-trusted on its own: `stage.sh seal` prints the sha256 of the run's `SHA256SUMS`, the job
-reports it through its own channel (its homebased output, say), and `pull.sh` checks the
-manifest against it when `STAGE_SUMS_SHA256` is set and every file against the manifest
+trusted on its own: `stage.sh seal` prints the BLAKE3 hash of the run's `BLAKE3SUMS`, the
+job reports it through its own channel (its homebased output, say), and `pull.sh` checks the
+manifest against it when `STAGE_SUMS_BLAKE3` is set and every file against the manifest
 always.
 
 ## Limits
@@ -144,10 +144,38 @@ The file holds `STAGE_BUCKET`, `STAGE_REGION`, `STAGE_PREFIX`, `STAGE_RUN` and t
 `homebased pool create … --env-file ~/.config/cloudlease/stage-"$RUN".env`. Delete it after
 the run; the credentials expire on their own.
 
+## Hashing with BLAKE3
+
+Every checksum is BLAKE3, computed by `b3sum`: object metadata, the `BLAKE3SUMS` manifest,
+`ASSEMBLE` and the hash `seal` prints. `b3sum` maps a file on disk and hashes it on every core,
+so a pack of hundreds of GB hashes at about disk speed rather than on the one core `sha256sum`
+uses. Only a split file's parts, streamed from their offsets, hash on one core.
+
+`stage.sh put` and `seal` and `pull.sh` need it; `stage.sh has`, `stage.sh watch` and
+`pull.sh sign` do not. Without it they stop before touching the bucket and say how to get it.
+Ubuntu 22.04 and later package it in universe, which Canonical's EC2 images enable:
+
+```sh
+sudo apt-get install -y b3sum   # Ubuntu 22.04 or later
+cargo install b3sum --locked    # anywhere with a Rust toolchain
+```
+
+The formats, for any other client that stages or pulls a run (`spark-fetch pull-stage` reads
+the same ones):
+
+- every object `put` writes carries `blake3=<64 hex>` metadata, the hash of its bytes; a part
+  of a split file also carries `whole-blake3=<64 hex>` (the whole file's) and
+  `whole-parts=<N>`
+- `BLAKE3SUMS` has one `<64 hex>  <name>` line per object, sorted by name with `LC_ALL=C`,
+  `ASSEMBLE` among them when the run has split files. It is written last; its presence is the
+  seal
+- `ASSEMBLE` has one `<64 hex>  <name>  <parts>` line per split file: the joined file's hash and
+  how many `<name>.part-NNNN` objects make it
+
 ## Staging from a machine
 
 `stage.sh` needs AWS CLI v2, which Canonical's Ubuntu images do not include
-(`snap install aws-cli --classic` installs it). Ship `stage.sh` with the job and run a loop
+(`snap install aws-cli --classic` installs it), and `b3sum` (above). Ship `stage.sh` with the job and run a loop
 like this, with the env file's variables in the environment:
 
 ```sh
@@ -166,27 +194,27 @@ for shard in $(shards_to_build); do
   rm "/scratch/out/$shard"                     # only once its upload succeeded
 done
 for shard in $(shards_to_build); do stage.sh has "$shard"; done   # every shard, or fail
-stage.sh seal                                  # prints the sha256 to report
+stage.sh seal                                  # prints the BLAKE3 hash to report
 ```
 
 - `put` uploads a finished file (multipart, 32 parts in parallel; `STAGE_CONCURRENCY` changes
-  it) with its sha256 in the object's metadata, and skips one already staged unchanged, so a
+  it) with its BLAKE3 hash in the object's metadata, and skips one already staged unchanged, so a
   replacement machine can rerun the same loop. A file over 24 GiB goes up as parts, each
   read with `dd` by exact byte range. A restaged file first drops the parts (or the whole
   object) it no longer has, so a machine stopped partway never leaves a name that `has`
   accepts and `seal` rejects.
 - `has` answers whether a name is staged in full: the object, or every part of one file.
 - `seal` lists the run, checks every split file's parts are all there and from one file,
-  writes `SHA256SUMS` (and `ASSEMBLE` for split files) last, and prints the manifest's
-  sha256. Seal only once every shard is staged; `pull.sh` takes a run without `SHA256SUMS`
-  as not finished.
+  writes `BLAKE3SUMS` (and `ASSEMBLE` for split files) last, and prints the manifest's
+  BLAKE3 hash. Seal only once every shard is staged; `pull.sh` takes a run without
+  `BLAKE3SUMS` as not finished.
 - `watch` polls the instance metadata (IMDSv2) for `spot/instance-action` every 5 seconds and
   creates its flag file once EC2 posts the notice. In the two minutes left, let the upload in
   flight finish, start no new shard, and wait rather than exit: homebased reruns a job on a
   replacement machine (`--job-retries`) only when its machine is lost, and takes a job that
   exits, even with an error, as finished. The replacement skips every shard already staged.
 
-Names are `/`-separated segments of letters, digits, `.`, `_` and `-`; `SHA256SUMS`, `ASSEMBLE`
+Names are `/`-separated segments of letters, digits, `.`, `_` and `-`; `BLAKE3SUMS`, `ASSEMBLE`
 and names ending in `.part-NNNN` are reserved. A run's objects live under
 `staging/<run>/<name>`.
 
@@ -195,16 +223,17 @@ and names ending in `.part-NNNN` are reserved. A run's objects live under
 ```sh
 export STAGE_DOMAIN=d111111abcdef8.cloudfront.net STAGE_KEY_PAIR_ID=K2JCJMDEHXQW5F
 export STAGE_PRIVATE_KEY=~/.config/cloudlease/staging-signer.key
-export STAGE_SUMS_SHA256=<what stage.sh seal printed>
+export STAGE_SUMS_BLAKE3=<what stage.sh seal printed>
 
 infra/aws-staging/pull.sh "$RUN" /data/pmc-pack
 ```
 
 It signs one custom policy covering `https://<domain>/staging/<run>/*` for 6 hours
-(`STAGE_URL_HOURS`) with SHA-256, fetches `SHA256SUMS`, refuses names that would leave the
+(`STAGE_URL_HOURS`) with SHA-256 (CloudFront's signature algorithm), fetches `BLAKE3SUMS`, refuses names that would leave the
 output directory or nest inside one another, downloads 8 objects at a time (`STAGE_JOBS`)
-into `<out-dir>/.pull`, resuming partial ones, moves each into place only once its sha256
-matches, then joins split files and checks them whole. It follows no symlink inside the
+into `<out-dir>/.pull`, resuming partial ones, moves each into place only once its BLAKE3
+hash matches, then joins split files and checks them whole. It needs `b3sum` (above) as well
+as `curl` and `openssl`. It follows no symlink inside the
 output directory. A rerun checks every file already in the output against the manifest and
 replaces any that does not match once its new copy checks out, so a failed or interrupted
 pull is finished by running it again.
@@ -216,7 +245,9 @@ pull is finished by running it again.
 
 `infra/aws-staging/test.sh` (`just test-staging`) mints a run's credentials against a fake STS
 and checks their session policy, stages the run with `stage.sh` into a fake S3, pulls it with
-`pull.sh` from a local HTTP server, and checks the round trip, the split and join, restaging,
-reruns over damaged files, refusal of tampered objects, colliding names and an unsealed run,
-and that the URL signature verifies with the public key. It touches no AWS account. What only
+`pull.sh` from a local HTTP server, and checks the round trip, the BLAKE3 metadata, manifest
+and `ASSEMBLE`, the split and join, restaging, reruns over damaged files, refusal of tampered
+objects, a wrong manifest, a wrongly joined file, colliding names and an unsealed run, that
+the scripts refuse to hash without `b3sum`, and that the URL signature verifies with the public
+key. It needs `b3sum` and touches no AWS account. What only
 a live apply can confirm is listed under the deploy runbook's staging test.
