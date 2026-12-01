@@ -1,5 +1,5 @@
 //! The cloud provider boundary for cloudlease, the cleanup that drives it, and the
-//! DigitalOcean, phoenixNAP, Latitude.sh and AWS adapters
+//! DigitalOcean, phoenixNAP, Latitude.sh, AWS and Vast.ai adapters
 //!
 //! Nothing here depends on a Worker runtime: clients take an injected [`http::HttpTransport`]
 //! and [`http::Runtime`], so the cleanup rules run under plain `cargo test`.
@@ -12,6 +12,7 @@
 //! - [`phoenixnap`]: Bare Metal Cloud servers over the phoenixNAP BMC v1 API
 //! - [`latitude`]: bare metal servers and their user data over the Latitude.sh API
 //! - [`aws`]: EC2 Spot instances over the EC2 Query API, and security group ingress
+//! - [`vast`]: rented GPU instances over the Vast.ai REST API, tagged by label
 //! - [`rest`]: retry, backoff and URL rules the REST clients share
 
 pub mod aws;
@@ -26,3 +27,4 @@ pub mod reaper;
 pub mod rest;
 pub mod sweep;
 mod validated;
+pub mod vast;

@@ -1,6 +1,6 @@
 [package]
 name = "cloudlease-provider"
-description = "Cloud provider boundary, delete-and-confirm cleanup and the DigitalOcean, phoenixNAP and AWS adapters for cloudlease"
+description = "Cloud provider boundary, delete-and-confirm cleanup and the DigitalOcean, phoenixNAP, Latitude.sh, AWS and Vast.ai adapters for cloudlease"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
