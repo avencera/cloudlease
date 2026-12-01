@@ -32,6 +32,7 @@ use cloudlease_provider::{
     latitude::{self, LatKind, LatSpec},
     phoenixnap::{Location, PnapKind, PnapSpec, ServerSpec},
     provider::{CloudProvider, CreateSpec, Presence},
+    trust::{Trusted, TrustedBoot},
 };
 use serde::{Deserialize, Serialize};
 
@@ -297,6 +298,7 @@ pub enum MachineSpec {
 
 impl CreateSpec for MachineSpec {
     type Kind = MachineKind;
+    type Boot = TrustedBoot;
 
     fn kind(&self) -> MachineKind {
         match self {
@@ -353,7 +355,10 @@ fn broken(name: &str, error: &str) -> ProviderError {
     )
 }
 
-/// Every provider the machines app can use, as one [`CloudProvider`]
+/// Every provider the machines app can use, as one [`Trusted`] [`CloudProvider`]
+///
+/// Each adapter must itself be trusted, so a machine's boot data never reaches a host
+/// outside a controlled account.
 ///
 /// DigitalOcean is always configured. phoenixNAP, Latitude.sh and AWS are optional: without
 /// one, its creates, deletes, reads and tag searches fail with a validation error. The
@@ -368,10 +373,10 @@ pub struct Providers<D, P, L, A> {
 
 impl<D, P, L, A> Providers<D, P, L, A>
 where
-    D: CloudProvider<Kind = DoKind, Spec = DoSpec>,
-    P: CloudProvider<Kind = PnapKind, Spec = PnapSpec>,
-    L: CloudProvider<Kind = LatKind, Spec = LatSpec>,
-    A: CloudProvider<Kind = AwsKind, Spec = RegionalSpec>,
+    D: CloudProvider<Trust = Trusted, Kind = DoKind, Spec = DoSpec>,
+    P: CloudProvider<Trust = Trusted, Kind = PnapKind, Spec = PnapSpec>,
+    L: CloudProvider<Trust = Trusted, Kind = LatKind, Spec = LatSpec>,
+    A: CloudProvider<Trust = Trusted, Kind = AwsKind, Spec = RegionalSpec>,
 {
     /// Combines the configured adapters
     pub const fn new(
@@ -557,11 +562,12 @@ fn add<K: Into<MachineKind>>(
 
 impl<D, P, L, A> CloudProvider for Providers<D, P, L, A>
 where
-    D: CloudProvider<Kind = DoKind, Spec = DoSpec>,
-    P: CloudProvider<Kind = PnapKind, Spec = PnapSpec>,
-    L: CloudProvider<Kind = LatKind, Spec = LatSpec>,
-    A: CloudProvider<Kind = AwsKind, Spec = RegionalSpec>,
+    D: CloudProvider<Trust = Trusted, Kind = DoKind, Spec = DoSpec>,
+    P: CloudProvider<Trust = Trusted, Kind = PnapKind, Spec = PnapSpec>,
+    L: CloudProvider<Trust = Trusted, Kind = LatKind, Spec = LatSpec>,
+    A: CloudProvider<Trust = Trusted, Kind = AwsKind, Spec = RegionalSpec>,
 {
+    type Trust = Trusted;
     type Kind = MachineKind;
     type Spec = MachineSpec;
 

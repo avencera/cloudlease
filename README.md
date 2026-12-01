@@ -92,6 +92,28 @@ A resource with the managed tag but any other tag shape is reported as unrecogni
 left alone. The exception is a malformed `until` tag on an otherwise exact set: the sweep
 never reads it as a deadline or as the absence of one, and asks the owner instead.
 
+## Trust zones
+
+Every `CloudProvider` names a `TrustZone`, and its create spec must take that zone's boot
+data, so the compiler refuses a mismatch:
+
+| Zone | Providers | Boot data |
+| --- | --- | --- |
+| `Trusted` | DigitalOcean, phoenixNAP, Latitude.sh, AWS, and the machines app's `Providers` | `TrustedBoot`: files to write and commands to run as root, read only by the cloud account and the machine |
+| `Untrusted` | Vast.ai | `UntrustedBoot`: a digest-pinned `ImageRef`, its command, an optional pull-only `ImageLogin`, and a `BootstrapEnv` |
+
+A Vast.ai host and every holder of the account key can read an instance's image, command
+and environment, so an untrusted boot has no field for secrets. Its environment is exactly
+the four `BootstrapEnv` variables: `CLOUDECK_BOOTSTRAP_URL` (HTTPS, or HTTP to a loopback
+host for tests), the one-time `CLOUDECK_BOOTSTRAP_TOKEN`, `CLOUDECK_WORK_QUEUE_ID` and
+`CLOUDECK_WORKER_ID`. The worker fetches anything else after it bootstraps. Debug output
+redacts the token and the registry credentials.
+
+The zone trait is sealed, so no other crate can add a zone. The `compile_fail` examples in
+`cloudlease_provider::trust` check that Vast.ai cannot satisfy a `Trust = Trusted` bound,
+DigitalOcean and AWS cannot satisfy `Trust = Untrusted`, a Vast.ai spec cannot take a
+`TrustedBoot`, and an `UntrustedBoot` has no `allowed_secrets` field.
+
 ## Wiring an app
 
 1. An owner Durable Object per owner ID. It stores holdings in a `HoldingStore`, calls

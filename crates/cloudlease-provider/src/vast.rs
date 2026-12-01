@@ -23,7 +23,7 @@
 pub mod client;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     num::{NonZeroU8, NonZeroU16, NonZeroU32},
 };
 
@@ -39,9 +39,11 @@ use crate::{
     error::{ProviderError, ProviderErrorCode, ProviderResult},
     http::{HttpTransport, Runtime},
     provider::{CloudProvider, CreateSpec, Presence},
+    trust::Untrusted,
     validated::validated,
 };
 
+pub use crate::trust::{BootstrapEnv, ImageLogin, ImageRef, UntrustedBoot};
 pub use client::{
     ClientOptions, OfferId, Rented, V1_PAGE_LIMIT, VastApiKey, VastClient, VastStatus, WireInstance,
 };
@@ -183,127 +185,6 @@ impl OfferCandidates {
     }
 }
 
-/// A container image pinned by digest, `{repository}@sha256:{64 lowercase hex}`
-///
-/// A tag, alone or next to the digest, is refused, so the image an instance runs cannot move.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ImageRef(String);
-
-impl ImageRef {
-    /// Parses a digest-pinned reference, such as `ghcr.io/acme/worker@sha256:…`
-    pub fn parse(value: impl Into<String>) -> ProviderResult<Self> {
-        let value = value.into();
-        if !valid_image_ref(&value) {
-            return Err(ProviderError::validation(
-                "an image must be a lowercase repository pinned as @sha256: with 64 hex digits",
-            ));
-        }
-
-        Ok(Self(value))
-    }
-
-    /// Returns the reference
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-fn valid_image_ref(value: &str) -> bool {
-    let Some((repository, digest)) = value.split_once("@sha256:") else {
-        return false;
-    };
-    let digest_ok = digest.len() == 64
-        && digest
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-    let segments: Vec<&str> = repository.split('/').collect();
-    let segments_ok = segments.iter().enumerate().all(|(index, segment)| {
-        let allowed = |character: char| {
-            character.is_ascii_lowercase()
-                || character.is_ascii_digit()
-                || matches!(character, '.' | '-' | '_')
-                // a port belongs to the registry host, never to the last segment, where it
-                // would be a tag
-                || (character == ':' && index == 0 && segments.len() > 1)
-        };
-        !segment.is_empty() && segment.chars().all(allowed)
-    });
-
-    digest_ok && repository.len() <= 255 && segments_ok
-}
-
-/// Pull-only registry credentials, sent as Vast.ai's `-u USER -p PASS REGISTRY` string
-///
-/// Vast.ai splits that string into arguments, so the user and password must be printable
-/// ASCII without spaces, quotes, backslashes or `$`. Never appears in debug output.
-#[derive(Clone, Eq, PartialEq)]
-pub struct ImageLogin {
-    username: String,
-    password: String,
-    registry: String,
-}
-
-impl ImageLogin {
-    /// Validates credentials for one registry host, such as `ghcr.io`
-    pub fn parse(
-        username: impl Into<String>,
-        password: impl Into<String>,
-        registry: impl Into<String>,
-    ) -> ProviderResult<Self> {
-        let (username, password, registry) = (username.into(), password.into(), registry.into());
-        if !argv_safe(&username) || !argv_safe(&password) {
-            return Err(ProviderError::validation(
-                "registry credentials must be 1 to 512 printable ASCII characters without \
-                 quotes, backslashes or $",
-            ));
-        }
-        let registry_ok = !registry.is_empty()
-            && registry.len() <= 253
-            && registry.chars().all(|character| {
-                character.is_ascii_lowercase()
-                    || character.is_ascii_digit()
-                    || matches!(character, '.' | '-' | ':')
-            });
-        if !registry_ok {
-            return Err(ProviderError::validation(
-                "a registry must be a lowercase host, optionally with a port",
-            ));
-        }
-
-        Ok(Self {
-            username,
-            password,
-            registry,
-        })
-    }
-
-    fn render(&self) -> String {
-        format!(
-            "-u {} -p {} {}",
-            self.username, self.password, self.registry
-        )
-    }
-}
-
-fn argv_safe(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 512
-        && value.chars().all(|character| {
-            character.is_ascii_graphic() && !matches!(character, '\'' | '"' | '`' | '\\' | '$')
-        })
-}
-
-impl std::fmt::Debug for ImageLogin {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ImageLogin")
-            .field("registry", &self.registry)
-            .field("credentials", &"<redacted>")
-            .finish()
-    }
-}
-
 /// Which offers a create may rent
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OfferFilter {
@@ -333,33 +214,14 @@ pub struct OfferFilter {
 
 /// An instance to rent
 ///
-/// Vast.ai returns `env` as `extra_env` to any holder of the account key, and to the host,
-/// so only a one-time bootstrap token belongs there, never a long-lived secret.
-#[derive(Clone, Eq, PartialEq)]
+/// Vast.ai returns the container environment as `extra_env` to any holder of the account
+/// key, and the host sees it too, so the instance boots with an [`UntrustedBoot`] only.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VastInstanceSpec {
     /// Which offers to rent
     pub offer_filter: OfferFilter,
-    /// The image the instance runs
-    pub image: ImageRef,
-    /// Credentials for a private registry
-    pub image_login: Option<ImageLogin>,
-    /// The container command and its arguments
-    pub args: Vec<String>,
-    /// Container environment variables
-    pub env: BTreeMap<String, String>,
-}
-
-impl std::fmt::Debug for VastInstanceSpec {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("VastInstanceSpec")
-            .field("offer_filter", &self.offer_filter)
-            .field("image", &self.image)
-            .field("image_login", &self.image_login)
-            .field("args", &self.args)
-            .field("env", &self.env.keys().collect::<Vec<_>>())
-            .finish()
-    }
+    /// The image, command, registry login and bootstrap environment
+    pub boot: UntrustedBoot,
 }
 
 /// A Vast.ai create request
@@ -371,6 +233,7 @@ pub enum VastSpec {
 
 impl CreateSpec for VastSpec {
     type Kind = VastKind;
+    type Boot = UntrustedBoot;
 
     fn kind(&self) -> VastKind {
         match self {
@@ -608,15 +471,23 @@ fn offer_search_body(filter: &OfferFilter) -> Value {
 fn instance_body(spec: &VastInstanceSpec, label: String) -> Value {
     let mut body = Map::new();
     body.insert("client_id".to_owned(), json!("me"));
-    body.insert("image".to_owned(), json!(spec.image.as_str()));
-    if let Some(login) = &spec.image_login {
+    let boot = &spec.boot;
+    body.insert("image".to_owned(), json!(boot.image.as_str()));
+    if let Some(login) = &boot.registry_auth {
         body.insert("image_login".to_owned(), json!(login.render()));
     }
     body.insert("disk".to_owned(), json!(spec.offer_filter.disk_gb.get()));
     body.insert("label".to_owned(), json!(label));
     body.insert("runtype".to_owned(), json!("args"));
-    body.insert("args".to_owned(), json!(spec.args));
-    body.insert("env".to_owned(), json!(spec.env));
+    body.insert("args".to_owned(), json!(boot.command));
+    // the bootstrap variables are the whole environment, so nothing else can reach the host
+    let env: Map<String, Value> = boot
+        .bootstrap
+        .vars()
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), json!(value)))
+        .collect();
+    body.insert("env".to_owned(), Value::Object(env));
     // a host that cannot start the instance now cancels the rent instead of queueing it
     body.insert("cancel_unavail".to_owned(), json!(true));
     body.insert("target_state".to_owned(), json!("running"));
@@ -636,6 +507,7 @@ fn instance_id(id: &ResourceId) -> ProviderResult<u64> {
 }
 
 impl<T: HttpTransport, R: Runtime> CloudProvider for Vast<T, R> {
+    type Trust = Untrusted;
     type Kind = VastKind;
     type Spec = VastSpec;
 
@@ -706,9 +578,7 @@ impl<T: HttpTransport, R: Runtime> CloudProvider for Vast<T, R> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CudaVersion, ImageLogin, ImageRef, OfferCandidates, ReliabilityPercent};
-
-    const DIGEST: &str = "c64c1ba0d6d3e1ee1d5b4bf4f2a0b0b5a5d3c5e43c1e6b0f2b3d5b6a7c8d3b5e";
+    use super::{CudaVersion, OfferCandidates, ReliabilityPercent};
 
     #[test]
     fn cuda_versions_parse_to_the_decimal_vast_reports() {
@@ -720,58 +590,6 @@ mod tests {
             assert!(CudaVersion::parse(invalid).is_err(), "{invalid}");
         }
         assert!(CudaVersion::new(12, 10).is_err());
-    }
-
-    #[test]
-    fn images_must_be_pinned_by_digest_without_a_tag() {
-        for valid in [
-            format!("docker.io/library/alpine@sha256:{DIGEST}"),
-            format!("ghcr.io/acme/worker@sha256:{DIGEST}"),
-            format!("registry.local:5000/acme/worker@sha256:{DIGEST}"),
-        ] {
-            assert_eq!(ImageRef::parse(valid.clone()).unwrap().as_str(), valid);
-        }
-
-        for invalid in [
-            "alpine:3.20".to_owned(),
-            "ghcr.io/acme/worker".to_owned(),
-            format!("ghcr.io/acme/worker:latest@sha256:{DIGEST}"),
-            format!("alpine:3.20@sha256:{DIGEST}"),
-            format!("ghcr.io/acme/worker@sha256:{}", DIGEST.to_uppercase()),
-            format!("ghcr.io/acme/worker@sha256:{}", &DIGEST[1..]),
-            format!("ghcr.io/Acme/worker@sha256:{DIGEST}"),
-            format!("ghcr.io//worker@sha256:{DIGEST}"),
-            format!("@sha256:{DIGEST}"),
-        ] {
-            assert!(ImageRef::parse(invalid.clone()).is_err(), "{invalid}");
-        }
-    }
-
-    #[test]
-    fn image_logins_render_argv_safe_and_never_debug_their_secrets() {
-        let login = ImageLogin::parse("bot", "ghp_s3cr3t-Token", "ghcr.io").unwrap();
-
-        assert_eq!(login.render(), "-u bot -p ghp_s3cr3t-Token ghcr.io");
-        let debug = format!("{login:?}");
-        assert!(
-            !debug.contains("ghp_s3cr3t") && !debug.contains("bot"),
-            "{debug}"
-        );
-
-        for (user, password) in [
-            ("bot", "has space"),
-            ("bot", "quo'te"),
-            ("bot", "dollar$"),
-            ("bot", "back\\slash"),
-            ("", "password"),
-            ("bot", "tick`"),
-        ] {
-            assert!(
-                ImageLogin::parse(user, password, "ghcr.io").is_err(),
-                "{password}"
-            );
-        }
-        assert!(ImageLogin::parse("bot", "password", "GHCR.io").is_err());
     }
 
     #[test]

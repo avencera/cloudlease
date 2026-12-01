@@ -14,6 +14,7 @@ use cloudlease_provider::{
     },
     error::ProviderResult,
     provider::{CloudProvider, Presence},
+    trust::Trusted,
 };
 use worker::Env;
 
@@ -68,6 +69,7 @@ impl WorkersAws {
 }
 
 impl CloudProvider for WorkersAws {
+    type Trust = Trusted;
     type Kind = AwsKind;
     type Spec = RegionalSpec;
 
