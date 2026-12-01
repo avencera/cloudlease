@@ -48,6 +48,10 @@ A lease is `provisioning` until its droplet or server exists or it first renews,
 resource gone: the droplet, the server, or the instance. Its `release` says why
 (`requested`, `idle`, `done`, `heartbeat_lapsed`, `hard_deadline`, `run_released`,
 `spend_cap`, `create_failed`, `interrupted`) and who (`client`, `machine`, `cloudlease`).
+Its `out_of_stock` is `true` when the provider refused the create for lack of capacity in
+every place the class names (every phoenixNAP location, Latitude.sh site or AWS pool): the
+reason is still `create_failed`, so a client counting failed creates counts it, but nothing
+was created or billed and the machine's hourly-cap permit went back at once.
 `interrupted` means the provider took the machine back while its lease was live, such as an
 AWS Spot interruption. A run is `open` until its deadline or release, `releasing` while
 any machine is not yet released, then `released`.
@@ -556,13 +560,23 @@ not yet measured on each provider), well inside AWS's and DigitalOcean's 8 minut
 phoenixNAP it adds to a boot that already takes about 13 of its 20 minutes. A boot that asks
 for nothing renders exactly as before, and a stored request without `prepare` serializes
 without it, so a Worker rolled back to a build without `prepare` still reads it. Both helpers
-add about 4.5 KiB of user data, leaving more than 9 KiB of EC2's 16 KiB to the client.
+add about 4.5 KiB of user data; with the lease, the AWS report and the open-file limit, they
+leave more than 8 KiB of EC2's 16 KiB to the client.
 
 An AWS machine also writes `/etc/cloudlease/machine.json` (mode `0644`) from instance
 metadata, since its class names requirements and EC2 picks the pool: `provider` (`aws`),
 `instance_id`, `instance_type`, `availability_zone` and `architecture` (`x86_64` or
 `arm64`). When the metadata service does not answer, it logs that and boots without the
 file.
+
+Right after the lease, before preparation and the client's files and commands, it raises the
+open-file limit to 1,048,576, soft and hard: with `ulimit -n` for its own commands, and with `DefaultLimitNOFILE` in
+`/etc/systemd/system.conf.d/cloudlease-nofile.conf` and `systemctl daemon-reexec` for every
+service started after, such as the client's daemon. Ubuntu otherwise starts a service with a
+soft limit of 1024, which a pack build opening thousands of shards ran into on 2026-12-01. It
+checks both limits took effect and stops if not, so such a machine never renews and takes no
+work; its lease lapses at the end of the boot grace. A unit that sets its own `LimitNOFILE`
+keeps it. Not yet run on a live machine.
 
 ## Tests
 
