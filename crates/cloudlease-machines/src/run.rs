@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     config::Heartbeat,
     ids::{AppName, ClassName, Hostname, MachineId, RequestId, RunId, RunName},
-    money::{BilledLife, Billing, MicroUsd, Spend},
+    money::{BilledLife, Billing, MicroUsd, Spend, TEARDOWN_RESERVE},
     provider::{MachineKind, ProviderName},
     time::Timestamp,
     token::TokenHash,
@@ -414,6 +414,69 @@ pub fn admit(
     Ok(())
 }
 
+/// Refuses a create whose machine could not boot and then work for `min_runtime` before its
+/// run stops it, so no capacity is bought for work that cannot finish
+///
+/// The machine needs the run's boot grace plus `min_runtime` before its lease's hard
+/// deadline: the run's deadline, or `max_lifetime` from now. The run must also be able to pay
+/// for that window and the machine's [`TEARDOWN_RESERVE`] on top of what it has committed,
+/// with every live machine billed for the same window, so its spend cap does not stop the
+/// machine first. Both only shrink as the run goes on, so a refusal holds for every later
+/// create of the same need.
+pub fn check_runtime(
+    run: &RunRecord,
+    machines: &[MachineEntry<'_>],
+    max_lifetime: Duration,
+    min_runtime: Duration,
+    now: UnixMillis,
+) -> Result<(), ApiError> {
+    let boot_grace = run.heartbeat.boot_grace();
+    let window = boot_grace.saturating_add(min_runtime);
+    let hard_deadline = run.deadline_at.min(now.saturating_add(max_lifetime));
+    if now.saturating_add(window) > hard_deadline {
+        let left = hard_deadline.as_millis().saturating_sub(now.as_millis()) / 60_000;
+        return Err(ApiError::new(
+            ErrorCode::RunEnded,
+            format!(
+                "a machine needs {} minutes to boot and {} to work, but its lease could last \
+                 only {left} more minutes",
+                boot_grace.as_secs() / 60,
+                min_runtime.as_secs().div_ceil(60),
+            ),
+        ));
+    }
+
+    let until = now.saturating_add(window);
+    let live = machines
+        .iter()
+        .filter_map(MachineEntry::billed_life)
+        .filter(|life| life.gone_at.is_none())
+        .count();
+    let each_live = run.billing.billed(run.price_per_hour, now, until);
+    let new = run.billing.billed(
+        run.price_per_hour,
+        now,
+        until.saturating_add(TEARDOWN_RESERVE),
+    );
+    let projected = (0..live).fold(
+        committed(run, machines, now).saturating_add(new),
+        |total, _| total.saturating_add(each_live),
+    );
+    if projected > run.spend_cap {
+        return Err(ApiError::new(
+            ErrorCode::SpendCapReached,
+            format!(
+                "the run's {} cap cannot pay for {live} live machines and a new one to boot, \
+                 work {} minutes and be torn down: that would bring it to {projected}",
+                run.spend_cap,
+                min_runtime.as_secs().div_ceil(60),
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
 /// Decides whether a pending create may start its lease at `now`, after the gate answered
 ///
 /// The run may have ended or spent more meanwhile, and a resumed request was never checked
@@ -756,7 +819,7 @@ mod tests {
 
     use super::{
         Admission, Admitted, LeaseEnd, MachineEntry, MachineRecord, RunEnd, RunRecord, admit,
-        confirm, end_lease, lease_view, presence_wake, run_spend, run_state,
+        check_runtime, confirm, end_lease, lease_view, presence_wake, run_spend, run_state,
     };
     use crate::{
         boot::{BootPayload, Prepare},
@@ -815,6 +878,7 @@ mod tests {
                 files: Vec::new(),
                 run: vec![vec!["true".to_owned()]],
             },
+            min_runtime_secs: None,
         }
     }
 
@@ -852,6 +916,47 @@ mod tests {
             ..record
         };
         (record, admitted, holding)
+    }
+
+    #[test]
+    fn a_machine_that_cannot_boot_and_work_before_the_run_stops_it_is_refused() {
+        // a cent a second: booting 8 minutes, working 1 and a 5 minute teardown cost $8.40
+        let run = RunRecord {
+            spend_cap: MicroUsd::parse_dollars("13").unwrap(),
+            ..run()
+        };
+        let lifetime = Duration::from_secs(12 * 3600);
+        let minute = Duration::from_secs(60);
+        let check = |machines: &[MachineEntry<'_>], need: Duration, now: u64| {
+            check_runtime(&run, machines, lifetime, need, at(now)).map_err(|error| error.code)
+        };
+
+        assert_eq!(check(&[], minute, 0), Ok(()));
+        // the run's deadline at 600 minutes leaves 10, short of 8 to boot and 5 to work
+        assert_eq!(
+            check(&[], 5 * minute, 590 * MINUTE),
+            Err(ErrorCode::RunEnded)
+        );
+        assert_eq!(check(&[], 2 * minute, 590 * MINUTE), Ok(()));
+        // the class's own lifetime bounds the lease too
+        assert_eq!(
+            check_runtime(&run, &[], 10 * minute, 5 * minute, at(0)).map_err(|e| e.code),
+            Err(ErrorCode::RunEnded)
+        );
+
+        // a live machine bills $5.40 for the same 9 minutes on top of its $0.60 minimum, so
+        // the $13 cap cannot also carry the new machine's $8.40
+        let (record, _, holding) = admitted_machine(1, at(0));
+        let live = entries(&[(&record, Some(&holding))]);
+        assert_eq!(check(&live, minute, 0), Err(ErrorCode::SpendCapReached));
+        let roomy = RunRecord {
+            spend_cap: MicroUsd::parse_dollars("15").unwrap(),
+            ..run.clone()
+        };
+        assert_eq!(
+            check_runtime(&roomy, &live, lifetime, minute, at(0)).map(drop),
+            Ok(())
+        );
     }
 
     #[test]

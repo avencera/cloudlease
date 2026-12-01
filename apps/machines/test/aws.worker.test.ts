@@ -326,6 +326,25 @@ describe("AWS Spot machines in miniflare", () => {
     expect(ec2.launches()).toHaveLength(2);
   });
 
+  it("refuses a machine its run cannot keep for its minimum runtime, before buying it", async () => {
+    // a 2 hour run whose 2 cent cap holds about 40 minutes of a $0.03 instance
+    const run = await spotRun({ spend_cap_cents: 2 });
+    const create = (hostname: string, minutes: number) =>
+      call("POST", `/v1/runs/${run.run_id}/machines`, CLIENT, { ...machineBody(hostname), min_runtime_secs: minutes * 60 });
+
+    // 8 minutes to boot and 2 hours to work outlast the run's deadline
+    await expectError(await create("hb-spot-short-1", 120), 409, "run_ended");
+    // 8 to boot, 30 to work and 5 to tear down cost 2.15 cents
+    await expectError(await create("hb-spot-short-2", 30), 429, "spend_cap_reached");
+    expect(ec2.launches()).toEqual([]);
+    expect(await permits()).toEqual([]);
+
+    // 20 minutes of work fit both
+    const fits = await create("hb-spot-short-3", 20);
+    expect(fits.status).toBe(201);
+    expect(ec2.launches()).toHaveLength(1);
+  });
+
   it("refuses boot data that fits a droplet but not EC2's 16 KiB of user data", async () => {
     const run = await spotRun();
     // about 17 KB of script, which a DigitalOcean class takes

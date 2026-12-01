@@ -252,6 +252,13 @@ impl Billing {
     }
 }
 
+/// How long a released machine may keep billing until its provider confirms it gone
+///
+/// A create with a minimum runtime reserves this on top of it, so the run can pay for the
+/// machine's teardown as well as its work. phoenixNAP took 4m16s from release to `gone_at`
+/// in the live test of 2026-11-24.
+pub const TEARDOWN_RESERVE: Duration = Duration::from_secs(5 * 60);
+
 /// How long before its paid time ends an idle machine asks for its release
 ///
 /// The run's spend counts a machine until its resources are confirmed gone, so the margin
