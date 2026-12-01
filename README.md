@@ -99,8 +99,8 @@ AWS's own `aws:` tags too: EC2 adds `aws:ec2launchtemplate:id`,
 `aws:ec2launchtemplate:version` and `aws:ec2:fleet-id` to every instance a fleet launches,
 and no caller can set or remove an `aws:` key. A fleet cannot tag the Spot request it opens
 (both live fleets' requests on 2026-11-25 had no tags), so cleanup accepts an untagged
-one-time request as its instance's own; a request with any managed tag must carry exactly the
-instance's.
+one-time request as its instance's own and cancels it after the terminate if EC2 left it open;
+a request with any managed tag must carry exactly the instance's.
 
 Vast.ai has no tags, so a Vast.ai instance carries the same set as its label, joined by
 single spaces. A label whose words include `cl-managed` but are separated by anything else
@@ -245,7 +245,11 @@ lists from a snapshot taken any time during the call, deletes slowly, reclaims s
 refuses creates for stock, and goes through seeded spells of degraded service and outage.
 Gate and owner calls fail or lose their answers, and owner objects are reset mid-handler.
 Deletes and reads by ID reach only the endpoint of the kind they name, so cleanup that
-mixes up kinds leaves the resource running.
+mixes up kinds leaves the resource running. With `DST_FAULTS=id-read-lag`, deletes and reads
+by ID also miss a new resource for up to 20 seconds, as EC2's may answer
+`InvalidInstanceID.NotFound` right after a launch; cleanup must wait out
+`TAG_SEARCH_SETTLE` after the lease's end before such a read counts as absence, and
+`just test` runs the fixed seeds with it on as well.
 
 After every step the run checks that the gate stays within its limit with one permit per
 generation, that no permit an owner holds is counted for or held by another owner, that every
@@ -281,14 +285,6 @@ Add a seed that once failed to
   the AWS shared security group implementation
 - Batch-job records and exit status. These belong to the app, which builds on holdings
   and the sweep report
-- EC2's eventual consistency in the seconds after a launch. If a lease ends within those
-  seconds, the instance's describe can answer `InvalidInstanceID.NotFound`, which cleanup
-  reads as already gone: it releases the holding and its permit without terminating. The
-  first sweep (every five minutes) that hears from the run deletes the instance as
-  unclaimed and sends an orphan alert; a sweep whose run does not answer keeps it, and the
-  instance's hard deadline bounds the wait. A fresh lease ending that fast needs a release
-  within seconds of the create's answer. The simulation reproduces it with by-ID reads that
-  lag: `DST_FAULTS=id-read-lag DST_SEED=247` with the replay command above
 - The machines run object itself in the simulation. It calls Durable Object storage and
   alarms directly, so the simulation runs a model of its admission and permit return
   instead; `Storage` and `Alarm` traits under `apps/machines/src/app/run.rs` would let it

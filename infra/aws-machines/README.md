@@ -73,7 +73,10 @@ instance, and an AWS FIS interruption of it ran end to end.
     `CreateTags` of the instance, its Spot request and its root volume only as part of that
     launch
 - **cleanup:** `TerminateInstances` and `CancelSpotInstanceRequests` only on resources tagged
-  `clm-managed=true` and `clm-kind=instance`
+  `clm-managed=true` and `clm-kind=instance`, plus `CancelSpotInstanceRequests` on Spot
+  requests with no `clm-managed` tag, since a fleet cannot tag the one-time request it opens.
+  A cancel never terminates an instance; at worst it stops an untagged persistent request of
+  another app in the region from relaunching
 
 IAM has no condition keys for the Spot request type, interruption behavior or max price. The
 adapter always sends a one-time request that terminates on interruption, with the class's max
@@ -135,9 +138,13 @@ An instant fleet needs no `AWSServiceRoleForEC2Fleet` (EC2 Fleet prerequisites g
 account has none.
 
 A fleet cannot tag the Spot request it opens, and on 2026-11-25 both live fleets' requests
-carried no tags, so the adapter accepts an untagged one-time request as its instance's own and
-never cancels it (the cleanup policy would refuse a cancel of an untagged request): it closes
-with its instance. `CreateFleet` keeps a `ClientToken` for an unconfirmed time; the adapter
+carried no tags, so the adapter accepts an untagged one-time request as its instance's own.
+On 2026-12-01 two such requests stayed `active`/`fulfilled` after their instances
+terminated, so cleanup now cancels a one-time request that is still open, after the
+terminate, reading it from the instance (or the request EC2 lists for it) on every pass until
+it is terminal. The `CancelUntaggedSpotRequests` statement allows that cancel; without it
+EC2 refuses, and the adapter leaves the request, which costs nothing and launches nothing,
+rather than hold up the instance's cleanup. `CreateFleet` keeps a `ClientToken` for an unconfirmed time; the adapter
 never replays a launch whose answer was lost, and finds its instance by tags instead.
 
 An instant fleet has no fleet-count quota, and is deleted
@@ -146,7 +153,7 @@ up.
 
 As for rembuild's policy, AWS does not evaluate the Spot-request resource when a caller omits its
 tag specification, so IAM cannot make an untagged Spot request impossible. The instance itself
-must still pass every condition above, and a one-time request closes with its instance.
+must still pass every condition above, and cleanup cancels a one-time request left open.
 
 ## Large scratch
 

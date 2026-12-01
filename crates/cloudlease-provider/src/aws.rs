@@ -472,20 +472,54 @@ impl<C: Ec2> Aws<C> {
             }
         };
 
-        // a persistent request outlives its instance and would launch a replacement; a
-        // one-time request closes with it, and a fleet's is untagged, so the policy would
-        // refuse its cancel
-        if let Some(request) = self.spot_request(&instance, &tags).await?
-            && request.request_type != AwsSpotInstanceRequestType::OneTime
-            && request.state.may_launch()
-        {
+        // the request is the one the instance names, or the one EC2 lists for it, and
+        // `spot_request` checked its tags, so cancelling it touches nothing else
+        let open_request = self
+            .spot_request(&instance, &tags)
+            .await?
+            .filter(|request| request.state.may_launch());
+        let (persistent, one_time) = match open_request {
+            Some(request) if request.request_type == AwsSpotInstanceRequestType::OneTime => {
+                (None, Some(request))
+            }
+            request => (request, None),
+        };
+        // a persistent request outlives its instance and would launch a replacement, so it
+        // is cancelled before the terminate
+        if let Some(request) = persistent {
             ignore_not_found(self.ec2.cancel_spot_instance_request(request.id).await)?;
         }
-        if instance.state().is_absent() {
-            return Ok(());
+        if !instance.state().is_absent() {
+            ignore_not_found(self.ec2.terminate_instance(id.as_str().to_owned()).await)?;
+        }
+        if let Some(request) = one_time {
+            self.cancel_one_time(request).await?;
         }
 
-        ignore_not_found(self.ec2.terminate_instance(id.as_str().to_owned()).await)
+        Ok(())
+    }
+
+    /// Cancels a one-time request left open by its terminated instance
+    ///
+    /// EC2 launches nothing more from a one-time request, but it was seen to leave a fleet's
+    /// `active`/`fulfilled` after the instance terminated (2026-12-01), so cleanup cancels it
+    /// after the terminate, where a failure can no longer keep the instance running. A
+    /// fleet cannot tag the request, so a policy that allows only tagged cancels refuses
+    /// this one; that refusal leaves a request that costs nothing and launches nothing, so
+    /// it never holds up the instance's cleanup. Any other failure retries the delete, and
+    /// each pass reads the request again until its state is terminal.
+    async fn cancel_one_time(&self, request: AwsSpotInstanceRequest) -> ProviderResult<()> {
+        match self.ec2.cancel_spot_instance_request(request.id).await {
+            Err(error)
+                if matches!(
+                    error.code,
+                    ProviderErrorCode::NotFound | ProviderErrorCode::PermissionDenied
+                ) =>
+            {
+                Ok(())
+            }
+            result => result,
+        }
     }
 
     // one token per launch: a repeat with other pools is refused by EC2 as a parameter
@@ -530,7 +564,9 @@ impl<C: Ec2> CloudProvider for Aws<C> {
         match self.ec2.describe_instance(id.as_str().to_owned()).await {
             Ok(instance) if instance.state().is_absent() => Ok(Presence::Absent),
             Ok(_) => Ok(Presence::Present),
-            Err(error) if error.code == ProviderErrorCode::NotFound => Ok(Presence::Absent),
+            // EC2 shows a terminated instance for about an hour, so not found is either a
+            // launch its reads do not show yet or one terminated long ago
+            Err(error) if error.code == ProviderErrorCode::NotFound => Ok(Presence::Unseen),
             Err(error) => Err(error),
         }
     }
@@ -639,18 +675,26 @@ impl<C: Ec2> CloudProvider for AwsRegions<'_, C> {
     }
 
     async fn presence(&self, kind: AwsKind, id: &ResourceId) -> ProviderResult<Presence> {
+        // every other region has no record of the instance, so only a region that shows it
+        // terminated proves it gone before the settle time
         let mut first_error = None;
+        let mut seen_absent = false;
         for aws in self.regions.values() {
             match aws.presence(kind, id).await {
                 Ok(Presence::Present) => return Ok(Presence::Present),
-                Ok(Presence::Absent) => {}
+                Ok(Presence::Absent) => seen_absent = true,
+                Ok(Presence::Unseen) => {}
                 Err(error) => {
                     first_error.get_or_insert(error);
                 }
             }
         }
 
-        first_error.map_or(Ok(Presence::Absent), Err)
+        match first_error {
+            Some(error) => Err(error),
+            None if seen_absent => Ok(Presence::Absent),
+            None => Ok(Presence::Unseen),
+        }
     }
 
     async fn find(

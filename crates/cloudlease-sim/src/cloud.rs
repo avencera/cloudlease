@@ -8,7 +8,8 @@
 //! - `NoCapacity` is only returned by a create that did nothing
 //! - `find` and `inventory` see a resource only after a visibility delay of at most
 //!   [`MAX_LIST_LAG`], and answer from a snapshot taken any time while the call was in flight
-//! - reads and deletes by ID are consistent, unless [`Faults::id_read_lag`](crate::Faults::id_read_lag) is on
+//! - reads and deletes by ID are consistent, unless [`Faults::id_read_lag`](crate::Faults::id_read_lag) is on;
+//!   a lagging read answers [`Presence::Unseen`], never [`Presence::Absent`]
 //! - a delete may lose its response after acting, and a deleted resource disappears later
 //! - a Spot-like reclaim removes a running server at any time
 
@@ -296,13 +297,11 @@ impl CloudProvider for SimCloud {
                 let now = world.now;
                 // an ID read as the wrong kind is not found there, as a real endpoint answers
                 match world.cloud.resources.get(&id) {
-                    Some(resource)
-                        if resource.tags.kind == kind
-                            && resource.readable_at <= now
-                            && resource.is_live(now) =>
-                    {
-                        Ok(Presence::Present)
-                    }
+                    Some(resource) if resource.tags.kind != kind => Ok(Presence::Absent),
+                    // a lagging read has no record of the ID yet, as EC2 answers
+                    // `InvalidInstanceID.NotFound` right after a launch
+                    Some(resource) if resource.readable_at > now => Ok(Presence::Unseen),
+                    Some(resource) if resource.is_live(now) => Ok(Presence::Present),
                     _ => Ok(Presence::Absent),
                 }
             },

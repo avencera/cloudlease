@@ -203,7 +203,9 @@ where
         }
 
         match provider.presence(kind, &resource.id).await {
-            Ok(Presence::Absent) => return DeleteOutcome::Gone,
+            // the sweep listed it, so a read with no record of it is not a create too new to
+            // see
+            Ok(Presence::Absent | Presence::Unseen) => return DeleteOutcome::Gone,
             Ok(Presence::Present) => {}
             Err(error) => {
                 return DeleteOutcome::Failed {

@@ -222,26 +222,22 @@ fn seed_sweep() {
     );
 }
 
-/// Reads by ID that miss a new resource, as EC2's may for seconds after a launch, let a
-/// cleanup that starts right after a create take "not found" as proof the server is gone
+/// Reads by ID that miss a new resource, as EC2's may for seconds after a launch, no longer
+/// let a cleanup that starts right after a create take "not found" as proof the server is gone
 ///
-/// This is a known gap outside the provider contract the core relies on, so it is pinned
-/// here rather than fixed: the holding is released and its permit returned while the server
-/// runs, until the sweep finds it unclaimed. A fix that makes the core wait out the read lag
-/// should flip this test to expect a pass.
+/// Seed 247 once released a running server's holding and returned its permit this way. The
+/// reaper now waits out [`TAG_SEARCH_SETTLE`] after the lease's end before an unseen read
+/// counts as absence, as it does for an empty tag search.
+///
+/// [`TAG_SEARCH_SETTLE`]: cloudlease_core::holding::TAG_SEARCH_SETTLE
 #[test]
-fn a_lagging_read_by_id_releases_a_running_server() {
+fn a_lagging_read_by_id_waits_out_the_settle_before_releasing() {
     let config = Config {
         faults: Faults { id_read_lag: true },
         ..Config::default()
     };
 
-    let failure = run(247, &config).expect_err("seed 247 hits the read lag");
-    assert!(
-        failure.message.starts_with("Server ")
-            && failure
-                .message
-                .contains("still exists, but run1/4 was released"),
-        "{failure}"
-    );
+    for seed in (0..FIXED_SEEDS).chain([247]) {
+        check(seed, &config);
+    }
 }

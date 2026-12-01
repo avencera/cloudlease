@@ -622,6 +622,28 @@ data "aws_iam_policy_document" "cleanup" {
       values   = ["instance"]
     }
   }
+
+  # a fleet cannot tag the one-time request it opens, and EC2 left two such requests
+  # active/fulfilled after their instances terminated (2026-12-01). A cancel never terminates
+  # an instance, and the Worker cancels only the request its own managed instance names
+  statement {
+    sid       = "CancelUntaggedSpotRequests"
+    effect    = "Allow"
+    actions   = ["ec2:CancelSpotInstanceRequests"]
+    resources = [local.spot_request_arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "ec2:Region"
+      values   = [var.aws_region]
+    }
+
+    condition {
+      test     = "Null"
+      variable = "ec2:ResourceTag/${local.prefix}-managed"
+      values   = ["true"]
+    }
+  }
 }
 
 locals {
