@@ -14,6 +14,8 @@ pub enum HttpMethod {
     Get,
     /// Create
     Post,
+    /// Replace or create at a known path, such as renting a Vast.ai offer
+    Put,
     /// Delete
     Delete,
 }
@@ -25,6 +27,7 @@ impl HttpMethod {
         match self {
             Self::Get => "GET",
             Self::Post => "POST",
+            Self::Put => "PUT",
             Self::Delete => "DELETE",
         }
     }

@@ -10,6 +10,7 @@
 //! - [`phoenixnap`]: builds the phoenixNAP adapter from Worker bindings, when it has them
 //! - [`latitude`]: builds the Latitude.sh adapter from Worker bindings, when it has them
 //! - [`aws`]: builds the AWS EC2 adapter, one client per region, when it has keys
+//! - [`vast`]: builds the Vast.ai adapter from Worker bindings, when it has a key
 //!
 //! Durable Object classes are declared by the app, which wraps the handlers here, so each
 //! app keeps its own class names, bindings and settings.
@@ -26,3 +27,4 @@ pub mod phoenixnap;
 pub mod runtime;
 pub mod store;
 pub mod sweep;
+pub mod vast;
