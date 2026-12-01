@@ -67,9 +67,11 @@ sign() {
 		"$key_pair_id"
 }
 
-# b3sum maps a file and hashes it on every core
+# streams the file instead of mapping it: STAGE_JOBS hashes of 24 GiB parts each mapped whole
+# pushed a 59 GiB pull host into swap. b3sum hashes streamed input on one core, which still
+# outruns the download, so memory stays flat however many hashes run at once
 hash_of() {
-	b3sum --no-names "$1"
+	b3sum --no-mmap --no-names "$1"
 }
 
 # makes a file's directories one level at a time and refuses a symlink on the way or as the
