@@ -389,10 +389,10 @@ def test_secrets_bind_by_modal_name_and_only_bootstrap_is_inline() -> None:
     assert bindings.secrets[:2] == [("named", "hf-token"), ("named", "wandb")]
     assert fake.inline == [
         {
-            "CLOUDLEASE_BOOTSTRAP_URL": "https://queue.example/v1/bootstrap",
-            "CLOUDLEASE_BOOTSTRAP_TOKEN": "signed-token",
-            "CLOUDLEASE_WORK_QUEUE_ID": "queue-1",
-            "CLOUDLEASE_WORKER_ID": "worker-1",
+            "CLOUDECK_BOOTSTRAP_URL": "https://queue.example/v1/bootstrap",
+            "CLOUDECK_BOOTSTRAP_TOKEN": "signed-token",
+            "CLOUDECK_WORK_QUEUE_ID": "queue-1",
+            "CLOUDECK_WORKER_ID": "worker-1",
         }
     ]
     assert len(bindings.secrets) == 3
