@@ -29,6 +29,16 @@ pub enum Presence {
     Present,
     /// The provider reports the resource does not exist
     Absent,
+    /// The provider has no record of the ID at all
+    ///
+    /// An eventually consistent provider such as EC2 answers this way both for a resource
+    /// created moments ago that its reads do not show yet and for one gone long ago, so it
+    /// proves absence only once [`TAG_SEARCH_SETTLE`] has passed since the lease ended,
+    /// the same rule an empty tag search follows. A provider whose reads see every resource
+    /// it has returned an ID for answers [`Presence::Absent`] instead.
+    ///
+    /// [`TAG_SEARCH_SETTLE`]: cloudlease_core::holding::TAG_SEARCH_SETTLE
+    Unseen,
 }
 
 /// The operations cloudlease needs from a cloud provider

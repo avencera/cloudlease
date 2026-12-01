@@ -270,8 +270,16 @@ address from its subnet, the template's security group and an encrypted gp3 root
 network interface deleted with it. The instance, its root volume and the fleet carry the
 key-value tags `{prefix}-managed=true`, `-owner`, `-gen`, `-kind=instance`, `-until` and
 `Name` (the hostname). A fleet cannot tag the Spot request it opens, so cleanup accepts an
-untagged one-time request as the instance's own and never cancels it: it closes with the
-instance.
+untagged one-time request as the instance's own. EC2 can leave that request
+`active`/`fulfilled` after the instance terminates, so cleanup cancels it after the terminate;
+a cancel the IAM policy refuses never holds up the cleanup (see
+[`infra/aws-machines`](../../infra/aws-machines/README.md)).
+
+EC2's reads lag its writes, so an instance it just launched can read as not found. Cleanup
+counts not found as gone only once the tag search's two minute settle time has passed since
+the lease ended, as for an empty tag search; until then it retries, so the machine's permit is
+never returned while its instance may still be launching. A terminated instance stays
+readable for about an hour, so a normal release confirms it gone at once.
 
 A launch offers every pool of the class each time, including one that just took a machine
 of the run back: EC2's allocation already steers away from pools short of Spot capacity, and a

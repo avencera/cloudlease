@@ -534,7 +534,8 @@ impl App {
         for (generation, id) in targets {
             match self.cloud.presence(SimKind::Server, &id).await {
                 Ok(Presence::Present) => {}
-                Ok(Presence::Absent) => self.end_absent(generation, &id).await,
+                // checks start PRESENCE_GRACE after the create, past a read's lag
+                Ok(Presence::Absent | Presence::Unseen) => self.end_absent(generation, &id).await,
                 Err(error) => self.log(format!("{generation}: presence read failed: {error}")),
             }
         }

@@ -33,7 +33,8 @@ pub struct Reaped<K> {
 /// last resource was confirmed gone and spend is counted up to then: a time from before slow
 /// delete and confirm calls would undercount it. It is also read before each tag search,
 /// since only the time the search was sent shows whether its snapshot came after the
-/// settle time.
+/// settle time, and before each presence read, since a provider with no record of an ID
+/// proves its absence only after that same settle time.
 pub async fn reap<P: CloudProvider>(
     provider: &P,
     holding: &Holding<P::Kind>,
@@ -95,8 +96,16 @@ async fn step<P: CloudProvider>(
         }
         DeleteTarget::Known { kind, id } => {
             provider.delete(*kind, id).await?;
+            let sent = clock();
             match provider.presence(*kind, id).await? {
                 Presence::Absent => Ok(Some(holding.confirm_gone(target, clock()))),
+                Presence::Unseen => {
+                    let read = TagSearch {
+                        sent,
+                        answered: clock(),
+                    };
+                    Ok(holding.confirm_unseen(target, read).transpose())
+                }
                 Presence::Present => Ok(None),
             }
         }

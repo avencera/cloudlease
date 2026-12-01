@@ -6,11 +6,16 @@ use std::{
     future::Future,
     num::{NonZeroU16, NonZeroU32},
     task::{Context, Poll, Waker},
+    time::Duration,
 };
 
 use cloudlease_core::{
-    ids::{Generation, OwnerId, ResourceId, TagPrefix},
+    alarm::Backoff,
+    holding::{Holding, HoldingState, ReleaseReason, TAG_SEARCH_SETTLE},
+    ids::{Generation, LeaseId, OwnerId, ResourceId, TagPrefix},
+    lease::{Lease, LeasePolicy},
     tags::{OwnerTags, TagMatch, TagScheme, UnrecognizedReason},
+    time::UnixMillis,
 };
 use cloudlease_provider::{
     aws::{
@@ -28,6 +33,7 @@ use cloudlease_provider::{
     firewall::{IngressPolicy, SourceCidr},
     http::LocalFuture,
     provider::{CloudProvider, Presence},
+    reaper::reap,
 };
 
 const GROUP: &str = "sg-01234567";
@@ -66,6 +72,8 @@ struct State {
     fleet_requests: Vec<CreateFleetRequest>,
     // forced failures for the next describe of an instance
     describe_failures: VecDeque<ProviderError>,
+    // a forced failure for every Spot request cancel, as a policy that refuses it would send
+    cancel_failure: Option<ProviderError>,
     group: Option<AwsSecurityGroup>,
     // a rule another writer adds just before the next authorize lands
     racing_rule: Option<AwsSecurityGroupIngress>,
@@ -261,6 +269,9 @@ impl Ec2 for FakeEc2 {
         let mut fake = self.0.borrow_mut();
         fake.calls
             .push(Call::Cancel(spot_instance_request_id.clone()));
+        if let Some(error) = fake.cancel_failure.clone() {
+            return ready(Err(error));
+        }
         if let Some(request) = fake.spot_requests.get_mut(&spot_instance_request_id) {
             request.state = AwsSpotInstanceRequestState::Cancelled;
         }
@@ -791,17 +802,25 @@ fn deleting_a_fleet_instance_accepts_its_untagged_one_time_spot_request() {
 
     block_on(aws.delete_owned(&owner, &id)).unwrap();
 
-    // a one-time request closes with its instance, so only the terminate is sent
+    // EC2 may leave a fleet's one-time request active after its instance terminates, so it
+    // is cancelled, after the terminate, where a failed cancel cannot keep the instance up
+    let request_id = format!("sir-{}", id.as_str());
+    let calls = aws.ec2().calls();
     assert_eq!(
-        aws.ec2().calls().last(),
-        Some(&Call::Terminate(id.as_str().to_owned()))
+        calls[calls.len() - 2..],
+        [
+            Call::Terminate(id.as_str().to_owned()),
+            Call::Cancel(request_id.clone())
+        ]
     );
-    assert!(
-        !aws.ec2()
-            .calls()
-            .iter()
-            .any(|call| matches!(call, Call::Cancel(_)))
+    assert_eq!(
+        aws.ec2().0.borrow().spot_requests[&request_id].state,
+        AwsSpotInstanceRequestState::Cancelled
     );
+    // a cancelled request is terminal, so deleting again sends nothing
+    let sent = aws.ec2().calls().len();
+    block_on(aws.delete_owned(&owner, &id)).unwrap();
+    assert_eq!(aws.ec2().calls().len(), sent);
 
     // a request that carries another owner's tags is still refused
     let other = id.as_str().to_owned();
@@ -872,6 +891,129 @@ fn inventory_classifies_and_never_deletes_an_old_scheme_instance() {
 }
 
 #[test]
+fn a_refused_one_time_cancel_never_holds_up_the_terminate() {
+    let ec2 = FakeEc2::default();
+    let aws = Aws::new(ec2, scheme());
+    let owner = owner("prj_1", 1);
+    let id = block_on(aws.create(&owner, &spec(&["c7a.2xlarge"]))).unwrap();
+    let request_id = format!("sir-{}", id.as_str());
+
+    // a policy that allows only tagged cancels refuses the fleet's untagged request
+    aws.ec2().0.borrow_mut().cancel_failure = Some(ProviderError::new(
+        ProviderErrorCode::PermissionDenied,
+        false,
+        "UnauthorizedOperation",
+    ));
+    block_on(aws.delete_owned(&owner, &id)).unwrap();
+    assert_eq!(
+        block_on(aws.presence(AwsKind::Instance, &id)).unwrap(),
+        Presence::Absent
+    );
+    assert_eq!(
+        aws.ec2().calls()[1..],
+        [
+            Call::Terminate(id.as_str().to_owned()),
+            Call::Cancel(request_id.clone())
+        ]
+    );
+
+    // any other failure retries the delete, which cancels once EC2 answers
+    aws.ec2().0.borrow_mut().cancel_failure =
+        Some(ProviderError::new(ProviderErrorCode::Network, true, "down"));
+    let error = block_on(aws.delete_owned(&owner, &id)).unwrap_err();
+    assert_eq!(error.code, ProviderErrorCode::Network);
+    aws.ec2().0.borrow_mut().cancel_failure = None;
+    block_on(aws.delete_owned(&owner, &id)).unwrap();
+    assert_eq!(
+        aws.ec2().0.borrow().spot_requests[&request_id].state,
+        AwsSpotInstanceRequestState::Cancelled
+    );
+    // the instance was terminated once; later passes only retry the cancel
+    let terminates = aws
+        .ec2()
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, Call::Terminate(_)))
+        .count();
+    assert_eq!(terminates, 1);
+}
+
+#[test]
+fn a_launch_ec2_does_not_show_yet_keeps_its_holding_until_the_settle_time() {
+    let ec2 = FakeEc2::default();
+    let aws = Aws::new(ec2, scheme());
+    let owner = owner("prj_1", 1);
+    let instance = block_on(aws.create(&owner, &spec(&["c7a.2xlarge"]))).unwrap();
+    // EC2's reads lag its writes: the instance it just launched is not found yet
+    let launched = aws
+        .ec2()
+        .0
+        .borrow_mut()
+        .instances
+        .remove(instance.as_str())
+        .unwrap();
+
+    let at = |millis: u64| UnixMillis::new(millis).unwrap();
+    let policy = LeasePolicy::new(Duration::from_secs(120), Duration::from_secs(3_600)).unwrap();
+    let lease = Lease::start(LeaseId::parse("lease_1").unwrap(), &policy, at(0), None).unwrap();
+    let releasing = Holding::leased(owner.owner.clone(), owner.generation, lease)
+        .request(AwsKind::Instance, at(0))
+        .unwrap()
+        .record_created(AwsKind::Instance, instance.clone(), at(0))
+        .unwrap()
+        .revoke(at(1_000));
+
+    // within the settle time, not found proves nothing, so the holding and its permit stay
+    let early = block_on(reap(&aws, &releasing, || at(2_000), &Backoff::default())).unwrap();
+    assert!(matches!(
+        early.holding.state(),
+        HoldingState::Releasing { retry: Some(_), .. }
+    ));
+
+    // once EC2 shows it, the retry terminates it
+    aws.ec2()
+        .0
+        .borrow_mut()
+        .instances
+        .insert(instance.as_str().to_owned(), launched);
+    let shown = block_on(reap(
+        &aws,
+        &early.holding,
+        || at(30_000),
+        &Backoff::default(),
+    ))
+    .unwrap();
+    assert_eq!(
+        shown.holding.state(),
+        &HoldingState::Released {
+            reason: ReleaseReason::Revoked,
+            at: at(30_000),
+        }
+    );
+    assert!(
+        aws.ec2()
+            .calls()
+            .contains(&Call::Terminate(instance.as_str().to_owned()))
+    );
+
+    // an instance still not found once the settle time has passed is gone
+    let missing = id("i-never-shown");
+    let unseen = Holding::leased(
+        owner.owner.clone(),
+        owner.generation,
+        Lease::start(LeaseId::parse("lease_2").unwrap(), &policy, at(0), None).unwrap(),
+    )
+    .request(AwsKind::Instance, at(0))
+    .unwrap()
+    .record_created(AwsKind::Instance, missing, at(0))
+    .unwrap()
+    .revoke(at(1_000));
+    let settled = 1_000 + u64::try_from(TAG_SEARCH_SETTLE.as_millis()).unwrap();
+    let late = block_on(reap(&aws, &unseen, || at(settled), &Backoff::default())).unwrap();
+    assert!(late.holding.is_released());
+}
+
+#[test]
 fn delete_cancels_the_spot_request_before_terminating() {
     let ec2 = FakeEc2::default();
     let current = owner("prj_1", 1);
@@ -920,7 +1062,7 @@ fn delete_owned_refuses_another_generation() {
 }
 
 #[test]
-fn presence_reads_terminated_and_missing_as_absent_and_keeps_errors() {
+fn presence_reads_terminated_as_absent_missing_as_unseen_and_keeps_errors() {
     let ec2 = FakeEc2::default();
     let current = owner("prj_1", 1);
     ec2.add_instance(
@@ -947,7 +1089,9 @@ fn presence_reads_terminated_and_missing_as_absent_and_keeps_errors() {
     assert_eq!(presence("i-stopping").unwrap(), Presence::Present);
     assert_eq!(presence("i-stopped").unwrap(), Presence::Present);
     assert_eq!(presence("i-gone").unwrap(), Presence::Absent);
-    assert_eq!(presence("i-missing").unwrap(), Presence::Absent);
+    // EC2 shows a terminated instance for an hour, so not found may be a launch too new for
+    // its reads
+    assert_eq!(presence("i-missing").unwrap(), Presence::Unseen);
 
     aws.ec2()
         .0
@@ -1044,6 +1188,11 @@ fn a_region_set_merges_and_routes_without_reading_errors_as_absence() {
     assert_eq!(
         block_on(regions.presence(AwsKind::Instance, &id("i-east"))).unwrap(),
         Presence::Present
+    );
+    // no region has a record of it, so only the settle time proves it gone
+    assert_eq!(
+        block_on(regions.presence(AwsKind::Instance, &id("i-missing"))).unwrap(),
+        Presence::Unseen
     );
 
     // a region that fails is never read as absence
