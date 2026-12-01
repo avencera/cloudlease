@@ -1,5 +1,6 @@
 {
-  // the machines Worker; deploy it with ~/code/private-workbench/ops/cloudlease/machines-deploy.md
+  // the machines Worker; deploy it with apps/machines/deploy.sh, as
+  // ~/code/private-workbench/ops/cloudlease/machines-deploy.md describes
   "name": "cloudlease-machines",
   "main": "build/index.js",
   "compatibility_date": "2026-08-06",

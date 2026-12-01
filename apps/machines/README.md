@@ -407,10 +407,32 @@ checks both limits took effect and stops if not, so such a machine never renews 
 work; its lease lapses at the end of the boot grace. A unit that sets its own `LimitNOFILE`
 keeps it. Not yet run on a live machine.
 
+## Deploy
+
+Deploy from a directory holding the Worker's `wrangler.jsonc` and `build/`, through
+`deploy.sh`:
+
+```sh
+apps/machines/deploy.sh check ~/p4d-deploy    # before editing secrets or rolling back there
+apps/machines/deploy.sh deploy ~/p4d-deploy   # extra arguments go to wrangler deploy
+apps/machines/deploy.sh verify ~/p4d-deploy <version-id>
+```
+
+Wrangler reads `wrangler.json` before `wrangler.jsonc` and follows a redirect in
+`.wrangler/deploy/config.json`, so a stray file silently replaces the config: on 2026-12-01
+`npx json5 -c wrangler.jsonc` wrote a `wrangler.json` beside it, and three deploys shipped a
+stale class list and `max_run_hours`. `deploy.sh` refuses a directory holding any of those
+files, passes `wrangler.jsonc` with `--config`, then reads the new version back with
+`wrangler versions view --json` and fails, naming each var, unless the version serves exactly
+the file's vars and compatibility date. `WRANGLER` overrides the command (`npx wrangler`).
+`wrangler deploy` sets every var the file names, so deploy from a file already holding the
+caps a run needs.
+
 ## Tests
 
 `just test-worker` builds this Worker and runs the suites in `test/` in miniflare against fake
 DigitalOcean, phoenixNAP, Latitude.sh and EC2 APIs and a fake ntfy topic; each test's name
 says what it covers. `test/optional-providers.bare.test.ts` runs the same Worker without
 phoenixNAP, Latitude.sh or AWS credentials, and `test/broken-digitalocean.nodo.test.ts` runs it
-with AWS credentials and an empty DigitalOcean token.
+with AWS credentials and an empty DigitalOcean token. `deploy-test.sh` (`just test-deploy`)
+runs `deploy.sh` against a fake Wrangler.
