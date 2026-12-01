@@ -55,9 +55,11 @@ resource gone: the droplet, the server, or the instance. Its `release` says why
 (`requested`, `idle`, `done`, `heartbeat_lapsed`, `hard_deadline`, `run_released`,
 `spend_cap`, `create_failed`, `interrupted`) and who (`client`, `machine`, `cloudlease`).
 Its `out_of_stock` is `true` when the provider refused the create for lack of capacity in
-every place the class names (every phoenixNAP location, Latitude.sh site or AWS pool): the
-reason is still `create_failed`, so a client counting failed creates counts it, but nothing
-was created or billed and the machine's hourly-cap permit went back at once.
+every place the class names (every phoenixNAP location, Latitude.sh site or AWS pool): nothing
+was created or billed, and the machine's hourly-cap permit is due back at once (the run's
+alarm retries a return that failed). The reason is still `create_failed`, so a client counting
+failed creates counts it, unless the lease had already ended for another reason when the
+refusal came, such as `run_released` for a run released during the create.
 `interrupted` means the provider took the machine back while its lease was live, such as an
 AWS Spot interruption. A run is `open` until its deadline or release, `releasing` while
 any machine is not yet released, then `released`.

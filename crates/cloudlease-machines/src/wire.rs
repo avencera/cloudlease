@@ -180,8 +180,11 @@ pub struct ReleaseView {
     /// When
     pub at: Timestamp,
     /// Whether the provider refused the create for lack of capacity in every place the
-    /// class names, so nothing was created or billed and its hourly-cap permit went back at
-    /// once; the reason is then `create_failed`
+    /// class names, so nothing was created or billed and its hourly-cap permit is due back
+    /// at once (the run's alarm retries a return that failed)
+    ///
+    /// The reason is `create_failed`, or the reason the lease had already ended with when
+    /// the refusal came, such as `run_released` for a run released during the create.
     #[serde(default)]
     pub out_of_stock: bool,
 }
