@@ -13,10 +13,11 @@ from typing import Any
 
 from cloudlease_modal_provider.controller import ProviderConflict
 
-BOOTSTRAP_URL_ENV = "CLOUDLEASE_BOOTSTRAP_URL"
-BOOTSTRAP_TOKEN_ENV = "CLOUDLEASE_BOOTSTRAP_TOKEN"
-WORK_QUEUE_ID_ENV = "CLOUDLEASE_WORK_QUEUE_ID"
-WORKER_ID_ENV = "CLOUDLEASE_WORKER_ID"
+# keep the protocol v2/v3 worker environment names so existing workers run unchanged
+BOOTSTRAP_URL_ENV = "CLOUDECK_BOOTSTRAP_URL"
+BOOTSTRAP_TOKEN_ENV = "CLOUDECK_BOOTSTRAP_TOKEN"
+WORK_QUEUE_ID_ENV = "CLOUDECK_WORK_QUEUE_ID"
+WORKER_ID_ENV = "CLOUDECK_WORKER_ID"
 
 
 @dataclass(frozen=True, slots=True)

@@ -43,8 +43,9 @@ Profiles carry Modal secret **names**, never values:
   image pulls
 
 The only inline values are the per-launch bootstrap variables
-(`CLOUDLEASE_BOOTSTRAP_URL`, `CLOUDLEASE_BOOTSTRAP_TOKEN`,
-`CLOUDLEASE_WORK_QUEUE_ID`, `CLOUDLEASE_WORKER_ID`).
+(`CLOUDECK_BOOTSTRAP_URL`, `CLOUDECK_BOOTSTRAP_TOKEN`,
+`CLOUDECK_WORK_QUEUE_ID`, `CLOUDECK_WORKER_ID`, kept for work protocol
+v2/v3 compatibility).
 
 ## Deploy
 
