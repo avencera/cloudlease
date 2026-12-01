@@ -1,11 +1,14 @@
-//! `cloudlease`: mounts scratch disks on machines
+//! `cloudlease`: mounts scratch disks on machines and deploys the machines Worker with its
+//! config guard
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::error::ErrorKind;
 use clap::{Parser, Subcommand};
 use cloudlease_cli::Failure;
+use cloudlease_cli::deploy::{self, DeployDir};
 use cloudlease_cli::env::Env;
 use cloudlease_cli::output;
 use cloudlease_cli::scratch::{self, MountPoint};
@@ -26,6 +29,40 @@ enum Command {
         /// Where to mount scratch
         #[arg(default_value = scratch::DEFAULT_MOUNT)]
         mount: OsString,
+    },
+    /// Deploy the machines Worker from a deploy directory and check what Cloudflare serves.
+    /// Environment: WRANGLER, the Wrangler command (default `npx wrangler`)
+    Deploy {
+        #[command(subcommand)]
+        action: DeployAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DeployAction {
+    /// Refuse a directory Wrangler would read another config from
+    Check {
+        /// The deploy directory holding wrangler.jsonc
+        dir: PathBuf,
+    },
+    /// Check, deploy with that wrangler.jsonc, then verify the new version
+    Deploy {
+        /// The deploy directory holding wrangler.jsonc
+        dir: PathBuf,
+        /// Only `--message <text>` and `--tag <tag>`, passed on to `wrangler deploy`
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "--message <text> | --tag <tag>"
+        )]
+        args: Vec<String>,
+    },
+    /// Compare a deployed version's vars with the wrangler.jsonc
+    Verify {
+        /// The deploy directory holding wrangler.jsonc
+        dir: PathBuf,
+        /// The deployed version ID
+        version: String,
     },
 }
 
@@ -63,6 +100,23 @@ fn run(cli: Cli, env: &Env) -> Result<(), Failure> {
                 output::line(&line)?;
             }
         }
+        Command::Deploy { action } => match action {
+            DeployAction::Check { dir } => {
+                let dir = DeployDir::new(dir);
+                deploy::check(&dir)?;
+                output::line(&deploy::check_line(&dir))?;
+            }
+            DeployAction::Deploy { dir, args } => {
+                let line = deploy::deploy(&DeployDir::new(dir), &args, env)?;
+                output::line(&line)?;
+            }
+            DeployAction::Verify { dir, version } => {
+                let dir = DeployDir::new(dir);
+                deploy::check(&dir)?;
+                let line = deploy::verify(&dir, &version, env)?;
+                output::line(&line)?;
+            }
+        },
     }
     Ok(())
 }

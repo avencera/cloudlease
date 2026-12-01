@@ -1,6 +1,6 @@
 [package]
 name = "cloudlease-cli"
-description = "The cloudlease operations CLI: scratch disks on machines"
+description = "The cloudlease operations CLI: scratch disks on machines and the guarded machines Worker deploy"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,6 +17,10 @@ blake3 = { version = "1.8", default-features = false, features = ["std", "rayon"
 clap = { version = "4.6", features = ["derive"] }
 color-eyre = "0.6"
 eyre = "0.6"
+jsonc-parser = "0.34"
+serde.workspace = true
+# never preserve_order: features unify across the workspace and would reorder the Workers' JSON
+serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
