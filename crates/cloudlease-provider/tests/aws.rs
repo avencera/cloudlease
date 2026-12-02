@@ -14,15 +14,15 @@ use cloudlease_core::{
 };
 use cloudlease_provider::{
     aws::{
-        AmiId, AvailabilityZone, Aws, AwsImage, AwsIngress, AwsInstance, AwsInstanceDetails,
-        AwsInstanceSpec, AwsInstanceState, AwsInstanceType, AwsKind, AwsRegion, AwsRegions,
-        AwsSecurityGroup, AwsSecurityGroupIngress, AwsSpotInstanceRequest,
+        AmiId, Architecture, AvailabilityZone, Aws, AwsImage, AwsIngress, AwsInstance,
+        AwsInstanceDetails, AwsInstanceSpec, AwsInstanceState, AwsInstanceType, AwsKind, AwsRegion,
+        AwsRegions, AwsSecurityGroup, AwsSecurityGroupIngress, AwsSpotInstanceRequest,
         AwsSpotInstanceRequestState, AwsSpotInstanceRequestType, AwsSpotInterruptionBehavior,
         AwsSubnet, AwsTag, CreateFleetRequest, CreateFleetResponse, Ec2, FleetError,
         FleetInstances, FleetOverrides, Gp3RootVolume, IdempotencyKey, InstanceFilter,
-        InstanceName, InstanceType, LaunchPools, LaunchTemplate, LaunchTemplateId, RegionalSpec,
-        SecurityGroupId, SharedSecurityGroup, SpotMaxPrice, SpotPool, SubnetId, TcpIngress,
-        UserData,
+        InstanceName, InstanceType, LaunchImage, LaunchPools, LaunchTemplate, LaunchTemplateId,
+        MAX_LAUNCH_POOLS, RegionalSpec, SecurityGroupId, SharedSecurityGroup, SpotMaxPrice,
+        SpotPool, SubnetId, TcpIngress, UserData,
     },
     error::{ProviderError, ProviderErrorCode, ProviderResult},
     firewall::{IngressPolicy, SourceCidr},
@@ -439,11 +439,31 @@ fn overrides(pool: &SpotPool) -> FleetOverrides {
     }
 }
 
+fn image(architecture: Architecture) -> LaunchImage {
+    let image_id = match architecture {
+        Architecture::X86_64 => "ami-01234567",
+        Architecture::Arm64 => "ami-89abcdef",
+    };
+    LaunchImage {
+        architecture,
+        image_id: AmiId::parse(image_id).unwrap(),
+        root_device_name: "/dev/sda1".to_owned(),
+    }
+}
+
+// Graviton families put a `g` right after their generation, such as c7g and m8gd
 fn pool(instance_type: &str, zone: &str) -> SpotPool {
+    let graviton = instance_type.as_bytes().get(2) == Some(&b'g');
+    let architecture = if graviton {
+        Architecture::Arm64
+    } else {
+        Architecture::X86_64
+    };
     SpotPool {
         instance_type: InstanceType::parse(instance_type).unwrap(),
         availability_zone: AvailabilityZone::parse(zone).unwrap(),
         subnet_id: SubnetId::parse(format!("subnet-0000000{}", &zone[zone.len() - 1..])).unwrap(),
+        image: image(architecture),
     }
 }
 
@@ -484,8 +504,6 @@ fn spec(types: &[&str]) -> AwsInstanceSpec {
             id: LaunchTemplateId::parse("lt-01234567").unwrap(),
             version: NonZeroU32::new(4).unwrap(),
         },
-        image_id: AmiId::parse("ami-01234567").unwrap(),
-        root_device_name: "/dev/sda1".to_owned(),
         root_volume: Gp3RootVolume::baseline(NonZeroU16::new(50).unwrap()),
         user_data: UserData::parse("#cloud-config").unwrap(),
         idempotency_key: IdempotencyKey::parse("op-1").unwrap(),
@@ -582,7 +600,7 @@ fn create_offers_every_pool_in_one_fleet_and_repeats_idempotently() {
     assert_eq!(request.user_data.as_str(), "#cloud-config");
     assert_eq!(request.launch_template.id.as_str(), "lt-01234567");
     assert_eq!(request.launch_template.version.get(), 4);
-    assert_eq!(request.image_id.as_str(), "ami-01234567");
+    assert_eq!(request.pools[3].image, image(Architecture::X86_64));
     assert_eq!(request.root_volume.size_gib().get(), 50);
     assert_eq!(
         request.max_price.as_ref().map(SpotMaxPrice::as_str),
@@ -616,13 +634,32 @@ fn launch_reports_the_pool_ec2_chose_after_others_refused() {
     let aws = Aws::new(ec2, scheme());
 
     let launched =
-        block_on(aws.launch(&owner("prj_1", 1), &spec(&["c7a.2xlarge", "c7i.2xlarge"]))).unwrap();
+        block_on(aws.launch(&owner("prj_1", 1), &spec(&["c7a.2xlarge", "c7g.2xlarge"]))).unwrap();
 
-    assert_eq!(launched.pool, pool("c7i.2xlarge", "us-east-1a"));
+    // a Graviton pool launched with the Arm AMI, and says so
+    assert_eq!(launched.pool, pool("c7g.2xlarge", "us-east-1a"));
+    assert_eq!(launched.pool.image.architecture, Architecture::Arm64);
     let details = launched.instance.details().unwrap();
-    assert_eq!(details.instance_type, "c7i.2xlarge");
+    assert_eq!(details.instance_type, "c7g.2xlarge");
+    assert_eq!(details.image_id, "ami-89abcdef");
     assert_eq!(details.availability_zone, "us-east-1a");
     assert_eq!(details.subnet_id, "subnet-0000000a");
+    let fake = aws.ec2().0.borrow();
+    let images: Vec<_> = fake.fleet_requests[0]
+        .pools
+        .iter()
+        .map(|pool| pool.image.image_id.as_str())
+        .collect();
+    assert_eq!(
+        images,
+        [
+            "ami-01234567",
+            "ami-01234567",
+            "ami-89abcdef",
+            "ami-89abcdef"
+        ]
+    );
+    drop(fake);
     assert!(details.spot && details.imds_v2_required);
     // one call, not one per pool
     assert_eq!(fleet_calls(&aws).len(), 1);
@@ -1202,4 +1239,26 @@ fn ingress_refuses_unowned_rules_and_the_wrong_group() {
     // a group that no longer exists is closed
     ec2.0.borrow_mut().group.as_mut().unwrap().id = "sg-89abcdef".to_owned();
     block_on(policy.close(&owner("prj_1", 1))).unwrap();
+}
+
+#[test]
+fn a_launch_offers_one_ami_per_architecture() {
+    let mixed = vec![pool("c7a.2xlarge", "us-east-1a"), {
+        let mut other = pool("c7i.2xlarge", "us-east-1a");
+        other.image.image_id = AmiId::parse("ami-0000000f").unwrap();
+        other
+    }];
+    assert!(LaunchPools::new(mixed).is_err());
+    assert!(
+        LaunchPools::new(vec![
+            pool("c7a.2xlarge", "us-east-1a"),
+            pool("c7g.2xlarge", "us-east-1a")
+        ])
+        .is_ok()
+    );
+    let too_many: Vec<_> = (0..=MAX_LAUNCH_POOLS)
+        .map(|index| pool(&format!("c7a.{index}xlarge"), "us-east-1a"))
+        .collect();
+    assert!(LaunchPools::new(too_many[..MAX_LAUNCH_POOLS].to_vec()).is_ok());
+    assert!(LaunchPools::new(too_many).is_err());
 }

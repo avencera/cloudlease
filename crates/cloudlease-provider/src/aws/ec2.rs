@@ -715,8 +715,60 @@ impl Gp3RootVolume {
     }
 }
 
+/// A CPU architecture an instance type runs and an AMI is built for
+#[derive(
+    Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Deserialize, serde::Serialize,
+)]
+pub enum Architecture {
+    /// 64-bit x86, such as AMD EPYC and Intel Xeon
+    #[serde(rename = "x86_64")]
+    X86_64,
+    /// 64-bit Arm, such as AWS Graviton
+    #[serde(rename = "arm64")]
+    Arm64,
+}
+
+impl Architecture {
+    /// Every architecture, in a fixed order
+    pub const ALL: [Self; 2] = [Self::X86_64, Self::Arm64];
+
+    /// Returns EC2's name for it, as `DescribeInstanceTypes` and `DescribeImages` report it
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Arm64 => "arm64",
+        }
+    }
+
+    /// Parses EC2's name for it
+    #[must_use]
+    pub fn from_ec2(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|architecture| architecture.as_str() == name)
+    }
+}
+
+impl std::fmt::Display for Architecture {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// The AMI an override launches, built for one architecture
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LaunchImage {
+    /// The architecture the AMI is built for, which every pool launching it must run
+    pub architecture: Architecture,
+    /// The AMI
+    pub image_id: AmiId,
+    /// The AMI's root device name, which the root volume mapping names
+    pub root_device_name: String,
+}
+
 /// One Spot capacity pool: an instance type in one Availability Zone, with the subnet an
-/// instance is launched into there
+/// instance is launched into there and the AMI of the type's architecture
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SpotPool {
     /// The instance type
@@ -725,6 +777,8 @@ pub struct SpotPool {
     pub availability_zone: AvailabilityZone,
     /// The subnet
     pub subnet_id: SubnetId,
+    /// The AMI, built for the instance type's architecture
+    pub image: LaunchImage,
 }
 
 impl SpotPool {
@@ -747,12 +801,9 @@ impl SpotPool {
 pub struct CreateFleetRequest {
     /// The launch template every pool shares
     pub launch_template: LaunchTemplate,
-    /// The pools EC2 may choose from, one launch template override each
+    /// The pools EC2 may choose from, one launch template override each, with the AMI of
+    /// each pool's architecture
     pub pools: Vec<SpotPool>,
-    /// The AMI
-    pub image_id: AmiId,
-    /// The AMI's root device name
-    pub root_device_name: String,
     /// The root volume
     pub root_volume: Gp3RootVolume,
     /// The most the instance may cost per hour in every pool; `None` caps it at the
@@ -1324,9 +1375,14 @@ fn create_fleet_parameters(request: &CreateFleetRequest) -> Vec<(String, String)
                 &format!("{prefix}.AvailabilityZone"),
                 pool.availability_zone.as_str(),
             ),
-            query(&format!("{prefix}.ImageId"), request.image_id.as_str()),
+            // an instant fleet may give each override its own AMI, so x86 and Arm pools share
+            // one launch
+            query(&format!("{prefix}.ImageId"), pool.image.image_id.as_str()),
             query(&format!("{prefix}.MetadataOptions.HttpTokens"), "required"),
-            query(&format!("{device}.DeviceName"), &request.root_device_name),
+            query(
+                &format!("{device}.DeviceName"),
+                &pool.image.root_device_name,
+            ),
             query(&format!("{device}.Ebs.VolumeType"), "gp3"),
             query(&format!("{device}.Ebs.Encrypted"), "true"),
             query(&format!("{device}.Ebs.DeleteOnTermination"), "true"),
@@ -1386,10 +1442,10 @@ mod tests {
     use std::num::{NonZeroU16, NonZeroU32};
 
     use super::{
-        AmiId, AvailabilityZone, AwsSpotInstanceRequestType, AwsTag, CreateFleetRequest,
-        CreateFleetResponse, Ec2, Gp3Error, Gp3Performance, Gp3RootVolume, InstanceFilter,
-        InstanceType, LaunchTemplate, LaunchTemplateId, SpotMaxPrice, SpotPool, SubnetId,
-        TcpIngress, UserData,
+        AmiId, Architecture, AvailabilityZone, AwsSpotInstanceRequestType, AwsTag,
+        CreateFleetRequest, CreateFleetResponse, Ec2, Gp3Error, Gp3Performance, Gp3RootVolume,
+        InstanceFilter, InstanceType, LaunchImage, LaunchTemplate, LaunchTemplateId, SpotMaxPrice,
+        SpotPool, SubnetId, TcpIngress, UserData,
     };
     use crate::{
         aws::client::tests::{FakeTransport, block_on, client, ok, status},
@@ -1430,22 +1486,28 @@ mod tests {
     }
 
     fn fleet_request() -> CreateFleetRequest {
-        let pool = |instance_type: &str, zone: &str, subnet: &str| SpotPool {
+        let image = |architecture, image_id: &str| LaunchImage {
+            architecture,
+            image_id: AmiId::parse(image_id).unwrap(),
+            root_device_name: "/dev/sda1".to_owned(),
+        };
+        let pool = |instance_type: &str, zone: &str, subnet: &str, image| SpotPool {
             instance_type: InstanceType::parse(instance_type).unwrap(),
             availability_zone: AvailabilityZone::parse(zone).unwrap(),
             subnet_id: SubnetId::parse(subnet).unwrap(),
+            image,
         };
+        let x86 = image(Architecture::X86_64, "ami-01234567");
+        let arm = image(Architecture::Arm64, "ami-89abcdef");
         CreateFleetRequest {
             launch_template: LaunchTemplate {
                 id: LaunchTemplateId::parse("lt-0123456789abcdef0").unwrap(),
                 version: NonZeroU32::new(3).unwrap(),
             },
             pools: vec![
-                pool("c8a.4xlarge", "us-east-1a", "subnet-0000000a"),
-                pool("c7a.4xlarge", "us-east-1b", "subnet-0000000b"),
+                pool("c8a.4xlarge", "us-east-1a", "subnet-0000000a", x86),
+                pool("c7g.4xlarge", "us-east-1b", "subnet-0000000b", arm),
             ],
-            image_id: AmiId::parse("ami-01234567").unwrap(),
-            root_device_name: "/dev/sda1".to_owned(),
             root_volume: Gp3RootVolume::baseline(NonZeroU16::new(150).unwrap()),
             max_price: Some(SpotMaxPrice::parse("0.45").unwrap()),
             user_data: UserData::parse("#!/bin/sh").unwrap(),
@@ -1476,10 +1538,10 @@ mod tests {
                 <fleetInstanceSet>
                     <item>
                         <instanceIds><item>i-01234567</item></instanceIds>
-                        <instanceType>c7a.4xlarge</instanceType>
+                        <instanceType>c7g.4xlarge</instanceType>
                         <launchTemplateAndOverrides>
                             <overrides>
-                                <instanceType>c7a.4xlarge</instanceType>
+                                <instanceType>c7g.4xlarge</instanceType>
                                 <availabilityZone>us-east-1b</availabilityZone>
                                 <subnetId>subnet-0000000b</subnetId>
                             </overrides>
@@ -1520,10 +1582,12 @@ mod tests {
             format!("{template}.Version=3"),
             format!("{template}.LaunchTemplateSpecificationUserData=IyEvYmluL3No"),
             "LaunchTemplateConfigs.1.Overrides.1.InstanceType=c8a.4xlarge".to_owned(),
-            format!("{second}.InstanceType=c7a.4xlarge"),
+            format!("{second}.InstanceType=c7g.4xlarge"),
             format!("{second}.SubnetId=subnet-0000000b"),
             format!("{second}.AvailabilityZone=us-east-1b"),
-            format!("{second}.ImageId=ami-01234567"),
+            // each override launches the AMI of its type's architecture
+            "LaunchTemplateConfigs.1.Overrides.1.ImageId=ami-01234567".to_owned(),
+            format!("{second}.ImageId=ami-89abcdef"),
             format!("{second}.MaxPrice=0.45"),
             format!("{second}.MetadataOptions.HttpTokens=required"),
             format!("{second}.BlockDeviceMapping.1.DeviceName=%2Fdev%2Fsda1"),

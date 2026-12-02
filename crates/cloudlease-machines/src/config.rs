@@ -28,8 +28,9 @@ use cloudlease_core::{
 };
 use cloudlease_provider::{
     aws::{
-        AmiId, AvailabilityZone, AwsRegion, Gp3Error, Gp3Performance, Gp3RootVolume, InstanceType,
-        LaunchPools, LaunchTemplate, LaunchTemplateId, SpotMaxPrice, SpotPool, SubnetId, UserData,
+        AmiId, Architecture, AvailabilityZone, AwsRegion, Gp3Error, Gp3Performance, Gp3RootVolume,
+        LaunchImage, LaunchPools, LaunchTemplate, LaunchTemplateId, SpotMaxPrice, SubnetId,
+        UserData,
     },
     digitalocean::{BootScript, DropletImage, Slug},
     latitude,
@@ -40,10 +41,14 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::{
-    boot::BootError,
+    boot::{BootError, MachineReport},
+    catalog::{
+        Catalog, LocalStorage, Range, Requirements, RequirementsError, RequirementsParts,
+        TypePattern,
+    },
     ids::{AppName, ClassName},
     money::{Billing, MicroUsd},
-    provider::{AwsZone, InstanceTypes, Locations, ProviderName},
+    provider::{AwsZone, Locations, ProviderName},
 };
 
 /// The heartbeat window when `MACHINES_CONFIG` sets none; machines renew every 30 seconds
@@ -215,7 +220,7 @@ struct RawLatitudeClass {
 #[serde(deny_unknown_fields)]
 struct RawAwsClass {
     region: String,
-    instance_types: Vec<String>,
+    requirements: RawRequirements,
     root_volume_gib: u16,
     #[serde(default)]
     root_volume_iops: Option<u32>,
@@ -224,16 +229,72 @@ struct RawAwsClass {
     spot_max_price_usd: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRequirements {
+    architectures: Vec<Architecture>,
+    vcpus: RawRange,
+    #[serde(default)]
+    memory_gib: Option<RawRange>,
+    #[serde(default)]
+    local_storage: Option<RawLocalStorage>,
+    #[serde(default)]
+    min_network_gbps: Option<NonZeroU32>,
+    #[serde(default)]
+    allow_bare_metal: bool,
+    #[serde(default)]
+    allow_accelerators: bool,
+    #[serde(default)]
+    exclude_types: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRange {
+    min: u32,
+    #[serde(default)]
+    max: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawLocalStorage {
+    Mode(RawStorageMode),
+    Required(RawRequiredStorage),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RawStorageMode {
+    Any,
+    Excluded,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRequiredStorage {
+    min_total_gb: NonZeroU32,
+}
+
 // the class_fields output of infra/aws-machines, less the provider and region
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawAwsLaunch {
     zones: Vec<RawAwsZone>,
+    images: BTreeMap<Architecture, RawAwsImage>,
+    // families the account can't launch in this region, such as one with no Spot quota
+    #[serde(default)]
+    exclude_types: Vec<String>,
+    launch_template_id: String,
+    launch_template_version: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAwsImage {
     image_id: String,
     #[serde(default)]
     root_device_name: Option<String>,
-    launch_template_id: String,
-    launch_template_version: u32,
 }
 
 #[derive(Deserialize)]
@@ -296,21 +357,21 @@ pub struct LatitudeClass {
 /// An AWS EC2 Spot instance, billed per second
 ///
 /// Each machine is a one-time Spot request that EC2 terminates when it needs the capacity
-/// back, with its root volume. One instant fleet offers every instance type in every zone,
-/// and EC2 picks the pool least likely to be interrupted. The instance has a public IPv4
-/// address from its subnet and the launch template's security group, which should allow no
-/// inbound traffic: machines reach their coordinator outbound.
+/// back, with its root volume. The class names what a job needs, and one instant fleet
+/// offers every pool (instance type and zone) of the region's catalog that meets it; EC2
+/// picks the pool least likely to be interrupted. Each pool boots the region's AMI for its
+/// type's architecture. The instance has a public IPv4 address from its subnet and the
+/// launch template's security group, which should allow no inbound traffic: machines reach
+/// their coordinator outbound.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AwsClass {
     /// The region, which the Worker's `AWS_REGIONS` must list, such as `us-east-1`
     pub region: AwsRegion,
-    /// Every instance type of the class in every zone, each with the subnet to launch into,
-    /// in the order the class names them
+    /// What a job needs
+    pub requirements: Requirements,
+    /// Every pool that meets the requirements in the region's zones, each with the subnet to
+    /// launch into and the AMI of its architecture, smallest types first
     pub pools: LaunchPools,
-    /// The AMI, such as Canonical's Ubuntu 24.04 from the SSM public parameter
-    pub image_id: AmiId,
-    /// The AMI's root device name
-    pub root_device_name: String,
     /// The encrypted gp3 root volume, deleted with the instance: its size, and its
     /// provisioned IOPS and throughput when the class sets them
     pub root_volume: Gp3RootVolume,
@@ -344,6 +405,16 @@ impl ProviderClass {
             Self::PhoenixNap(_) => ProviderName::PhoenixNap,
             Self::Latitude(_) => ProviderName::Latitude,
             Self::Aws(_) => ProviderName::Aws,
+        }
+    }
+
+    /// Returns what the boot script records about the machine before the client's files:
+    /// on AWS the instance type, zone and architecture EC2 chose among the class's pools
+    #[must_use]
+    pub const fn machine_report(&self) -> MachineReport {
+        match self {
+            Self::DigitalOcean(_) | Self::PhoenixNap(_) | Self::Latitude(_) => MachineReport::None,
+            Self::Aws(_) => MachineReport::Aws,
         }
     }
 
@@ -674,8 +745,10 @@ struct ClassDefaults<'a> {
 /// What every AWS class of one region launches with
 struct AwsLaunch {
     zones: Locations<AwsZone>,
-    image_id: AmiId,
-    root_device_name: String,
+    // at most one per architecture
+    images: Vec<LaunchImage>,
+    // left out of every class of the region, on top of the class's own exclude_types
+    excluded: Vec<TypePattern>,
     launch_template: LaunchTemplate,
 }
 
@@ -711,20 +784,47 @@ fn aws_launch(region: &str, raw: RawAwsLaunch) -> Result<AwsLaunch, ConfigError>
         .collect::<Result<Vec<_>, ConfigError>>()?;
     let zones =
         Locations::new(zones).map_err(|error| ConfigError::invalid(field("zones"), error))?;
-    let root_device_name = raw
-        .root_device_name
-        .unwrap_or_else(|| UBUNTU_ROOT_DEVICE.to_owned());
-    if !root_device_name.starts_with("/dev/") {
+    if raw.images.is_empty() {
         return Err(ConfigError::invalid(
-            field("root_device_name"),
-            "must be a device path such as /dev/sda1",
+            field("images"),
+            "must name an image for x86_64, arm64 or both",
         ));
     }
+    let images = raw
+        .images
+        .into_iter()
+        .map(|(architecture, image)| {
+            let field = field(&format!("images.{architecture}"));
+            let root_device_name = image
+                .root_device_name
+                .unwrap_or_else(|| UBUNTU_ROOT_DEVICE.to_owned());
+            if !root_device_name.starts_with("/dev/") {
+                return Err(ConfigError::invalid(
+                    format!("{field}.root_device_name"),
+                    "must be a device path such as /dev/sda1",
+                ));
+            }
+            Ok(LaunchImage {
+                architecture,
+                image_id: AmiId::parse(image.image_id).map_err(|error| {
+                    ConfigError::invalid(format!("{field}.image_id"), error.message())
+                })?,
+                root_device_name,
+            })
+        })
+        .collect::<Result<Vec<_>, ConfigError>>()?;
+
+    let excluded = raw
+        .exclude_types
+        .iter()
+        .map(|pattern| TypePattern::parse(pattern))
+        .collect::<Result<_, _>>()
+        .map_err(|error| ConfigError::invalid(field("exclude_types"), error))?;
 
     Ok(AwsLaunch {
         zones,
-        image_id: AmiId::parse(raw.image_id).map_err(invalid("image_id"))?,
-        root_device_name,
+        images,
+        excluded,
         launch_template: LaunchTemplate {
             id: LaunchTemplateId::parse(raw.launch_template_id)
                 .map_err(invalid("launch_template_id"))?,
@@ -803,8 +903,8 @@ fn machine_class(
     if let ProviderClass::Aws(aws) = &provider {
         let cap = MicroUsd::parse_dollars(aws.spot_max_price.as_str())
             .map_err(|error| ConfigError::invalid(field("spot_max_price_usd"), error))?;
-        // EC2 may charge up to the cap, and the root volume and public IPv4 address bill on
-        // top, so a lower price would let AWS bill more than the run's spend shows
+        // EC2 may pick any pool at up to the cap, and the root volume and public IPv4 address
+        // bill on top, so a lower price would let AWS bill more than the run's spend shows
         let least = cap.saturating_add(aws_overhead_per_hour(aws.root_volume));
         if price_per_hour < least {
             return Err(ConfigError::invalid(
@@ -945,26 +1045,12 @@ fn aws_class(
             format!("aws_launch has no entry for {}", region.as_str()),
         )
     })?;
-    let instance_types = raw
-        .instance_types
-        .into_iter()
-        .map(InstanceType::parse)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(invalid("instance_types"))?;
-    let instance_types = InstanceTypes::new(instance_types)
-        .map_err(|error| ConfigError::invalid(field("instance_types"), error))?;
-    let pools = instance_types
-        .as_slice()
-        .iter()
-        .flat_map(|instance_type| {
-            launch.zones.as_slice().iter().map(|zone| SpotPool {
-                instance_type: instance_type.clone(),
-                availability_zone: zone.zone.clone(),
-                subnet_id: zone.subnet_id.clone(),
-            })
-        })
-        .collect();
-    let pools = LaunchPools::new(pools).map_err(invalid("instance_types"))?;
+    let requirements = requirements(raw.requirements, &launch.excluded)
+        .map_err(|error| ConfigError::invalid(field("requirements"), error))?;
+    let pools = Catalog::for_region(&region)
+        .and_then(|catalog| catalog.pools(&requirements, launch.zones.as_slice(), &launch.images))
+        .map_err(|error| ConfigError::invalid(field("requirements"), error))?;
+    let pools = LaunchPools::new(pools).map_err(invalid("requirements"))?;
     // gp3 allows up to 65,536 GiB, above any u16, so only the floor needs a check
     let root_volume_gib = NonZeroU16::new(raw.root_volume_gib)
         .filter(|size| size.get() >= MIN_ROOT_VOLUME_GIB)
@@ -995,13 +1081,42 @@ fn aws_class(
 
     Ok(AwsClass {
         region,
+        requirements,
         pools,
-        image_id: launch.image_id.clone(),
-        root_device_name: launch.root_device_name.clone(),
         root_volume,
         launch_template: launch.launch_template.clone(),
         spot_max_price: SpotMaxPrice::parse(raw.spot_max_price_usd)
             .map_err(invalid("spot_max_price_usd"))?,
+    })
+}
+
+fn requirements(
+    raw: RawRequirements,
+    region_excluded: &[TypePattern],
+) -> Result<Requirements, RequirementsError> {
+    let range = |raw: RawRange| Range::new(raw.min, raw.max);
+    let local_storage = match raw.local_storage {
+        None | Some(RawLocalStorage::Mode(RawStorageMode::Any)) => LocalStorage::Any,
+        Some(RawLocalStorage::Mode(RawStorageMode::Excluded)) => LocalStorage::Excluded,
+        Some(RawLocalStorage::Required(required)) => LocalStorage::Required {
+            min_total_gb: required.min_total_gb,
+        },
+    };
+
+    Requirements::new(RequirementsParts {
+        architectures: raw.architectures,
+        vcpus: range(raw.vcpus)?,
+        memory_gib: raw.memory_gib.map_or(Range::new(0, None), range)?,
+        local_storage,
+        min_network_gbps: raw.min_network_gbps,
+        bare_metal: raw.allow_bare_metal,
+        accelerators: raw.allow_accelerators,
+        excluded: raw
+            .exclude_types
+            .iter()
+            .map(|pattern| TypePattern::parse(pattern))
+            .chain(region_excluded.iter().cloned().map(Ok))
+            .collect::<Result<_, _>>()?,
     })
 }
 
@@ -1065,7 +1180,13 @@ pub(crate) mod tests {
                         { "zone": "us-east-1a", "subnet_id": "subnet-0123456789abcdef0" },
                         { "zone": "us-east-1b", "subnet_id": "subnet-0123456789abcdef1" }
                     ],
-                    "image_id": "ami-0123456789abcdef0",
+                    "images": {
+                        "x86_64": { "image_id": "ami-0123456789abcdef0" },
+                        "arm64": {
+                            "image_id": "ami-0123456789abcdef1",
+                            "root_device_name": "/dev/sda1"
+                        }
+                    },
                     "launch_template_id": "lt-0123456789abcdef0",
                     "launch_template_version": 2
                 }
@@ -1106,7 +1227,12 @@ pub(crate) mod tests {
                 "aws-c8a": {
                     "provider": "aws",
                     "region": "us-east-1",
-                    "instance_types": ["c8a.4xlarge", "c7a.4xlarge"],
+                    "requirements": {
+                        "architectures": ["x86_64", "arm64"],
+                        "vcpus": { "min": 16, "max": 16 },
+                        "memory_gib": { "min": 32, "max": 32 },
+                        "local_storage": "excluded"
+                    },
                     "root_volume_gib": 150,
                     "spot_max_price_usd": "0.45",
                     "price_per_hour_usd": "0.48",
@@ -1175,31 +1301,49 @@ pub(crate) mod tests {
         let ProviderClass::Aws(instance) = &spot.provider else {
             panic!("aws-c8a is an AWS class");
         };
-        assert_eq!(instance.root_device_name, "/dev/sda1");
         assert_eq!(instance.spot_max_price.as_str(), "0.45");
-        // every type in every zone, cheaper type first
+        // every 16 vCPU, 32 GiB type without instance store in the committed catalog, in
+        // both zones where offered, x86 and Graviton alike, each with its architecture's AMI
         let pools: Vec<_> = instance
             .pools
             .as_slice()
             .iter()
             .map(|pool| {
                 format!(
-                    "{}@{}@{}",
+                    "{}@{}@{}@{}",
                     pool.instance_type.as_str(),
                     pool.availability_zone.as_str(),
-                    pool.subnet_id.as_str()
+                    pool.subnet_id.as_str(),
+                    pool.image.image_id.as_str()
                 )
             })
             .collect();
-        assert_eq!(
-            pools,
-            [
-                "c8a.4xlarge@us-east-1a@subnet-0123456789abcdef0",
-                "c8a.4xlarge@us-east-1b@subnet-0123456789abcdef1",
-                "c7a.4xlarge@us-east-1a@subnet-0123456789abcdef0",
-                "c7a.4xlarge@us-east-1b@subnet-0123456789abcdef1",
-            ]
-        );
+        for expected in [
+            "c8a.4xlarge@us-east-1a@subnet-0123456789abcdef0@ami-0123456789abcdef0",
+            "c8a.4xlarge@us-east-1b@subnet-0123456789abcdef1@ami-0123456789abcdef0",
+            "c7a.4xlarge@us-east-1b@subnet-0123456789abcdef1@ami-0123456789abcdef0",
+            "c7i.4xlarge@us-east-1a@subnet-0123456789abcdef0@ami-0123456789abcdef0",
+            "c7g.4xlarge@us-east-1a@subnet-0123456789abcdef0@ami-0123456789abcdef1",
+            "c8g.4xlarge@us-east-1b@subnet-0123456789abcdef1@ami-0123456789abcdef1",
+        ] {
+            assert!(
+                pools.iter().any(|pool| pool == expected),
+                "{expected} in {pools:?}"
+            );
+        }
+        // instance store, other sizes and burstable types never match
+        for absent in [
+            "c6id.4xlarge@",
+            "c8a.2xlarge@",
+            "m7a.4xlarge@",
+            "t3.2xlarge@",
+        ] {
+            assert!(
+                !pools.iter().any(|pool| pool.starts_with(absent)),
+                "{absent}"
+            );
+        }
+        assert!(pools.len() > 20 && pools.len() <= 300, "{}", pools.len());
         assert_eq!(instance.launch_template.id.as_str(), "lt-0123456789abcdef0");
         assert_eq!(instance.launch_template.version.get(), 2);
         let regions: Vec<&str> = config.aws_regions().iter().map(|r| r.as_str()).collect();
@@ -1365,6 +1509,140 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_aws_class_is_refused_at_load_unless_it_meets_1_to_300_pools() {
+        let refused = |requirements: Value| {
+            let mut config = sample();
+            config["classes"]["aws-c8a"]["requirements"] = requirements;
+            match MachinesConfig::parse(&config.to_string()) {
+                Err(ConfigError::Invalid { field, message }) => format!("{field}: {message}"),
+                other => panic!("expected a refused class, got {other:?}"),
+            }
+        };
+        let field = "classes.aws-c8a.requirements";
+
+        // no current type has 4,096 vCPUs, so the class could never launch
+        let none = refused(json!({ "architectures": ["x86_64"], "vcpus": { "min": 4096 } }));
+        assert!(
+            none.starts_with(&format!(
+                "{field}: no current-generation Spot type in the us-east-1 catalog of "
+            )) && none.ends_with("meets these requirements in us-east-1a, us-east-1b"),
+            "{none}"
+        );
+        // 1 vCPU and up is most of the catalog, more than one launch may offer
+        let all = refused(json!({ "architectures": ["x86_64", "arm64"], "vcpus": { "min": 1 } }));
+        assert!(all.contains("a launch offers at most 300"), "{all}");
+        // a 1 TB local SSD rules out every 16 vCPU, 32 GiB type
+        let ssd = refused(json!({
+            "architectures": ["x86_64", "arm64"],
+            "vcpus": { "min": 16, "max": 16 },
+            "memory_gib": { "min": 32, "max": 32 },
+            "local_storage": { "min_total_gb": 1000 }
+        }));
+        assert!(ssd.contains("no current-generation Spot type"), "{ssd}");
+        assert_eq!(
+            refused(json!({ "architectures": [], "vcpus": { "min": 16 } })),
+            format!("{field}: architectures must name x86_64, arm64 or both")
+        );
+        assert_eq!(
+            refused(json!({ "architectures": ["x86_64"], "vcpus": { "min": 16, "max": 8 } })),
+            format!("{field}: max must be at least min")
+        );
+        assert_eq!(
+            refused(json!({ "architectures": ["x86_64"], "vcpus": { "min": 0, "max": 8 } })),
+            format!("{field}: vcpus.min must be at least 1")
+        );
+        assert!(
+            refused(json!({
+                "architectures": ["x86_64"],
+                "vcpus": { "min": 16 },
+                "exclude_types": ["C5*"]
+            }))
+            .contains("\"C5*\" must be 1 to 30 lowercase letters")
+        );
+
+        // an architecture the region has no AMI for is refused, not silently dropped
+        let mut x86_only = sample();
+        x86_only["aws_launch"]["us-east-1"]["images"]
+            .as_object_mut()
+            .unwrap()
+            .remove("arm64");
+        assert_eq!(
+            MachinesConfig::parse(&x86_only.to_string()),
+            Err(ConfigError::Invalid {
+                field: field.to_owned(),
+                message: "architectures: arm64 has no image in aws_launch".to_owned()
+            })
+        );
+        x86_only["classes"]["aws-c8a"]["requirements"]["architectures"] = json!(["x86_64"]);
+        let x86 = MachinesConfig::parse(&x86_only.to_string()).unwrap();
+        let homebased = AppName::parse("homebased").unwrap();
+        let ProviderClass::Aws(class) = &x86
+            .class_for(&homebased, &ClassName::parse("aws-c8a").unwrap())
+            .unwrap()
+            .provider
+        else {
+            panic!("aws-c8a is an AWS class");
+        };
+        assert!(
+            class
+                .pools
+                .as_slice()
+                .iter()
+                .all(|pool| pool.image.image_id.as_str() == "ami-0123456789abcdef0")
+        );
+
+        // an excluded family is left out of the pools
+        let mut no_c7a = sample();
+        no_c7a["classes"]["aws-c8a"]["requirements"]["exclude_types"] = json!(["c7a.*", "*g.*"]);
+        let config = MachinesConfig::parse(&no_c7a.to_string()).unwrap();
+        let ProviderClass::Aws(class) = &config
+            .class_for(&homebased, &ClassName::parse("aws-c8a").unwrap())
+            .unwrap()
+            .provider
+        else {
+            panic!("aws-c8a is an AWS class");
+        };
+        let names: Vec<_> = class
+            .pools
+            .as_slice()
+            .iter()
+            .map(|pool| pool.instance_type.as_str())
+            .collect();
+        assert!(names.contains(&"c8a.4xlarge"), "{names:?}");
+        assert!(!names.contains(&"c7a.4xlarge"), "{names:?}");
+        assert!(!names.contains(&"c7g.4xlarge"), "{names:?}");
+
+        // a region's exclusions apply to every class of the region, on top of its own
+        let mut no_c7i = no_c7a.clone();
+        no_c7i["aws_launch"]["us-east-1"]["exclude_types"] = json!(["c7i*"]);
+        let config = MachinesConfig::parse(&no_c7i.to_string()).unwrap();
+        let ProviderClass::Aws(class) = &config
+            .class_for(&homebased, &ClassName::parse("aws-c8a").unwrap())
+            .unwrap()
+            .provider
+        else {
+            panic!("aws-c8a is an AWS class");
+        };
+        let names: Vec<_> = class
+            .pools
+            .as_slice()
+            .iter()
+            .map(|pool| pool.instance_type.as_str())
+            .collect();
+        assert!(names.contains(&"c8a.4xlarge"), "{names:?}");
+        assert!(!names.contains(&"c7i.4xlarge"), "{names:?}");
+        assert!(!names.contains(&"c7a.4xlarge"), "{names:?}");
+        no_c7i["aws_launch"]["us-east-1"]["exclude_types"] = json!(["X*"]);
+        assert_eq!(
+            MachinesConfig::parse(&no_c7i.to_string()),
+            Err(ConfigError::Invalid {
+                field: "aws_launch.us-east-1.exclude_types".to_owned(),
+                message: "\"X*\" must be 1 to 30 lowercase letters, digits, `.`, `-` and `*`, such as c5* or *.metal*".to_owned()
+            })
+        );
+    }
+
+    #[test]
     fn a_config_with_any_bad_value_is_refused() {
         let broken = |path: &[&str], value: Value| {
             let mut config = sample();
@@ -1438,24 +1716,11 @@ pub(crate) mod tests {
             )
             .is_ok()
         );
-        assert!(broken(&["classes", "aws-c8a", "instance_types"], json!([])).is_err());
+        // a class names what it needs, never a type list
         assert!(
             broken(
                 &["classes", "aws-c8a", "instance_types"],
-                json!([
-                    "c8a.4xlarge",
-                    "c7a.4xlarge",
-                    "m7a.4xlarge",
-                    "c7i.4xlarge",
-                    "c6a.4xlarge"
-                ])
-            )
-            .is_err()
-        );
-        assert!(
-            broken(
-                &["classes", "aws-c8a", "instance_types"],
-                json!(["c8a.4xlarge", "c8a.4xlarge"])
+                json!(["c8a.4xlarge"])
             )
             .is_err()
         );
@@ -1472,7 +1737,21 @@ pub(crate) mod tests {
             .is_err()
         );
         assert!(broken(&["classes", "aws-c8a", "root_volume_gib"], json!(4)).is_err());
-        assert!(broken(&[launch[0], launch[1], "image_id"], json!("ubuntu")).is_err());
+        assert!(
+            broken(
+                &[launch[0], launch[1], "images", "x86_64", "image_id"],
+                json!("ubuntu")
+            )
+            .is_err()
+        );
+        assert!(broken(&[launch[0], launch[1], "images"], json!({})).is_err());
+        assert!(
+            broken(
+                &[launch[0], launch[1], "images", "riscv64"],
+                json!({ "image_id": "ami-0123456789abcdef0" })
+            )
+            .is_err()
+        );
         assert!(broken(&["classes", "aws-c8a", "region"], json!("US East")).is_err());
         // a class's region needs its launch fields
         assert!(broken(&["classes", "aws-c8a", "region"], json!("us-west-2")).is_err());
@@ -1483,7 +1762,13 @@ pub(crate) mod tests {
             )
             .is_err()
         );
-        assert!(broken(&[launch[0], launch[1], "root_device_name"], json!("sda1")).is_err());
+        assert!(
+            broken(
+                &[launch[0], launch[1], "images", "arm64", "root_device_name"],
+                json!("sda1")
+            )
+            .is_err()
+        );
         assert!(
             broken(
                 &[launch[0], launch[1], "launch_template_id"],

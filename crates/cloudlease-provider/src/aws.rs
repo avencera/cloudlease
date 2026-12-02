@@ -33,15 +33,16 @@ use sha2::{Digest, Sha256};
 
 pub use client::{AwsRequestSafety, Ec2Client, Ec2ClientOptions, Ec2Response};
 pub use ec2::{
-    AmiId, AvailabilityZone, AwsImage, AwsInstance, AwsInstanceDetails, AwsInstanceState,
-    AwsInstanceType, AwsInstanceVolume, AwsSecurityGroup, AwsSecurityGroupIngress,
-    AwsSpotInstanceRequest, AwsSpotInstanceRequestState, AwsSpotInstanceRequestType,
-    AwsSpotInterruptionBehavior, AwsSubnet, AwsTag, CreateFleetRequest, CreateFleetResponse, Ec2,
-    FleetError, FleetInstances, FleetOverrides, GP3_BASELINE_IOPS, GP3_BASELINE_THROUGHPUT_MIBPS,
-    GP3_IOPS_PER_MIBPS, GP3_MAX_IOPS, GP3_MAX_IOPS_PER_GIB, GP3_MAX_THROUGHPUT_MIBPS, Gp3Error,
-    Gp3Performance, Gp3RootVolume, InstanceFilter, InstanceName, InstanceType, LaunchTemplate,
-    LaunchTemplateId, MAX_USER_DATA_BYTES, NAME_TAG_KEY, SecurityGroupId, SpotMaxPrice, SpotPool,
-    SubnetId, TcpIngress, UserData, is_ambiguous_failure,
+    AmiId, Architecture, AvailabilityZone, AwsImage, AwsInstance, AwsInstanceDetails,
+    AwsInstanceState, AwsInstanceType, AwsInstanceVolume, AwsSecurityGroup,
+    AwsSecurityGroupIngress, AwsSpotInstanceRequest, AwsSpotInstanceRequestState,
+    AwsSpotInstanceRequestType, AwsSpotInterruptionBehavior, AwsSubnet, AwsTag, CreateFleetRequest,
+    CreateFleetResponse, Ec2, FleetError, FleetInstances, FleetOverrides, GP3_BASELINE_IOPS,
+    GP3_BASELINE_THROUGHPUT_MIBPS, GP3_IOPS_PER_MIBPS, GP3_MAX_IOPS, GP3_MAX_IOPS_PER_GIB,
+    GP3_MAX_THROUGHPUT_MIBPS, Gp3Error, Gp3Performance, Gp3RootVolume, InstanceFilter,
+    InstanceName, InstanceType, LaunchImage, LaunchTemplate, LaunchTemplateId, MAX_USER_DATA_BYTES,
+    NAME_TAG_KEY, SecurityGroupId, SpotMaxPrice, SpotPool, SubnetId, TcpIngress, UserData,
+    is_ambiguous_failure,
 };
 pub use ingress::{AwsIngress, SharedSecurityGroup};
 pub use signing::{AwsCredentials, AwsRegion};
@@ -55,9 +56,11 @@ use signing::hex_lower;
 
 /// The most pools one launch may offer EC2
 ///
-/// The EC2 API reference caps request and maintain fleets at 300 overrides across all launch
-/// templates; it names no cap for instant fleets, so this assumes the same one. A launch over
-/// it is refused before it reaches EC2.
+/// EC2's quotas put no cap on the Spot pools (instance type and subnet) of an instant fleet,
+/// and cap request and maintain fleets at 300 overrides across all launch templates
+/// (<https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/fleet-quotas.html>). This keeps the
+/// one documented override cap, which also bounds the size of the `CreateFleet` request. A
+/// launch over it is refused before it reaches EC2.
 pub const MAX_LAUNCH_POOLS: usize = 300;
 
 // AWS reserves tag keys with this prefix for itself
@@ -88,14 +91,15 @@ impl ResourceKind for AwsKind {
 }
 
 /// The Spot pools one launch offers EC2: 1 to [`MAX_LAUNCH_POOLS`], each instance type and
-/// zone at most once
+/// zone at most once, and one AMI per architecture
 ///
 /// EC2 picks among them, so their order is no preference.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LaunchPools(Vec<SpotPool>);
 
 impl LaunchPools {
-    /// Checks the pool count and that no instance type and zone repeats
+    /// Checks the pool count, that no instance type and zone repeats, and that every pool of
+    /// one architecture launches the same AMI
     pub fn new(pools: Vec<SpotPool>) -> ProviderResult<Self> {
         if pools.is_empty() || pools.len() > MAX_LAUNCH_POOLS {
             return Err(ProviderError::validation(format!(
@@ -110,6 +114,16 @@ impl LaunchPools {
         if repeated {
             return Err(ProviderError::validation(
                 "a launch must not offer an instance type in one zone twice",
+            ));
+        }
+        let mixed = pools.iter().enumerate().any(|(index, pool)| {
+            pools[..index].iter().any(|earlier| {
+                earlier.image.architecture == pool.image.architecture && earlier.image != pool.image
+            })
+        });
+        if mixed {
+            return Err(ProviderError::validation(
+                "a launch must launch one AMI per architecture",
             ));
         }
 
@@ -148,14 +162,10 @@ validated!(
 pub struct AwsInstanceSpec {
     /// The `Name` tag
     pub name: InstanceName,
-    /// The pools EC2 may launch in
+    /// The pools EC2 may launch in, each with the AMI of its architecture
     pub pools: LaunchPools,
     /// The launch template every pool shares
     pub launch_template: LaunchTemplate,
-    /// The AMI
-    pub image_id: AmiId,
-    /// The AMI's root device name, from [`Ec2::describe_image`]
-    pub root_device_name: String,
     /// The root volume's size and performance
     pub root_volume: Gp3RootVolume,
     /// The boot user data
@@ -181,7 +191,8 @@ impl CreateSpec for AwsInstanceSpec {
 pub struct LaunchedInstance {
     /// The instance as the launch reported it
     pub instance: AwsInstance,
-    /// The pool it launched in
+    /// The pool it launched in: its instance type, zone and subnet, and the AMI and
+    /// architecture it booted
     pub pool: SpotPool,
 }
 
@@ -287,8 +298,6 @@ impl<C: Ec2> Aws<C> {
         let request = CreateFleetRequest {
             launch_template: spec.launch_template.clone(),
             pools: spec.pools.as_slice().to_vec(),
-            image_id: spec.image_id.clone(),
-            root_device_name: spec.root_device_name.clone(),
             root_volume: spec.root_volume,
             max_price: spec.max_price.clone(),
             user_data: spec.user_data.clone(),
@@ -318,7 +327,7 @@ impl<C: Ec2> Aws<C> {
             AwsInstanceState::Pending,
             AwsInstanceDetails {
                 instance_type: pool.instance_type.as_str().to_owned(),
-                image_id: spec.image_id.as_str().to_owned(),
+                image_id: pool.image.image_id.as_str().to_owned(),
                 availability_zone: pool.availability_zone.as_str().to_owned(),
                 subnet_id: pool.subnet_id.as_str().to_owned(),
                 public_ipv4: None,

@@ -17,7 +17,7 @@ use cloudlease_core::{
 };
 use cloudlease_machines::{
     alert::{Alert, Priority},
-    boot::{Boot, LeaseFile, check_fits, render_user_data},
+    boot::{Boot, LeaseFile, MachineReport, check_fits, render_user_data},
     config::{
         AwsClass, DigitalOceanClass, LatitudeClass, MachineClass, MachinesConfig, PhoenixNapClass,
         ProviderClass,
@@ -393,7 +393,7 @@ impl Run {
         let config = config(&self.env)?;
         let class = run_class(&config, &loaded.run)?;
         require_provider(&self.env, &loaded.run.class, class)?;
-        check_fits(&boot, &config.api_base)
+        check_fits(&boot, &config.api_base, class.provider.machine_report())
             .and_then(|script| class.provider.check_user_data(&script))
             .map_err(|error| ApiError::new(ErrorCode::InvalidBoot, error.to_string()))?;
 
@@ -1287,8 +1287,8 @@ impl Provisioning<'_> {
         Ok(id)
     }
 
-    fn user_data(&self) -> CloudleaseResult<BootScript> {
-        render_user_data(self.lease, self.boot)
+    fn user_data(&self, report: MachineReport) -> CloudleaseResult<BootScript> {
+        render_user_data(self.lease, self.boot, report)
             .map_err(|error| CloudleaseError::Config(error.to_string()))
     }
 
@@ -1299,7 +1299,7 @@ impl Provisioning<'_> {
             region: class.region.clone(),
             size: class.size.clone(),
             image: class.image.clone(),
-            boot: self.user_data()?,
+            boot: self.user_data(MachineReport::None)?,
             ssh_key_ids: class.ssh_key_ids.clone(),
         }));
         self.create(&spec).await?;
@@ -1309,7 +1309,7 @@ impl Provisioning<'_> {
 
     /// Creates the server in the first of the class's locations that has stock
     async fn server(&self, class: &PhoenixNapClass) -> CloudleaseResult<()> {
-        let user_data = self.user_data()?;
+        let user_data = self.user_data(MachineReport::None)?;
         let first = class
             .locations
             .as_slice()
@@ -1334,7 +1334,7 @@ impl Provisioning<'_> {
     /// Creates the user data record that names the machine's owner, then the server that
     /// boots from it in the first of the class's sites that has stock
     async fn latitude(&self, class: &LatitudeClass) -> CloudleaseResult<()> {
-        let user_data = self.user_data()?;
+        let user_data = self.user_data(MachineReport::None)?;
         let record = MachineSpec::Latitude(LatitudeSpec::UserData(UserDataSpec {
             boot: latitude::BootScript::shell(user_data.as_str())?,
         }));
@@ -1362,15 +1362,13 @@ impl Provisioning<'_> {
 
     /// Launches the Spot instance in whichever of the class's pools EC2 picks
     async fn aws(&self, class: &AwsClass) -> CloudleaseResult<()> {
-        let user_data = self.user_data()?;
+        let user_data = self.user_data(MachineReport::Aws)?;
         let spec = MachineSpec::Aws(RegionalSpec {
             region: class.region.clone(),
             instance: AwsInstanceSpec {
                 name: InstanceName::parse(self.record.hostname.as_str())?,
                 pools: class.pools.clone(),
                 launch_template: class.launch_template.clone(),
-                image_id: class.image_id.clone(),
-                root_device_name: class.root_device_name.clone(),
                 root_volume: class.root_volume,
                 user_data: UserData::parse(user_data.as_str())?,
                 idempotency_key: IdempotencyKey::parse(self.lease.lease_id)?,

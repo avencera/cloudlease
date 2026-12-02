@@ -8,6 +8,7 @@
 //!
 //! - [`alert`]: what the Worker alerts on, and how often
 //! - [`config`]: classes, providers, prices, caps and the lease policy
+//! - [`catalog`]: what an AWS class needs, and the instance types and zones that meet it
 //! - [`money`]: prices, billing, accrued spend and when a run reaches its cap
 //! - [`provider`]: the providers a class can name, behind one cloud provider
 //! - [`ids`]: run and lease identifiers that route themselves to their run object
@@ -19,6 +20,7 @@
 
 pub mod alert;
 pub mod boot;
+pub mod catalog;
 pub mod config;
 pub mod ids;
 pub mod money;

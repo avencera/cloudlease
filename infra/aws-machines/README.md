@@ -19,14 +19,15 @@ terminate or cancel the other app's instances.
   their coordinator outbound over iroh, so nothing connects in
 - one launch template, `cloudlease-machines`: the security group (a fleet cannot override it),
   no network interface block (so the subnets' automatic public IPv4 applies), IMDSv2 required,
-  the pinned AMI and terminate on shutdown. Each launch overrides the type, subnet, zone, AMI,
-  root volume, IMDSv2 and max price and brings its own user data, so one version serves every
-  machine
+  the pinned x86_64 AMI and terminate on shutdown. Each launch overrides the type, subnet,
+  zone, AMI, root volume, IMDSv2 and max price and brings its own user data, so one version
+  serves every machine
 - one IAM user, `cloudlease-machines`, with four managed policies, named with the region
 
-The `class_fields` output holds the region, AMI, root device, launch template ID and version,
-and zones with their subnet IDs that every AWS class of the region launches with: without its
-`provider` and `region`, it is the region's entry in `aws_launch` of `MACHINES_CONFIG`
+The `class_fields` output holds the region, the AMI and root device of each architecture,
+the launch template ID and version, and the zones with their subnet IDs that every AWS class
+of the region launches with: without its `provider` and `region`, and with the region's
+`exclude_types` added, it is the region's entry in `aws_launch` of `MACHINES_CONFIG`
 (`terraform output -json class_fields | jq '{(.region): del(.provider, .region)}'`). The
 `staging_network` output holds the VPC and route table `infra/aws-staging` attaches its S3
 endpoint to. `aws_launch` pins the template version as a number, so a template change takes
@@ -48,17 +49,18 @@ instance, and an AWS FIS interruption of it ran end to end.
   sweep lists by the `clm-managed` tag key; describes cannot be scoped by tag. Cleanup reads
   an instance's Spot request before it terminates the instance.
 - **fleet:** `CreateFleet`, which the Worker launches with
-  - from this configuration's launch template, pinned AMI and subnets, in the region
+  - from this configuration's launch template, pinned AMIs and subnets, in the region
   - with the exact managed tag keys, `clm-managed=true` and `clm-kind=instance` on the
     instance, its root volume and the fleet, and `clm-owner`, `clm-gen`, `clm-until` and
     `Name` on the instance; `CreateTags` of the fleet, instance and volume only as part of
     that `CreateFleet`
 - **launch:** `RunInstances` only. An instant fleet launches each attempt with a
   `RunInstances` made as the Worker's user, so these limits hold for fleets too (see below)
-  - of the pinned AMI (and its root snapshot) and the launch template (EC2's launch template
+  - of the pinned AMIs (and their root snapshots) and the launch template (EC2's launch template
     permissions guide asks for `RunInstances` on a template to launch from it), into this
     configuration's subnets, VPC and security group, with a public IPv4 address
-  - in the listed zones, of the allowed instance-type patterns, on the Spot market, with
+  - in the listed zones, of the allowed and not denied instance-type patterns, on the Spot
+    market, with
     IMDSv2 required and default tenancy
   - with a root volume no larger than `max_root_volume_gib`, of type gp3, with at most
     `max_root_volume_iops` IOPS and `max_root_volume_throughput_mibps` MiB/s. EC2's sending of
@@ -109,7 +111,8 @@ first fleet failed in every pool because the launch policy allowed `CreateTags` 
 instance and Spot request, not the root volume. So the launch policy's statements bind every
 fleet launch, and with them:
 
-- **Zone and instance type:** the listed zones and the allowed instance-type patterns.
+- **Zone and instance type:** the listed zones, and a type that matches an allowed
+  instance-type pattern and no denied one (see Instance types).
 - **Spot only, IMDSv2 and default tenancy:** `ec2:InstanceMarketType`,
   `ec2:MetadataHttpTokens` and `ec2:Tenancy` on the instance. The launch template also
   requires IMDSv2 and the adapter sends it on every override.
@@ -150,8 +153,7 @@ must still pass every condition above, and a one-time request closes with its in
 A build that writes hundreds of GB of scratch has two choices of disk, and a class may offer
 types of either kind, since `scratch.sh` handles both:
 
-- **Local NVMe instance store** (`c6id`, `m6id`, `i4i`, in `allowed_instance_type_patterns` by
-  default): EC2 attaches every NVMe instance-store disk of the type at launch without any block
+- **Local NVMe instance store** (a class's `local_storage: {min_total_gb}`): EC2 attaches every NVMe instance-store disk of the type at launch without any block
   device mapping, so the launch, the policies and the Worker are unchanged and the EBS root
   stays a small baseline gp3 volume. `c6id.32xlarge` and `m6id.32xlarge` have 128 vCPUs and
   4 × 1,900 GB; `c6id.24xlarge` has 96 vCPUs and 4 × 1,425 GB; `i4i.32xlarge` has 128 vCPUs and
@@ -190,25 +192,59 @@ The largest types need the Spot vCPU quota for them: one `c8a.48xlarge` is 192 v
 `c6id.32xlarge` is 128, against a quota of 256 in us-east-1 on 2026-11-24: two 128 vCPU
 machines just fit, but two 192 vCPU machines, or one of each, do not.
 
-## AMI
+## Instance types
 
-The AMI is pinned, so the policy names one image. Read Canonical's current Ubuntu 24.04 image
-from the SSM public parameter:
+An AWS class names requirements, and the Worker expands them to every matching type of the
+committed catalog, so the launch policy allows families rather than types:
+`allowed_instance_type_patterns` defaults to `a*.*`, `c*.*`, `i*.*`, `m*.*`, `r*.*` and
+`z*.*`, and `denied_instance_type_patterns` to `inf*.*` (Inferentia) and `mac*.*`, which a
+`StringNotLike` condition on `ec2:InstanceType` refuses even though an allowed pattern
+matches them. These are the families of the account's Standard Spot quota that a class can
+match; D and H hold only HDD instance store and T only burstable types, which no class
+launches. X types have no Spot quota in the account (0 vCPUs on 2026-12-01), and G, P, F,
+VT, Inf, Trn and DL none either, so the Worker's `aws_launch` excludes `x*`.
+
+The cost of the Worker's own launches is bounded by the class's max price, which every
+override carries, and the Worker's hourly and per-run spend caps, which count the class's
+price; neither depends on the type list. What the patterns bound is a leaked key used outside
+the Worker, which can set no max price and pay up to the On-Demand price. The Standard Spot
+quota of 256 vCPUs caps that either way: at the On-Demand price of the dearest type per vCPU
+in us-east-1 on 2026-12-01, a full quota costs about $37 an hour with these patterns
+(`is4gen`, $0.144 per vCPU-hour), against $33 with the 2026-12-01 applied list (`i7ie`,
+$0.130) and $22 with the earlier seven-family default (`i4i`, $0.086). A narrower list
+would mean editing the policy each time a class should take a new family, which is the
+churn requirement-based classes remove. The quota, not the list, is the control to lower
+if that risk is too high.
+
+`crates/cloudlease-machines/tests/wrangler_config.rs` checks every type of every committed
+class against the patterns in `terraform.tfvars.example`, so keep those equal to the applied
+values.
+
+## AMIs
+
+The AMIs are pinned, one per architecture, so the policy names two images: `ami_ids` maps
+`x86_64` (required, and the launch template's placeholder image) and `arm64` (for Graviton
+types) to Canonical's Ubuntu 24.04 images. Read the current ones from the SSM public
+parameters:
 
 ```sh
-aws ssm get-parameter --region us-east-1 \
-  --name /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id \
-  --query Parameter.Value --output text
+for arch in amd64 arm64; do
+  aws ssm get-parameter --region us-east-1 \
+    --name /aws/service/canonical/ubuntu/server/24.04/stable/current/$arch/hvm/ebs-gp3/ami-id \
+    --query Parameter.Value --output text
+done
 ```
 
-To move to a newer image, set `ami_id`, apply, and put the same ID in the region's
-`aws_launch` entry of `MACHINES_CONFIG` before deploying the Worker. A launch of an image the policy does not name is
+To move to newer images, set `ami_ids`, apply, and put the same IDs under `images` in the
+region's `aws_launch` entry of `MACHINES_CONFIG` before deploying the Worker. Each launch
+gives every pool the image of its type's architecture, as an instant fleet's override may
+name its own `ImageId`. A launch of an image the policy does not name is
 refused with `UnauthorizedOperation`, which ends the create as `create_failed`.
 
 ## Apply
 
 ```sh
-cp terraform.tfvars.example terraform.tfvars   # fill in the account, zones and AMI
+cp terraform.tfvars.example terraform.tfvars   # fill in the account, zones and AMIs
 terraform init
 terraform plan
 terraform apply

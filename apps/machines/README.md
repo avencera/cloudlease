@@ -154,44 +154,77 @@ A Worker without `LATITUDE_API_KEY` and `LATITUDE_PROJECT` refuses a Latitude.sh
 
 ## AWS
 
-An AWS class names a `region`, up to 4 `instance_types`, a `root_volume_gib` of at least 8,
-and a `spot_max_price_usd` from 0.001 (EC2's minimum). Its `price_per_hour_usd` must cover
-the max price plus what the root volume and the public IPv4 address cost per hour at
-us-east-1 list prices in a 28-day month (gp3 at $0.08 per GiB-month, $0.005 per IOPS-month
-above 3,000 and $0.04 per MiB/s-month above 125; IPv4 at $0.005 an hour), so the Worker never
-counts less than AWS bills; the config is refused otherwise. Each zone must be a lettered
-zone of the entry's region. The rest
-comes from the region's entry in `aws_launch`, which every AWS class of that region shares:
-up to 3 `zones` each with the `subnet_id` to launch into, an `image_id` (Canonical's Ubuntu
-24.04, pinned; see `infra/aws-machines`), an optional `root_device_name` (`/dev/sda1`, as on
-Canonical's images, when absent), a `launch_template_id` and its `launch_template_version`
-(a number, never `$Latest` or `$Default`, so a template edit changes nothing until
-`aws_launch` names the new version). The entry is `terraform output -json class_fields` of
-`infra/aws-machines` without its `provider` and `region`. Every type a class names must be
-offered in every zone of its region's entry, or EC2 fails that pool with a non-capacity
-error.
+An AWS class names what a job needs rather than instance types: a `region`, its
+`requirements`, a `root_volume_gib` of at least 8, and a `spot_max_price_usd` from 0.001
+(EC2's minimum). Its `price_per_hour_usd` must cover the max price plus what the root volume
+and the public IPv4 address cost per hour at us-east-1 list prices in a 28-day month (gp3 at
+$0.08 per GiB-month, $0.005 per IOPS-month above 3,000 and $0.04 per MiB/s-month above 125;
+IPv4 at $0.005 an hour), so whichever pool EC2 picks, the Worker never counts less than AWS
+bills; the config is refused otherwise. The requirements are:
 
-The committed catalog in `wrangler.jsonc` keeps its AWS classes in two class vars (see
-Configuration). `MACHINES_CLASSES_AWS_EBS` holds c8a and c7a classes from 8 to 192 vCPUs
-and m7a classes from 16 to 64, each on a 50 GiB gp3 root except `aws-c8a-48xl`, whose
-scratch is a 1,200 GiB root provisioned at 16,000 IOPS and 1,000 MiB/s.
-`MACHINES_CLASSES_AWS_NVME` holds classes whose scratch is local NVMe instance store, with a
-40 GiB root: c6id at 2, 4 and 96 vCPUs, m6id from 8 to 128 vCPUs with the i4i of the same
-size as a fallback, and i4i from 2 to 64 vCPUs. Class names are `aws-<family>-<size>`, where
-the size abbreviates the primary type's (`l` for `large`, `4xl` for `4xlarge`). A fallback
-type has the same vCPUs and at least the primary type's memory and NVMe, except in the older
-`aws-c6id-32xl`, which may launch a 96 vCPU `c6id.24xlarge`; a job that needs 128 vCPUs
-asks for `aws-m6id-32xl`. Each class's comment lists the Spot prices its max price came
-from; check them with `aws ec2 describe-spot-price-history` before a run.
+- `architectures`: `x86_64`, `arm64` (Graviton) or both
+- `vcpus`: `{min, max?}`, with `min` at least 1
+- `memory_gib`: `{min, max?}`, optional
+- `local_storage`: `"any"` (the default), `"excluded"`, or `{min_total_gb}` for SSD
+  instance store of at least that many GB in all; HDD instance store never matches
+- `min_network_gbps`: the least baseline bandwidth of the default network card, which is
+  all one network interface can use, optional
+- `allow_bare_metal` and `allow_accelerators`: `false` unless set, so metal types and types
+  with GPUs, FPGAs, Inferentia or Trainium are left out
+- `exclude_types`: patterns such as `c5*` or `*.metal*` (`*` is any run of characters)
+
+Burstable (T) and previous-generation types never match. The Worker expands the
+requirements at config load against the committed catalog of its region,
+`crates/cloudlease-machines/catalog/aws-<region>.tsv`: every current-generation type with
+Spot that meets them, in every zone of the region's `aws_launch` entry that offers it, is
+one Spot pool. A class that meets no pool, or more than 300, is refused at load with an
+error that names the field, as is one that allows an architecture with no image. The
+catalog is `DescribeInstanceTypes` and `DescribeInstanceTypeOfferings` written out by
+`infra/aws-machines/catalog.sh`; regenerate it to pick up new types:
+
+```sh
+infra/aws-machines/catalog.sh us-east-1 > crates/cloudlease-machines/catalog/aws-us-east-1.tsv
+```
+
+The rest comes from the region's entry in `aws_launch`, which every AWS class of that
+region shares: up to 3 `zones` (each a lettered zone of that region) each with the
+`subnet_id` to launch into, `images` with an
+`image_id` (Canonical's Ubuntu 24.04, pinned; see `infra/aws-machines`) and an optional
+`root_device_name` (`/dev/sda1`, as on Canonical's images, when absent) for `x86_64`,
+`arm64` or both, optional `exclude_types` that apply to every class of the region (the
+committed config leaves out `x*`, as the account's Spot quota for X types is 0), a
+`launch_template_id` and its `launch_template_version` (a number, never `$Latest` or
+`$Default`, so a template edit changes nothing until `aws_launch` names the new version).
+The entry is `terraform output -json class_fields` of `infra/aws-machines` without its
+`provider` and `region`, plus `exclude_types`.
+
+The expansion happens at load rather than through EC2's attribute-based selection
+(`InstanceRequirements`): a fleet request takes at most four `InstanceRequirements`, and an
+instant fleet launches into one subnet per override, so three zones and two architectures
+already need six; the pools a class may use are fixed by the commit, tested against the
+launch policy, and each gets the image of its own architecture. AWS documents no override
+limit for an instant fleet and 300 for the other fleet types, so the Worker keeps to 300.
+
+The committed config in `wrangler.jsonc` keeps its AWS classes in four class vars (see
+Configuration). `MACHINES_CLASSES_AWS` holds `aws-4c` through `aws-192c` (4, 8, 16, 32, 48,
+64 and 96 vCPUs, and 128 to 192), x86_64 or Graviton, with at least 2 GiB per vCPU, SSD
+instance store or none, and a 50 GiB gp3 root. `MACHINES_CLASSES_AWS_NVME` holds
+`aws-8c-nvme` through `aws-192c-nvme` with at least 400, 800, 1,600, 2,400, 3,500 and 5,000
+GB of local NVMe SSD (the 64 vCPU class takes 48 to 64 vCPUs), and a 40 GiB root.
+`MACHINES_CLASSES_AWS_X86` and `MACHINES_CLASSES_AWS_X86_NVME` hold the same classes on
+x86_64 only, named with `-x86`, for jobs that run x86 binaries. Each class meets 41 to 285
+pools in us-east-1f, 1b and 1d; `cargo test -p cloudlease-machines --test wrangler_config
+-- --nocapture` prints each class's pools. Check the max prices with `aws ec2
+describe-spot-price-history` before a run.
 
 The committed `HOURLY_SPEND_CAP_CENTS` (96) and `run_spend_cap_usd` ($1) are test limits,
 and a run on a large class raises both in the deploy's config. `HOURLY_SPEND_CAP_CENTS` is
 a rate, in cents per hour, over every machine not yet confirmed gone, so at 96 the Worker
 refuses every class above $0.96 an hour with `spend_cap_reached`. `run_spend_cap_usd` is a
 total, the most one run may spend, and is the run's cap when its create sends no
-`spend_cap_cents`; a client may ask for less but never more. One `aws-m6id-32xl` at $4.29 an
-hour needs an hourly cap of at least 429, and a two hour run of it needs a total of at least
-$8.58, from `run_spend_cap_usd` or the run's `spend_cap_cents`; a run whose total covers
+`spend_cap_cents`; a client may ask for less but never more. One `aws-96c` at $5.02 an
+hour needs an hourly cap of at least 502, and a two hour run of it needs a total of at least
+$10.04, from `run_spend_cap_usd` or the run's `spend_cap_cents`; a run whose total covers
 only one hour ends with reason `spend_cap` after about an hour.
 
 A build refuses a config in another build's form, such as AWS classes that name their own
@@ -208,12 +241,13 @@ names gp3's baseline for the other. The config is refused when a value breaks a 
 EC2 never sees a volume it would reject.
 
 Each machine is one Spot instance launched by one instant EC2 Fleet (`CreateFleet`) of one
-instance. Every instance type in every zone of the class is one Spot pool, and the fleet
-offers them all as overrides of the launch template, with the `price-capacity-optimized`
-allocation strategy: EC2 picks the cheapest of the pools least likely to be interrupted, so
-the order of `instance_types` and `zones` is no preference. Each override sets the type,
-subnet, zone, AMI, root volume (with its IOPS and throughput when the class sets them),
-IMDSv2 and the class's max price; the user data travels with
+instance. The fleet offers every pool of the class as an override of the launch template,
+with the `price-capacity-optimized` allocation strategy: EC2 picks the cheapest of the pools
+least likely to be interrupted, so the order of the pools is no preference. Each override
+sets the type, subnet, zone, the AMI of the type's architecture (an instant fleet may give
+each override its own), root volume (with its IOPS and throughput when the class sets them),
+IMDSv2 and the class's max price, so whichever pool EC2 picks costs at most the price the
+Worker counts; the user data travels with
 the launch, so one template version serves every machine. The request is one-time and EC2
 terminates the instance when it needs the capacity back, so an interrupted instance is simply
 gone: EC2 never stops it, keeps its volume or relaunches it. It has IMDSv2, a public IPv4
@@ -231,6 +265,9 @@ replacement interrupted again only uses one more of the job's retries.
 The fleet reports the pool it launched in by its override, and an instant fleet also reports
 the instance's zone and subnet beside it; the launch reads either, so a launched instance is
 never taken for a failed create when the override is missing.
+
+A launch refuses pools that name two different images for one architecture, and more than
+300 pools, before it calls EC2.
 
 A fleet that launches nothing answers with an empty instance set and one error per refused
 pool. When any pool refused for Spot capacity or for a Spot price above the max price, the
@@ -387,18 +424,21 @@ are its provider's. Then by `provider`:
 - `latitude`: `{plan, sites, operating_system, ssh_key_ids?}`, with `plan` such as
   `m4-metal-medium`, `sites` such as `["DAL", "CHI"]` and `ssh_key_ids` the IDs of project
   SSH keys
-- `aws`: `{region, instance_types, root_volume_gib, root_volume_iops?,
-  root_volume_throughput_mibps?, spot_max_price_usd}`, such as `instance_types:
-  ["c8a.4xlarge", "c7a.4xlarge"]`, with the IOPS and throughput set together or not at all,
-  and `aws_launch` holding `{region: {zones: [{zone, subnet_id}], image_id,
-  root_device_name?, launch_template_id, launch_template_version}}`; see AWS above
+- `aws`: `{region, requirements, root_volume_gib, root_volume_iops?,
+  root_volume_throughput_mibps?, spot_max_price_usd}`, such as `requirements:
+  {architectures: ["x86_64", "arm64"], vcpus: {min: 16, max: 16}, memory_gib: {min: 32}}`,
+  with the IOPS and throughput set together or not at all, and `aws_launch` holding
+  `{region: {zones: [{zone, subnet_id}], images: {x86_64?: {image_id, root_device_name?},
+  arm64?: {...}}, exclude_types?, launch_template_id, launch_template_version}}`; see AWS
+  above
 
 Cloudflare caps each Worker variable at 5 KB, so `class_vars` may name more variables,
 each starting with `MACHINES_CLASSES_` and holding a JSON object of classes in the same
 form as `classes`. A class name may appear only once across `classes` and every class var,
 and the Worker refuses a config whose class var is not set. A test checks that every JSON
-var in `wrangler.jsonc` stays under 5,000 bytes as compact JSON, and that every committed
-AWS class fits the instance type patterns and root volume limits of
+var in `wrangler.jsonc` stays under 5,000 bytes as compact JSON, and that every type each
+committed AWS class expands to, and its root volume, fits the instance type patterns and
+root volume limits of
 `infra/aws-machines/terraform.tfvars.example`.
 
 `api_base` is the URL machines renew at, written into their `lease.json`. See
@@ -410,6 +450,12 @@ The machine's user data is a POSIX `sh` script, which DigitalOcean runs at first
 phoenixNAP, Latitude.sh and EC2 pass to cloud-init. It logs to `/var/log/cloudlease-boot.log`, writes
 `/etc/cloudlease/lease.json` (`lease_id`, `token`, `api_base`, `hard_deadline_at`,
 and `heartbeat_ttl_secs`) with mode `0600`, writes the client's files under a `077` umask, and runs its commands in order.
+
+An AWS machine also writes `/etc/cloudlease/machine.json` (mode `0644`) from instance
+metadata, since its class names requirements and EC2 picks the pool: `provider` (`aws`),
+`instance_id`, `instance_type`, `availability_zone` and `architecture` (`x86_64` or
+`arm64`). When the metadata service does not answer, it logs that and boots without the
+file.
 
 ## Tests
 

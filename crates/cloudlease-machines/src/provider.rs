@@ -26,7 +26,7 @@ use cloudlease_core::{
     tags::{ManagedTags, OwnerTags, ResourceKind},
 };
 use cloudlease_provider::{
-    aws::{AvailabilityZone, AwsKind, InstanceType, RegionalSpec, SubnetId},
+    aws::{AvailabilityZone, AwsKind, RegionalSpec, SubnetId},
     digitalocean::{DoKind, DoSpec},
     error::{ProviderError, ProviderErrorCode, ProviderResult},
     latitude::{self, LatKind, LatSpec},
@@ -37,11 +37,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::money::PaidTime;
 
-/// The most locations a phoenixNAP class, or sites a Latitude.sh class, may try in turn
+/// The most locations a phoenixNAP class or sites a Latitude.sh class may try in turn, and
+/// the most zones an AWS region's classes launch in
 ///
-/// Each attempt can take the client's 30 second request timeout, and a create still in flight
-/// when its lease ends is found only by the sweep once the core's tag search settles, so the
-/// list stays short.
+/// Each phoenixNAP or Latitude.sh attempt can take the client's 30 second request timeout,
+/// and a create still in flight when its lease ends is found only by the sweep once the
+/// core's tag search settles, so the list stays short. AWS offers every zone in one launch,
+/// and `infra/aws-machines` makes a subnet in at most this many.
 pub const MAX_LOCATIONS: usize = 3;
 
 /// A provider a machine class can use
@@ -269,42 +271,6 @@ pub enum LatitudeSpec {
     UserData(latitude::UserDataSpec),
     /// The server, tried in each site until one has stock
     Server(LatPlacement),
-}
-
-/// The most instance types an AWS class may name
-///
-/// Every type is offered in every zone, so with [`MAX_LOCATIONS`] zones one launch offers EC2
-/// at most 12 pools.
-pub const MAX_INSTANCE_TYPES: usize = 4;
-
-/// The instance types of an AWS class: 1 to [`MAX_INSTANCE_TYPES`], each at most once
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InstanceTypes(Vec<InstanceType>);
-
-/// A rejected instance type list
-#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-#[error("instance_types must be 1 to {MAX_INSTANCE_TYPES} distinct instance types")]
-pub struct InstanceTypesError;
-
-impl InstanceTypes {
-    /// Checks a type list: not empty, at most [`MAX_INSTANCE_TYPES`], no repeats
-    pub fn new(types: Vec<InstanceType>) -> Result<Self, InstanceTypesError> {
-        let repeated = types
-            .iter()
-            .enumerate()
-            .any(|(index, instance_type)| types[..index].contains(instance_type));
-        if types.is_empty() || types.len() > MAX_INSTANCE_TYPES || repeated {
-            return Err(InstanceTypesError);
-        }
-
-        Ok(Self(types))
-    }
-
-    /// Returns the types in the order the class names them
-    #[must_use]
-    pub fn as_slice(&self) -> &[InstanceType] {
-        &self.0
-    }
 }
 
 /// An Availability Zone and the subnet an instance is launched into there

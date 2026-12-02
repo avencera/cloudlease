@@ -4,7 +4,7 @@
 use std::{collections::BTreeSet, fmt, path::Path};
 
 use cloudlease_machines::{
-    config::MachinesConfig,
+    config::{MachinesConfig, ProviderClass},
     ids::{AppName, ClassName},
 };
 use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
@@ -204,19 +204,29 @@ fn every_committed_json_var_fits_cloudflares_variable_limit() {
     }
 }
 
-/// An AWS class the launch policy refuses fails every launch with `UnauthorizedOperation`,
-/// so its types and root volume must fit what `infra/aws-machines` grants; the example
-/// tfvars hold the applied values
-#[test]
-fn every_committed_aws_class_fits_the_machines_stack_launch_policy() {
-    let tfvars = repo_file("infra/aws-machines/terraform.tfvars.example");
-    let patterns = tfvar(&tfvars, "allowed_instance_type_patterns");
-    let patterns: Vec<&str> = patterns
+/// Reads a list of patterns from `infra/aws-machines/terraform.tfvars.example`
+fn tfvar_patterns(tfvars: &str, name: &str) -> Vec<String> {
+    tfvar(tfvars, name)
         .as_array()
         .expect("a pattern list")
         .iter()
-        .map(|pattern| pattern.as_str().expect("a pattern"))
-        .collect();
+        .map(|pattern| pattern.as_str().expect("a pattern").to_owned())
+        .collect()
+}
+
+/// An AWS class the launch policy refuses fails its launches with `UnauthorizedOperation`,
+/// so every type a class expands to and its root volume must fit what `infra/aws-machines`
+/// grants; the example tfvars hold the applied values
+#[test]
+fn every_committed_aws_class_fits_the_machines_stack_launch_policy() {
+    let tfvars = repo_file("infra/aws-machines/terraform.tfvars.example");
+    let allowed = tfvar_patterns(&tfvars, "allowed_instance_type_patterns");
+    let denied = tfvar_patterns(&tfvars, "denied_instance_type_patterns");
+    let matches_any = |patterns: &[String], instance_type: &str| {
+        patterns
+            .iter()
+            .any(|pattern| iam_like(pattern.as_bytes(), instance_type.as_bytes()))
+    };
     let max_root_gib = tfvar(&tfvars, "max_root_volume_gib").as_u64().expect("GiB");
     let max_iops = tfvar(&tfvars, "max_root_volume_iops")
         .as_u64()
@@ -226,45 +236,64 @@ fn every_committed_aws_class_fits_the_machines_stack_launch_policy() {
         .expect("MiB/s");
 
     let vars = wrangler_vars();
-    let class_sources = std::iter::once(&vars["MACHINES_CONFIG"]["classes"]).chain(
-        vars["MACHINES_CONFIG"]["class_vars"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|name| &vars[name.as_str().expect("a var name")]),
-    );
-    let mut checked = 0;
-    for classes in class_sources {
-        for (name, class) in classes.as_object().expect("classes") {
-            if class["provider"] != "aws" {
+    let raw = &vars["MACHINES_CONFIG"];
+    let config = MachinesConfig::parse_with_vars(&raw.to_string(), |name| {
+        vars.get(name).map(Value::to_string)
+    })
+    .expect("MACHINES_CONFIG parses");
+    let mut checked = BTreeSet::new();
+    for (app, allowed_classes) in raw["apps"].as_object().expect("apps") {
+        let app = AppName::parse(app.as_str()).expect("app name");
+        for class in allowed_classes["classes"].as_array().expect("classes") {
+            let name = class.as_str().expect("class name");
+            let class = config
+                .class_for(&app, &ClassName::parse(name).expect("class"))
+                .expect("a configured class");
+            let ProviderClass::Aws(aws) = &class.provider else {
+                continue;
+            };
+            if !checked.insert(name.to_owned()) {
                 continue;
             }
-            for instance_type in class["instance_types"].as_array().expect("types") {
-                let instance_type = instance_type.as_str().expect("a type");
+
+            let pools = aws.pools.as_slice();
+            let types: BTreeSet<&str> = pools
+                .iter()
+                .map(|pool| pool.instance_type.as_str())
+                .collect();
+            for instance_type in &types {
                 assert!(
-                    patterns
-                        .iter()
-                        .any(|pattern| iam_like(pattern.as_bytes(), instance_type.as_bytes())),
-                    "{name}: {instance_type} matches no allowed_instance_type_patterns"
+                    matches_any(&allowed, instance_type) && !matches_any(&denied, instance_type),
+                    "{name}: the launch policy refuses {instance_type}"
                 );
             }
-            let root_gib = class["root_volume_gib"].as_u64().expect("GiB");
+            let root = aws.root_volume;
             assert!(
-                root_gib <= max_root_gib,
+                u64::from(root.size_gib().get()) <= max_root_gib,
                 "{name}: root above max_root_volume_gib"
             );
-            let iops = class["root_volume_iops"].as_u64().unwrap_or(0);
-            assert!(iops <= max_iops, "{name}: IOPS above max_root_volume_iops");
-            let throughput = class["root_volume_throughput_mibps"].as_u64().unwrap_or(0);
-            assert!(
-                throughput <= max_throughput,
-                "{name}: throughput above max_root_volume_throughput_mibps"
+            if let Some(performance) = root.performance() {
+                assert!(
+                    u64::from(performance.iops()) <= max_iops,
+                    "{name}: IOPS above max_root_volume_iops"
+                );
+                assert!(
+                    u64::from(performance.throughput_mibps()) <= max_throughput,
+                    "{name}: throughput above max_root_volume_throughput_mibps"
+                );
+            }
+            println!(
+                "{name}: {} pools of {} types, {} to {}",
+                pools.len(),
+                types.len(),
+                pools.first().expect("a pool").instance_type.as_str(),
+                pools.last().expect("a pool").instance_type.as_str(),
             );
-            checked += 1;
         }
     }
-    assert!(checked > 0, "the committed config has AWS classes");
-    assert!(iam_like(b"c6id.*", b"c6id.large"));
+    assert!(!checked.is_empty(), "the committed config has AWS classes");
+    assert!(iam_like(b"c*.*", b"c6id.large"));
     assert!(!iam_like(b"c6id.*", b"c6in.large"));
     assert!(iam_like(b"m?id.*", b"m6id.2xlarge"));
+    assert!(matches_any(&denied, "inf2.xlarge") && matches_any(&allowed, "inf2.xlarge"));
 }
