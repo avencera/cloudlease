@@ -9,7 +9,7 @@ fmt-write:
 # lint native and wasm targets with warnings as errors
 clippy:
     cargo clippy --workspace --all-targets -- -D warnings
-    cargo clippy -p cloudlease-worker -p cloudlease-queue -p cloudlease-test-worker -p cloudlease-machines-worker --target wasm32-unknown-unknown -- -D warnings
+    cargo clippy -p cloudlease-worker -p cloudlease-queue -p cloudlease-test-worker -p cloudlease-machines-worker -p cloudlease-queue-worker --target wasm32-unknown-unknown -- -D warnings
 
 # run the Rust tests
 test:

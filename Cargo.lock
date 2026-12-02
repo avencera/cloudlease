@@ -303,6 +303,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cloudlease-queue-worker"
+version = "0.1.0"
+dependencies = [
+ "cloudlease-core",
+ "cloudlease-provider",
+ "cloudlease-queue",
+ "cloudlease-worker",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "wasm-bindgen",
+ "worker",
+]
+
+[[package]]
 name = "cloudlease-smoke"
 version = "0.1.0"
 dependencies = [
