@@ -6,8 +6,9 @@
 //! Durable Object namespace and the permits through the app's capacity gate object. An owner
 //! that fails or does not answer within [`SweepConfig::owner_timeout`] keeps its resources
 //! below their ceiling until the next sweep. A missing owner binding fails the sweep, but only
-//! after the deletes of resources past their ceiling are tried, since those need no owner's
-//! answer.
+//! after the deletes of resources past their ceiling have run, since those need no owner's
+//! answer. Those deletes keep their delete order, so a resource whose earlier-ranked peer
+//! failed to delete waits for a later sweep.
 
 use std::time::Duration;
 
