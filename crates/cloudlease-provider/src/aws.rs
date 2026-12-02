@@ -297,7 +297,7 @@ impl<C: Ec2> Aws<C> {
         let tags = self.instance_tags(owner, &spec.name);
         let request = CreateFleetRequest {
             launch_template: spec.launch_template.clone(),
-            pools: spec.pools.as_slice().to_vec(),
+            pools: spec.pools.clone(),
             root_volume: spec.root_volume,
             max_price: spec.max_price.clone(),
             user_data: spec.user_data.clone(),

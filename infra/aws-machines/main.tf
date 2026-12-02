@@ -7,6 +7,20 @@ data "aws_ami" "ubuntu" {
     name   = "image-id"
     values = [each.value]
   }
+
+  # the Worker gives a pool the image named for its type's architecture, so an image under the
+  # wrong key would fail every pool of that architecture at launch
+  lifecycle {
+    postcondition {
+      condition     = self.architecture == each.key
+      error_message = "ami_ids.${each.key} is ${self.id}, an image for ${self.architecture}"
+    }
+
+    postcondition {
+      condition     = self.root_device_type == "ebs"
+      error_message = "ami_ids.${each.key} must boot from EBS, so its root can be gp3"
+    }
+  }
 }
 
 locals {

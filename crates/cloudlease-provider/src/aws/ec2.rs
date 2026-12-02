@@ -11,6 +11,7 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 
 use super::{
+    LaunchPools,
     client::{AwsRequestSafety, Ec2Client},
     xml::{
         parse_create_fleet, parse_image, parse_instance_page, parse_instance_type,
@@ -802,8 +803,8 @@ pub struct CreateFleetRequest {
     /// The launch template every pool shares
     pub launch_template: LaunchTemplate,
     /// The pools EC2 may choose from, one launch template override each, with the AMI of
-    /// each pool's architecture
-    pub pools: Vec<SpotPool>,
+    /// each pool's architecture; checked, so a request never exceeds the launch bound
+    pub pools: LaunchPools,
     /// The root volume
     pub root_volume: Gp3RootVolume,
     /// The most the instance may cost per hour in every pool; `None` caps it at the
@@ -1362,7 +1363,7 @@ fn create_fleet_parameters(request: &CreateFleetRequest) -> Vec<(String, String)
             &BASE64.encode(request.user_data.as_str().as_bytes()),
         ),
     ];
-    for (index, pool) in request.pools.iter().enumerate() {
+    for (index, pool) in request.pools.as_slice().iter().enumerate() {
         let prefix = format!("LaunchTemplateConfigs.1.Overrides.{}", index + 1);
         let device = format!("{prefix}.BlockDeviceMapping.1");
         parameters.extend([
@@ -1444,8 +1445,8 @@ mod tests {
     use super::{
         AmiId, Architecture, AvailabilityZone, AwsSpotInstanceRequestType, AwsTag,
         CreateFleetRequest, CreateFleetResponse, Ec2, Gp3Error, Gp3Performance, Gp3RootVolume,
-        InstanceFilter, InstanceType, LaunchImage, LaunchTemplate, LaunchTemplateId, SpotMaxPrice,
-        SpotPool, SubnetId, TcpIngress, UserData,
+        InstanceFilter, InstanceType, LaunchImage, LaunchPools, LaunchTemplate, LaunchTemplateId,
+        SpotMaxPrice, SpotPool, SubnetId, TcpIngress, UserData,
     };
     use crate::{
         aws::client::tests::{FakeTransport, block_on, client, ok, status},
@@ -1504,10 +1505,11 @@ mod tests {
                 id: LaunchTemplateId::parse("lt-0123456789abcdef0").unwrap(),
                 version: NonZeroU32::new(3).unwrap(),
             },
-            pools: vec![
+            pools: LaunchPools::new(vec![
                 pool("c8a.4xlarge", "us-east-1a", "subnet-0000000a", x86),
                 pool("c7g.4xlarge", "us-east-1b", "subnet-0000000b", arm),
-            ],
+            ])
+            .unwrap(),
             root_volume: Gp3RootVolume::baseline(NonZeroU16::new(150).unwrap()),
             max_price: Some(SpotMaxPrice::parse("0.45").unwrap()),
             user_data: UserData::parse("#!/bin/sh").unwrap(),
