@@ -10,6 +10,7 @@ use cloudlease_machines::{
 };
 use cloudlease_worker::{
     aws::{self, WorkersAws},
+    capacity,
     digitalocean::{self, WorkersDigitalOcean},
     error::CloudleaseResult,
     http::{HttpError, json_response},
@@ -19,7 +20,7 @@ use cloudlease_worker::{
 use serde::Serialize;
 use worker::{Env, Response};
 
-use crate::{AWS, CLIENT_TOKENS, CONFIG_VAR, DIGITALOCEAN, LATITUDE, PHOENIXNAP};
+use crate::{AWS, CLIENT_TOKENS, CONFIG_VAR, DIGITALOCEAN, GATE_CONFIG, LATITUDE, PHOENIXNAP};
 
 /// Every provider the Worker has credentials for
 pub type MachineProviders =
@@ -39,12 +40,13 @@ pub fn secret(env: &Env, name: &str) -> Option<String> {
 }
 
 /// Reads and checks `MACHINES_CONFIG` and the class vars it names, each a JSON object or a
-/// string holding one
+/// string holding one, against the configured `HOURLY_SPEND_CAP_CENTS`
 pub fn config(env: &Env) -> Result<MachinesConfig, ApiError> {
     let json =
         json_var(env, CONFIG_VAR).ok_or_else(|| internal(format!("{CONFIG_VAR} is not set")))?;
+    let hourly_cap = capacity::configured_limit(env, GATE_CONFIG).map_err(internal)?;
 
-    MachinesConfig::parse_with_vars(&json, |name| json_var(env, name)).map_err(internal)
+    MachinesConfig::parse_with_vars(&json, hourly_cap, |name| json_var(env, name)).map_err(internal)
 }
 
 /// Reads a JSON var as JSON text, or `None` when it is not set

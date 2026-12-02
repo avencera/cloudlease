@@ -217,11 +217,14 @@ pools in us-east-1f, 1b and 1d; `cargo test -p cloudlease-machines --test wrangl
 -- --nocapture` prints each class's pools. Check the max prices with `aws ec2
 describe-spot-price-history` before a run.
 
-The committed `HOURLY_SPEND_CAP_CENTS` (96) and `run_spend_cap_usd` ($1) are test limits,
-and a run on a large class raises both in the deploy's config. `HOURLY_SPEND_CAP_CENTS` is
-a rate, in cents per hour, over every machine not yet confirmed gone, so at 96 the Worker
-refuses every class above $0.96 an hour with `spend_cap_reached`. `run_spend_cap_usd` is a
-total, the most one run may spend, and is the run's cap when its create sends no
+The committed `HOURLY_SPEND_CAP_CENTS` (600) and `run_spend_cap_usd` ($12) are the live
+limits, and the deploy uses the committed file as is. `HOURLY_SPEND_CAP_CENTS` is a rate, in
+cents per hour, over every machine not yet confirmed gone, so at 600 the Worker refuses
+every class above $6.00 an hour with `spend_cap_reached`. The four 192 vCPU classes
+(`aws-192c` and `aws-192c-x86` at $8.02, `aws-192c-nvme` and `aws-192c-nvme-x86` at $8.51)
+are above it and set `needs_raised_cap`; a run on one raises the hourly cap in the deploy,
+and `run_spend_cap_usd` too for more than an hour. `run_spend_cap_usd` is a total, the most
+one run may spend, and is the run's cap when its create sends no
 `spend_cap_cents`; a client may ask for less but never more. One `aws-96c` at $5.02 an
 hour needs an hourly cap of at least 502, and a two hour run of it needs a total of at least
 $10.04, from `run_spend_cap_usd` or the run's `spend_cap_cents`; a run whose total covers
@@ -413,7 +416,11 @@ alarm for every priority 5 message.
 | `MACHINES_CLASSES_*` | vars, JSON | more classes, `{name: class}`, read only when `MACHINES_CONFIG.class_vars` names the var |
 
 Every class has `price_per_hour_usd` and `max_hours`; its billing increment and boot grace
-are its provider's. Then by `provider`:
+are its provider's. A class above a spend cap, its price in whole cents per hour above
+`HOURLY_SPEND_CAP_CENTS` or one hour of it above `run_spend_cap_usd`, must set
+`"needs_raised_cap": true`, and a class that sets it must be above one; otherwise the config
+does not load. The check reads the configured `HOURLY_SPEND_CAP_CENTS`, not the gate's
+override. Then by `provider`:
 
 - `digitalocean`, the default when `provider` is absent: `{region, size, image,
   ssh_key_ids?}`

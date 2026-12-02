@@ -117,6 +117,22 @@ struct LimitRequest {
     limit: Option<u16>,
 }
 
+/// Reads the gate's configured limit from `config.limit_var`, or its default when the
+/// variable is absent, ignoring any stored override
+pub fn configured_limit(env: &Env, config: CapacityConfig) -> CloudleaseResult<CapacityLimit> {
+    let default = CapacityLimit::new(config.default_limit, config.max_limit)?;
+    let configured = env
+        .var(config.limit_var)
+        .ok()
+        .map(|value| value.to_string());
+
+    Ok(CapacityLimit::parse_configured(
+        configured.as_deref(),
+        default,
+        config.max_limit,
+    )?)
+}
+
 /// The gate logic behind an app's capacity Durable Object
 pub struct CapacityGate {
     state: State,
@@ -244,18 +260,7 @@ impl CapacityGate {
     }
 
     fn configured_limit(&self) -> CloudleaseResult<CapacityLimit> {
-        let default = CapacityLimit::new(self.config.default_limit, self.config.max_limit)?;
-        let configured = self
-            .env
-            .var(self.config.limit_var)
-            .ok()
-            .map(|value| value.to_string());
-
-        Ok(CapacityLimit::parse_configured(
-            configured.as_deref(),
-            default,
-            self.config.max_limit,
-        )?)
+        configured_limit(&self.env, self.config)
     }
 
     async fn rearm(&self, store: &PermitStore, now: UnixMillis) -> CloudleaseResult<()> {
