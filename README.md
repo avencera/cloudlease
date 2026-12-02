@@ -263,7 +263,8 @@ DST_SEED=42 cargo test -p cloudlease-sim --test dst -- --exact replay --nocaptur
 
 A failure prints its seed, the broken invariant, the last 80 events and a replay command
 like the last line, which prints every event of that seed. The command also carries any
-setting the run changed: `DST_FAULTS`, `DST_SABOTAGE`, `DST_ACTIVE_SECS` or `DST_DRAIN_SECS`. Add a seed that once failed to
+setting the run changed: `DST_FAULTS`, `DST_SABOTAGE`, `DST_ACTIVE_MS` or `DST_DRAIN_MS`.
+Add a seed that once failed to
 `REGRESSIONS` in `crates/cloudlease-sim/tests/dst.rs` after fixing it.
 
 ## Not covered yet
