@@ -86,6 +86,8 @@ def _prove_absence(value: dict[str, Any]) -> dict[str, Any]:
 @APP.function(
     image=ADAPTER_IMAGE,
     secrets=[modal.Secret.from_name(ADAPTER_TOKEN_SECRET)],
+    # bounded well inside the controller's SUBMISSION_SETTLE window
+    timeout=300,
 )
 @modal.asgi_app()
 def api() -> FastAPI:
@@ -148,6 +150,8 @@ def api() -> FastAPI:
         value = await body(request, authorization)
         try:
             return await asyncio.to_thread(_prove_absence, value)
+        except SubmissionUncertain as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
         except ProviderConflict as error:
             LOGGER.warning("Modal absence proof rejected: %s", error)
             raise HTTPException(status_code=409, detail=str(error)) from error

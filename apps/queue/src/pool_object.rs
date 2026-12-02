@@ -274,6 +274,9 @@ impl ManagedWorkerPoolDurableObject {
             ProviderAdapter::Modal => None,
         };
         if let Some(vast) = &vast {
+            if pool.draining {
+                vast::end_all_leases(vast)?;
+            }
             self.vast_housekeeping(vast, &sql).await?;
             if !pool.draining {
                 self.check_vast_spend(&sql, &mut pool).await?;
@@ -336,7 +339,13 @@ impl ManagedWorkerPoolDurableObject {
         match step {
             Ok(()) => {
                 save_pool(&sql, &mut pool)?;
-                save_worker(&sql, slot, &row)
+                save_worker(&sql, slot, &row)?;
+                // a cancel that landed mid-pass marked the slots before this pass wrote its
+                // stale row back, so mark them again
+                if pool.draining {
+                    mark_all_draining(&sql)?;
+                }
+                Ok(())
             }
             Err(ReconcileError::Infrastructure(error)) => Err(error),
             Err(ReconcileError::Provider(failure)) => {

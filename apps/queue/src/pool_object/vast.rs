@@ -16,7 +16,7 @@
 
 use cloudlease_core::{
     alarm::{Backoff, Wake},
-    capacity::{AbsenceProof as GateAbsence, AcquireRequest, PermitUnits, ReleaseRequest},
+    capacity::{AbsenceProof as GateAbsence, AcquireRequest, Permit, PermitUnits, ReleaseRequest},
     holding::{Holding, HoldingState},
     ids::{Generation, LeaseId, OwnerId, ResourceId},
     lease::Lease,
@@ -45,7 +45,7 @@ use super::{
     fresh_worker, pool_alert, sha256,
     state::{
         GenerationRow, PoolRow, PoolWorkerRow, load_generation, load_generations, load_workers,
-        save_generation, save_pool, save_worker,
+        save_generation, save_pool, save_worker, stored_draining,
     },
 };
 use crate::{
@@ -107,6 +107,19 @@ pub(super) fn renew_leases(context: &VastContext, sql: &SqlStorage, pool: &PoolR
         if let Ok(renewed) = holding.renew(&lease_id, now, &policy) {
             context.store.put(&renewed, now)?;
         }
+    }
+    Ok(())
+}
+
+/// Ends every live lease of a draining pool, so housekeeping deletes all its instances in
+/// the same passes instead of one slot at a time
+///
+/// Each instance keeps billing until its delete is confirmed, and the spend check's teardown
+/// allowance only covers a teardown that runs in parallel.
+pub(super) fn end_all_leases(context: &VastContext) -> Result<()> {
+    let now = runtime::now();
+    for holding in context.store.list::<VastKind>()? {
+        end_lease(context, holding, now)?;
     }
     Ok(())
 }
@@ -258,10 +271,11 @@ impl ManagedWorkerPoolDurableObject {
                     row.worker.lifecycle = ManagedWorkerLifecycle::Terminating {
                         provider_resource_id,
                     };
-                } else if row
-                    .bootstrap_claims
-                    .as_ref()
-                    .is_some_and(|claims| !claims.is_live_at(now))
+                } else if pool.draining
+                    || row
+                        .bootstrap_claims
+                        .as_ref()
+                        .is_some_and(|claims| !claims.is_live_at(now))
                     || matches!(activity, Some(ManagedWorkerActivity::ClaimsClosed { .. }))
                 {
                     row.worker.lifecycle = ManagedWorkerLifecycle::Terminating {
@@ -489,20 +503,16 @@ impl ManagedWorkerPoolDurableObject {
             .as_millis();
         let ttl = std::time::Duration::from_millis(lease_end.saturating_sub(now.as_millis()))
             .saturating_add(PERMIT_MARGIN);
-        let acquired = context
-            .gate
-            .acquire(&AcquireRequest {
-                owner_id: owner,
-                generation,
-                ttl_ms: u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX),
-                units,
-            })
-            .await;
+        let request = AcquireRequest {
+            owner_id: owner,
+            generation,
+            ttl_ms: u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX),
+            units,
+        };
+        let acquired = context.gate.acquire(&request).await;
         match acquired {
             Ok(Acquired::Granted(permit)) => {
-                let mut generation_row = require_generation(sql, generation)?;
-                generation_row.permit = Some(permit);
-                save_generation(sql, &generation_row)?;
+                record_permit(sql, generation, permit)?;
             }
             Ok(Acquired::Exhausted) => {
                 abandon_unrented(context, sql, row, slot, generation, now).await?;
@@ -514,9 +524,21 @@ impl ManagedWorkerPoolDurableObject {
                 )));
             }
             Err(error) => {
+                // the gate grants once per owner and generation, so asking again recovers a
+                // permit whose answer was lost, and abandoning the generation returns it now
+                // instead of leaving it held until its TTL
+                if let Ok(Acquired::Granted(permit)) = context.gate.acquire(&request).await {
+                    record_permit(sql, generation, permit)?;
+                }
                 abandon_unrented(context, sql, row, slot, generation, now).await?;
                 return Err(error.into());
             }
+        }
+        if stored_draining(sql)? {
+            // the pool was cancelled while this pass waited; the draining pass settles the slot
+            abandon_unrented(context, sql, row, slot, generation, now).await?;
+            pool.draining = true;
+            return Ok(());
         }
 
         let created = owner::create(
@@ -878,6 +900,12 @@ async fn abandon_unrented(
     end_generation(sql, generation, now)?;
     return_permit(context, sql, generation).await?;
     Ok(())
+}
+
+fn record_permit(sql: &SqlStorage, generation: Generation, permit: Permit) -> Result<()> {
+    let mut row = require_generation(sql, generation)?;
+    row.permit = Some(permit);
+    save_generation(sql, &row)
 }
 
 /// Returns a generation's permit, reporting whether none is left outstanding

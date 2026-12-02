@@ -155,7 +155,22 @@ The queue crates came from CloudDeck, and existing workers and callers keep work
   inspection whose `service` or `service_endpoint` is anything but `null` or omitted is
   refused. Requests still serialize `"service": null`, so their digests do not change.
 - A managed pool request may carry `spend_cap_cents`. It is omitted when absent, so a
-  request without one keeps its bytes and digest.
+  request without one keeps its bytes and digest. Only Vast.ai pools take one.
+- Worker profiles must name the `egress` network policy. An `isolated` worker could never
+  reach its bootstrap URL, so that policy no longer parses.
+
+Queue state does not move between deployments. The `cloudlease-queue` Worker starts with
+empty Durable Objects, so cut over from a CloudDeck queue Worker by draining instead of
+migrating:
+
+1. stop creating queues and managed pools on the CloudDeck Worker
+2. let its queues finish, or cancel their pools, until every pool reports exact absence
+3. deploy `cloudlease-queue`, re-register worker profiles, and point callers, workers and
+   the dashboard at it
+
+Running both Workers side by side is safe meanwhile: neither reads the other's state, and
+the cloudlease sweep deletes only instances labelled with its own `CLOUDLEASE_TAG_PREFIX`
+(`clq`).
 - A Vast.ai worker profile cannot name `allowed_secrets`, since its host can read them, and
   the queue renders it only through `WorkerProfile::vast_instance_spec` into a
   `VastInstanceSpec` with an `UntrustedBoot`. Modal profiles keep naming Modal-side

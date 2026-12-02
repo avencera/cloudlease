@@ -53,5 +53,38 @@ describe('queue upstream transport', () => {
     const request = publicFetch.mock.calls[0]![0];
     expect(request.url).toBe('https://public.example.com/v1/queues');
     expect(request.headers.get('authorization')).toBe(`Bearer ${token}`);
+    expect(request.redirect).toBe('manual');
+  });
+
+  test.each([
+    'http://public.example.com',
+    'ftp://public.example.com',
+    'https://user:pw@public.example.com'
+  ])('refuses %s, which would expose the operator token', async (url) => {
+    const publicFetch = vi.fn<(request: Request) => Promise<Response>>();
+    await expect(
+      upstream(
+        {
+          fetch: publicFetch as unknown as typeof fetch,
+          platform: platform({ CLOUDLEASE_QUEUE_BASE_URL: url })
+        },
+        '/v1/queues'
+      )
+    ).rejects.toMatchObject({ status: 503, code: 'not_configured' });
+    expect(publicFetch).not.toHaveBeenCalled();
+  });
+
+  test('allows plain HTTP to a local wrangler dev', async () => {
+    const publicFetch = vi.fn<(request: Request) => Promise<Response>>(async () =>
+      Response.json({ ok: true })
+    );
+    await upstream(
+      {
+        fetch: publicFetch as unknown as typeof fetch,
+        platform: platform({ CLOUDLEASE_QUEUE_BASE_URL: 'http://127.0.0.1:8787' })
+      },
+      '/v1/queues'
+    );
+    expect(publicFetch.mock.calls[0]![0].url).toBe('http://127.0.0.1:8787/v1/queues');
   });
 });

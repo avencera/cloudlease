@@ -19,10 +19,13 @@ All routes are `POST` and require `Authorization: Bearer <token>`.
 | `/v1/terminate_worker` | `{"provider_resource_id": str, "acknowledged": true}` |
 | `/v1/prove_absence` | `{"proof": {"launch_id": str, "provider_resource_id": str \| null, "observed_at_unix_seconds": int, "evidence_digest": str}}` |
 
-Errors: `401` bad token, `409` request or provider-state conflict, `503`
-(`ensure_worker` only) when a create may have been accepted but the named
-Sandbox is not visible yet. A `503` fences the launch: the adapter never
-resubmits a create for that launch id.
+Errors: `401` bad token, `409` request or provider-state conflict, `503` when
+an answer is not safe yet. `ensure_worker` answers `503` when a create may
+have been accepted but the named Sandbox is not visible, or when another
+create for the same launch is still in flight; it fences the launch, so the
+adapter never resubmits a create for that launch id. `prove_absence` answers
+`503` while a create for the launch has not reported back, for up to 15
+minutes after it started.
 
 ## Identity and recovery
 
@@ -30,8 +33,14 @@ Each launch maps to the Sandbox name `cloudlease-<launch_id>` inside the
 profile's Modal app. `ensure_worker` returns an existing named Sandbox before
 creating, and records a submission marker in a Modal `Dict` before every
 create so an ambiguous create is recovered by name or reported as uncertain.
+Only the first concurrent `ensure_worker` to write the marker creates.
 `prove_absence` requires both the exact object id and the deterministic name
-to be absent or exited.
+to be absent or exited, and refuses while a create could still land: until the
+create returns and marks its submission settled, or 15 minutes pass, which
+outlasts the adapter function's 300-second timeout.
+
+Every worker needs public egress to reach its bootstrap URL, so profiles must
+name the `egress` network policy; `isolated` is refused.
 
 ## Secrets
 

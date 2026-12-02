@@ -295,4 +295,30 @@ describe("managed Vast.ai pools in miniflare", () => {
     expect(vast.deletesOf(instance)).toHaveLength(1);
     expect((await permits()).filter((permit) => permit.ownerId === queue.poolId)).toEqual([]);
   });
+
+  it("deletes every instance of a stopping pool in the same pass", async () => {
+    // three 30 cent/hour workers fit under the 100 cent hourly gate together
+    const base = await vastProfile();
+    const profile = await vastProfile({ provider: { ...(base.provider as object), max_hourly_price_cents: 30 } });
+    const queue = await createManagedQueue(profile, await putProfile(profile), { capacity: 3 });
+    const running = await reconcileUntil(
+      queue.poolId,
+      (current) =>
+        current.workers.every(
+          (worker) => worker.lifecycle.state === "launching" && typeof worker.lifecycle.provider_resource_id === "string",
+        ),
+      20,
+    );
+    const instances = running.workers.map((worker) => Number(worker.lifecycle.provider_resource_id));
+    expect(new Set(instances).size).toBe(3);
+
+    await call("POST", `/v1/managed-pools/${queue.poolId}/cancel`, OPERATOR);
+    // the first pass ends every lease, so teardown does not wait for each slot's turn: one
+    // slot a pass would need four passes before its first delete
+    await reconcileUntil(queue.poolId, () => vast.deletesOf(...instances).length === 3, 2);
+
+    const absent = await reconcileUntil(queue.poolId, (current) => current.exact_absence_proved, 20);
+    expect(absent.workers.map((worker) => worker.lifecycle.state)).toEqual(["absent", "absent", "absent"]);
+    expect((await permits()).filter((permit) => permit.ownerId === queue.poolId)).toEqual([]);
+  });
 });
