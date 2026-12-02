@@ -2,14 +2,14 @@
 //!
 //! - `cargo test -p cloudlease-sim --test dst` runs the fixed seeds
 //! - `DST_SEED=<seed> cargo test -p cloudlease-sim --test dst -- --exact replay --nocapture` replays
-//!   one seed and prints every event; add `DST_FAULTS=id-read-lag` for the fault outside the
-//!   provider contract
+//!   one seed and prints every event; a failure's replay line also carries `DST_FAULTS` or
+//!   `DST_SABOTAGE` when its run used them
 //! - `DST_SEEDS=<count> [DST_SEED_START=<first>] cargo test --release -p cloudlease-sim
 //!   --test dst seed_sweep -- --ignored --nocapture` runs many more seeds
 
 use std::env;
 
-use cloudlease_sim::{Config, Failure, Faults, Sabotage, Stats, replay_command, run};
+use cloudlease_sim::{Config, Failure, Faults, Sabotage, Stats, run};
 
 /// Seeds every CI run checks
 const FIXED_SEEDS: u64 = 64;
@@ -101,7 +101,20 @@ fn a_permit_returned_before_deletion_is_caught() {
         failure.message.contains("runs with no permit counting it"),
         "{failure}"
     );
-    assert!(failure.to_string().contains(&replay_command(failure.seed)));
+    let replay = format!(
+        "DST_SABOTAGE=return-permit-on-release DST_SEED={} cargo test -p cloudlease-sim",
+        failure.seed
+    );
+    assert!(failure.to_string().contains(&replay), "{failure}");
+    let replayed = Config::default()
+        .with_env(None, Some("return-permit-on-release"))
+        .expect("a known sabotage");
+    assert_eq!(
+        run(failure.seed, &replayed)
+            .err()
+            .map(|again| again.message),
+        Some(failure.message)
+    );
 }
 
 #[test]
@@ -126,17 +139,15 @@ fn replay() {
     let Some(seed) = env_u64("DST_SEED") else {
         return;
     };
-    // DST_FAULTS=id-read-lag replays a seed with the faults outside the provider contract
-    let faults = match env::var("DST_FAULTS").as_deref() {
-        Ok("id-read-lag") => Faults { id_read_lag: true },
-        Ok(other) => panic!("DST_FAULTS knows only id-read-lag, not {other:?}"),
-        Err(_) => Faults::default(),
-    };
     let config = Config {
         verbose: true,
-        faults,
         ..Config::default()
-    };
+    }
+    .with_env(
+        env::var("DST_FAULTS").ok().as_deref(),
+        env::var("DST_SABOTAGE").ok().as_deref(),
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
 
     let summary = check(seed, &config);
     eprintln!("seed {seed} held every invariant: {summary:?}");

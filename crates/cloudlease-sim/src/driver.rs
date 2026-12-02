@@ -60,11 +60,56 @@ pub struct Summary {
     pub stats: Stats,
 }
 
+impl Config {
+    /// Applies the `DST_FAULTS` and `DST_SABOTAGE` settings a replay command carries
+    pub fn with_env(self, faults: Option<&str>, sabotage: Option<&str>) -> Result<Self, String> {
+        let faults = match faults {
+            None | Some("") => Faults::default(),
+            Some("id-read-lag") => Faults { id_read_lag: true },
+            Some(other) => return Err(format!("DST_FAULTS knows only id-read-lag, not {other:?}")),
+        };
+        let sabotage = match sabotage {
+            None | Some("") => None,
+            Some("return-permit-on-release") => Some(Sabotage::ReturnPermitOnRelease),
+            Some("keep-permits") => Some(Sabotage::KeepPermits),
+            Some(other) => return Err(format!("unknown DST_SABOTAGE {other:?}")),
+        };
+
+        Ok(Self {
+            faults,
+            sabotage,
+            ..self
+        })
+    }
+
+    /// The command that replays `seed` under this configuration with every event printed
+    #[must_use]
+    pub fn replay_command(&self, seed: u64) -> String {
+        let mut settings = String::new();
+        if self.faults.id_read_lag {
+            settings.push_str("DST_FAULTS=id-read-lag ");
+        }
+        match self.sabotage {
+            Some(Sabotage::ReturnPermitOnRelease) => {
+                settings.push_str("DST_SABOTAGE=return-permit-on-release ");
+            }
+            Some(Sabotage::KeepPermits) => settings.push_str("DST_SABOTAGE=keep-permits "),
+            None => {}
+        }
+
+        format!(
+            "{settings}DST_SEED={seed} cargo test -p cloudlease-sim --test dst -- --exact replay --nocapture"
+        )
+    }
+}
+
 /// A broken invariant and how to replay it
 #[derive(Clone, Debug)]
 pub struct Failure {
     /// The seed that reproduces it
     pub seed: u64,
+    /// The command that replays it
+    pub replay: String,
     /// The simulated time it broke at, since the start
     pub at: String,
     /// The invariant and how it broke
@@ -80,7 +125,7 @@ impl fmt::Display for Failure {
             "seed {} broke an invariant at {}: {}",
             self.seed, self.at, self.message
         )?;
-        writeln!(formatter, "replay: {}", replay_command(self.seed))?;
+        writeln!(formatter, "replay: {}", self.replay)?;
         writeln!(formatter, "last events:")?;
         for line in &self.trace {
             writeln!(formatter, "  {line}")?;
@@ -88,12 +133,6 @@ impl fmt::Display for Failure {
 
         Ok(())
     }
-}
-
-/// The command that replays one seed with every event printed
-#[must_use]
-pub fn replay_command(seed: u64) -> String {
-    format!("DST_SEED={seed} cargo test -p cloudlease-sim --test dst -- --exact replay --nocapture")
 }
 
 #[derive(Clone, Debug)]
@@ -180,6 +219,7 @@ pub fn run(seed: u64, config: &Config) -> Result<Summary, Failure> {
         .and_then(|()| check::drained(&world))
         .map_err(|message| Failure {
             seed,
+            replay: config.replay_command(seed),
             at: elapsed(world.now),
             message,
             trace: world.trace(),

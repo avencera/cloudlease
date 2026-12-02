@@ -15,6 +15,10 @@ clippy:
 test:
     cargo test --workspace
 
+# run more simulation seeds than CI does, in release mode
+dst seeds="10000":
+    DST_SEEDS={{seeds}} cargo test --release -p cloudlease-sim --test dst seed_sweep -- --ignored --nocapture
+
 # build the test, machines and queue Workers and run their miniflare suites
 test-worker:
     pnpm install --frozen-lockfile
