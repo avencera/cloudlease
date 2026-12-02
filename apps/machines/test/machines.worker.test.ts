@@ -91,6 +91,7 @@ describe("cloudlease machines in miniflare", () => {
       latitude: true,
       aws: true,
       ntfy: true,
+      operator: true,
     });
   });
 

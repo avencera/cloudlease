@@ -125,6 +125,33 @@ impl fmt::Display for MicroUsd {
     }
 }
 
+/// An exact amount on the wire: a decimal dollar string with six places, such as `"1.250000"`
+///
+/// [`MicroUsd`]'s own `Display` rounds up to the cent for messages; a report that adds
+/// amounts up needs them exact.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Dollars(pub MicroUsd);
+
+impl Serialize for Dollars {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let micros = self.0.micros();
+        serializer.collect_str(&format_args!(
+            "{}.{:06}",
+            micros / MICROS_PER_DOLLAR,
+            micros % MICROS_PER_DOLLAR
+        ))
+    }
+}
+
+impl<'de> Deserialize<'de> for Dollars {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        MicroUsd::parse_dollars(&value)
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 /// How a provider turns a machine's life into billed time
 ///
 /// Every started increment is billed in full, so a machine is billed from the first instant
@@ -297,6 +324,38 @@ pub struct BilledLife {
     pub gone_at: Option<UnixMillis>,
 }
 
+impl BilledLife {
+    /// What the machine was billed for the increments that started from `since` to `until`,
+    /// both included
+    ///
+    /// It is the machine's bill as of `until` less its bill just before `since`, so an
+    /// increment counts in the window it starts in, whole, and a window from before the
+    /// machine's creation gives the same figure as [`Spend::of`].
+    #[must_use]
+    pub fn billed_within(
+        self,
+        billing: Billing,
+        price_per_hour: MicroUsd,
+        since: UnixMillis,
+        until: UnixMillis,
+    ) -> MicroUsd {
+        let as_of = |at: UnixMillis| {
+            if at < self.from {
+                return MicroUsd::ZERO;
+            }
+            let to = self.gone_at.map_or(at, |gone_at| gone_at.min(at));
+            billing.billed(price_per_hour, self.from, to)
+        };
+        let before = since
+            .as_millis()
+            .checked_sub(1)
+            .and_then(UnixMillis::new)
+            .map_or(MicroUsd::ZERO, as_of);
+
+        MicroUsd(as_of(until).0.saturating_sub(before.0))
+    }
+}
+
 /// A run's spend at one moment
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Spend {
@@ -451,6 +510,59 @@ mod tests {
             Err(MoneyError::TooLarge)
         );
         assert_eq!(dollars("12.341").to_string(), "$12.35");
+    }
+
+    #[test]
+    fn a_window_counts_the_increments_that_start_in_it() {
+        let price = dollars("1");
+        let gone = |from: u64, gone: u64| BilledLife {
+            from: at(from),
+            gone_at: Some(at(gone)),
+        };
+
+        // a phoenixNAP server from hour 1 to 3h30m bills hours 1, 2 and 3 as they start
+        let server = gone(HOUR, 3 * HOUR + HOUR / 2);
+        assert_eq!(
+            server.billed_within(PNAP, price, at(0), at(10 * HOUR)),
+            dollars("3")
+        );
+        assert_eq!(
+            server.billed_within(PNAP, price, at(HOUR + 1), at(10 * HOUR)),
+            dollars("2")
+        );
+        assert_eq!(
+            server.billed_within(PNAP, price, at(2 * HOUR), at(2 * HOUR)),
+            dollars("1")
+        );
+        assert_eq!(
+            server.billed_within(PNAP, price, at(4 * HOUR), at(10 * HOUR)),
+            MicroUsd::ZERO
+        );
+        assert_eq!(
+            server.billed_within(PNAP, price, at(0), at(HOUR - 1)),
+            MicroUsd::ZERO
+        );
+
+        // a live droplet bills by the second up to the window's end
+        let droplet = live(HOUR);
+        assert_eq!(
+            droplet.billed_within(DO, dollars("36"), at(HOUR + 60_000), at(HOUR + 90_000)),
+            dollars("0.31")
+        );
+        assert_eq!(
+            droplet.billed_within(DO, dollars("36"), at(0), at(HOUR + 90_000)),
+            Spend::of(DO, dollars("36"), [droplet], at(HOUR + 90_000)).accrued
+        );
+    }
+
+    #[test]
+    fn dollars_cross_the_wire_exactly() {
+        let amount = super::Dollars(dollars("12.341"));
+        assert_eq!(serde_json::to_string(&amount).unwrap(), "\"12.341000\"");
+        assert_eq!(
+            serde_json::from_str::<super::Dollars>("\"0.000001\"").unwrap(),
+            super::Dollars(MicroUsd::new(1))
+        );
     }
 
     #[test]

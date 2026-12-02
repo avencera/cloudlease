@@ -29,6 +29,7 @@ use cloudlease_machines::{
         Admission, Admitted, LeaseEnd, MachineEntry, MachineRecord, RunEnd, RunRecord, admit,
         confirm, end_lease, lease_view, presence_target, presence_wake, run_spend, run_view,
     },
+    spend::{IndexedRun, SpendWindow, run_spend_within},
     time::Timestamp,
     token::LeaseToken,
     wire::{
@@ -60,10 +61,12 @@ use crate::{
     app::{
         alerts::notify,
         api::CALL_PATH,
+        index::record_run,
         settings::{
             MachineProviders, answer, aws, config, error_response, internal, latitude, phoenixnap,
             provider,
         },
+        spend::RUN_SPEND_PATH,
     },
 };
 
@@ -87,6 +90,21 @@ impl DurableObject for Run {
             let holdings = HoldingStore::open(self.state.storage().sql())?;
             return owner::answer_sweep::<MachineKind>(&holdings, &mut request, runtime::now())
                 .await;
+        }
+        if request.method() == Method::Post && path == RUN_SPEND_PATH {
+            let window: SpendWindow = match read_json(&mut request).await {
+                Ok(window) => window,
+                Err(error) => return error.into_response(),
+            };
+            let stores = Stores::open(&self.state)?;
+            return match stores.load()? {
+                Some(loaded) => answer(
+                    200,
+                    &run_spend_within(&loaded.run, &loaded.entries(), window),
+                )
+                .or_else(|error| error_response(&error)),
+                None => error_response(&ApiError::new(ErrorCode::RunNotFound, "no such run")),
+            };
         }
         if request.method() != Method::Post || path != CALL_PATH {
             return error_response(&ApiError::new(ErrorCode::NotFound, "no such route"));
@@ -249,7 +267,7 @@ impl Run {
 
         match action {
             RunAction::Create(request) => {
-                Self::create_run(&stores, &self.env, &caller, &run, request, now)
+                Self::create_run(&stores, &self.env, &caller, &run, request, now).await
             }
             RunAction::Read => {
                 let loaded = client_run(&stores, &caller)?;
@@ -272,7 +290,7 @@ impl Run {
         }
     }
 
-    fn create_run(
+    async fn create_run(
         stores: &Stores,
         env: &Env,
         caller: &Caller,
@@ -289,6 +307,8 @@ impl Run {
         }
         if let Some(loaded) = stores.load().map_err(internal)? {
             if loaded.run.app == *app && loaded.run.matches(&request) {
+                // the first attempt may have failed to index the run
+                index_run(env, &loaded.run).await?;
                 return answer(200, &loaded.view(now));
             }
             return Err(ApiError::new(
@@ -328,6 +348,9 @@ impl Run {
             create_failure_alerted: false,
         };
         stores.runs.put_run(&run).map_err(internal)?;
+        // after the write, so a concurrent retry finds the run; a failure here answers 500
+        // and the client's retry indexes it
+        index_run(env, &run).await?;
 
         answer(201, &run_view(&run, &[], now))
     }
@@ -360,6 +383,10 @@ impl Run {
         request: CreateMachineRequest,
         now: UnixMillis,
     ) -> Answer {
+        // every run that admits a machine is in the index, whether or not its create indexed
+        // it; this comes before the run is loaded for admission, so no other create can
+        // change the run's machines between the load and the admission check
+        index_run(&self.env, &client_run(stores, caller)?.run).await?;
         let loaded = client_run(stores, caller)?;
         let boot = Boot::new(request.boot.clone())
             .map_err(|error| ApiError::new(ErrorCode::InvalidBoot, error.to_string()))?;
@@ -1038,6 +1065,13 @@ impl Run {
 
         rearm(&self.state.storage(), wakes, now).await
     }
+}
+
+/// Records the run in the run index, or fails the request so its retry tries again
+async fn index_run(env: &Env, run: &RunRecord) -> Result<(), ApiError> {
+    record_run(env, &IndexedRun::of(run))
+        .await
+        .map_err(|error| internal(format!("the run index did not record the run: {error}")))
 }
 
 /// What a machine create reads from the configuration

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { cloudflareTest } from "@cloudflare/vitest-pool-workers";
 import { defineConfig } from "vitest/config";
 
-const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
+export const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
 
 // the phoenixNAP credentials and fake API; a Worker without them refuses phoenixNAP classes
 export const PHOENIXNAP_BINDINGS = {

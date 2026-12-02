@@ -11,6 +11,8 @@
 //!   permits.
 //! - **`Gate`** Durable Object: the core capacity gate, weighted in cents per hour, whose
 //!   limit is the hourly spend cap.
+//! - **`RunIndex`** Durable Object: every run, recorded before the run admits a machine, so
+//!   the operator's spend report (`GET /v1/spend`) can find the runs to ask.
 //! - **`Monitor`** Durable Object: consecutive sweep failures, so a failing owner alerts on
 //!   its third sweep in a row rather than on every one.
 //! - A cron sweep every 5 minutes that deletes every resource with the app's tag prefix that
@@ -46,10 +48,18 @@ pub const MONITOR: &str = "MONITOR";
 /// The name of the one monitor object
 pub const MONITOR_OBJECT: &str = "global";
 
+/// The namespace binding of the run index
+pub const RUN_INDEX: &str = "RUN_INDEX";
+/// The name of the one run index object
+pub const RUN_INDEX_OBJECT: &str = "global";
+
 /// The variable holding the JSON configuration
 pub const CONFIG_VAR: &str = "MACHINES_CONFIG";
 /// The secret mapping each client app to the SHA-256 of its token
 pub const CLIENT_TOKENS: &str = "CLIENT_TOKENS";
+/// The optional secret holding the SHA-256 (lowercase hex) of the operator token, the
+/// read-only bearer of `GET /v1/spend`; without it the route refuses every caller
+pub const OPERATOR_TOKEN_SHA256: &str = "OPERATOR_TOKEN_SHA256";
 /// The secret holding the ntfy topic URL
 pub const NTFY_URL: &str = "NTFY_URL";
 /// The optional secret holding an ntfy access token
@@ -113,6 +123,16 @@ pub const SWEEP: SweepConfig<'static> = SweepConfig {
     // only keeps its resources below their ceiling until the next sweep
     owner_timeout: Duration::from_secs(5),
 };
+
+/// How long the spend report waits on one run object before listing it as unanswered
+///
+/// A run object answers from its own SQLite, as it does the sweep, so 5 seconds means it is
+/// stalled.
+pub const SPEND_RUN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How many run objects the spend report asks at once, the Workers limit on simultaneous
+/// open connections, so a call waiting for a connection never runs down its own timeout
+pub const SPEND_FANOUT: usize = 6;
 
 /// How long a pending create may wait on the gate before a retry of the same request takes
 /// it over

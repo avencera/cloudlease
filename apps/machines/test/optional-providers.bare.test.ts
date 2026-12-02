@@ -59,8 +59,16 @@ describe("a Worker without phoenixNAP or Latitude.sh credentials and with broken
       phoenixnap: false,
       latitude: false,
       aws: false,
+      // the spend report is optional, so an unset operator token is no failure
+      operator: null,
     });
     await expectError(await call("POST", "/v1/runs", CLIENT, runBody({ class: "metal" })), 400, "unknown_class");
+  });
+
+  it("refuses every bearer on the spend report while no operator token is set", async () => {
+    const since = new Date(Date.now() - 60_000).toISOString();
+    await expectError(await call("GET", `/v1/spend?since=${since}`, "operator-test"), 401, "unauthorized");
+    await expectError(await call("GET", `/v1/spend?since=${since}`, CLIENT), 403, "forbidden");
   });
 
   it("sweeps broken AWS settings as a provider it cannot list, and alerts", async () => {

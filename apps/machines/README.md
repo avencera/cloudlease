@@ -12,7 +12,8 @@ The rules live in `crates/cloudlease-machines`; this crate is the Worker around 
 
 Every route but health takes `Authorization: Bearer <token>`. A client token belongs to one
 app and sees only that app's runs; a lease token is written into its machine's
-`/etc/cloudlease/lease.json` and works only on that lease.
+`/etc/cloudlease/lease.json` and works only on that lease. The operator token reads the spend
+report of every app and nothing else.
 
 | Route | Credential | Answer |
 | --- | --- | --- |
@@ -23,7 +24,8 @@ app and sees only that app's runs; a lease token is written into its machine's
 | `GET /v1/leases/{lease_id}` | client, or the lease's token | `200` lease; `410` to the lease token once the lease ended |
 | `POST /v1/leases/{lease_id}/release` | client, or the lease's token | `202` lease, `200` if it had already ended |
 | `POST /v1/leases/{lease_id}/renew` | the lease's token only | `200` with `heartbeat_deadline_at`, `hard_deadline_at` and `idle_hold_until`; `410` once ended |
-| `GET /v1/health` | none | `200` or `503` with one boolean per setting; `phoenixnap`, `latitude` and `aws` are `null` when the Worker has no settings for that provider and no class needs them |
+| `GET /v1/spend?since=<RFC 3339>` | operator | `200` spend report (see [Spend report](#spend-report)); a client token answers `403` |
+| `GET /v1/health` | none | `200` or `503` with one boolean per setting; `phoenixnap`, `latitude` and `aws` are `null` when the Worker has no settings for that provider and no class needs them, and `operator` when `OPERATOR_TOKEN_SHA256` is unset |
 
 Bodies:
 
@@ -381,6 +383,50 @@ created. If the class is repriced, rebilled, moved to another provider or remove
 config while the run is open, the run takes no new machines (`409 run_ended`) and the
 client starts a new run.
 
+## Spend report
+
+`GET /v1/spend?since=<RFC 3339>` reports what every run's machines accrued from `since` to
+now, as the caps count it, so it covers machines already gone and leads the providers' own
+billing by hours. It counts what the class price includes (the AWS root volume and IPv4
+address among it) and nothing else, such as egress. `since` may not be in the future.
+
+Run objects cannot be listed, so the `RunIndex` object records each run before it admits a
+machine: at create, and again before each machine create, which also indexes a run whose
+create failed to. A create the index does not take answers `500` and is retried by the
+client. **Runs created before the index was deployed (2026-12-02) are not in it**; their
+spend is missing until they end, at most `max_run_hours` plus cleanup later.
+
+The route asks each indexed run that was not yet released at `since`, six at a time and
+each for at most 5 seconds. A run's spend within the window is the increments of each
+machine's billing that started in it: a phoenixNAP server's hour that started before `since`
+is not counted, and a window that starts before the run's create gives the run's whole
+spend. The answer:
+
+```json
+{
+  "since": "2026-12-01T00:00:00Z",
+  "until": "2026-12-02T18:04:11.523Z",
+  "complete": true,
+  "providers": [
+    {"provider": "aws", "accrued_usd": "6.420000", "per_hour_usd": "3.210000",
+     "runs": 3, "unanswered": 0, "complete": true}
+  ],
+  "runs": [
+    {"run_id": "run_…", "app": "homebased", "name": "blob-beam", "class": "aws-96c-nvme",
+     "provider": "aws", "state": "open", "created_at": "…", "ended_at": null,
+     "accrued_usd": "6.420000", "per_hour_usd": "3.210000"}
+  ],
+  "unanswered": []
+}
+```
+
+Amounts are exact dollar strings with six decimals. `per_hour_usd` is the class price of
+each machine not yet confirmed gone. `ended_at` is when a released run's last machine was
+confirmed gone, or its end when that is later. A run that fails or does not answer in time
+is listed in `unanswered` with the error, its provider's `complete` and the report's are
+`false`, and nothing of it is in the totals. A report marks the runs it found released in
+the index, so later windows that start after their end skip them.
+
 ## Alerts
 
 Alerts go to the ntfy topic in `NTFY_URL`, with `NTFY_TOKEN` as a bearer when set, and to
@@ -415,6 +461,7 @@ alarm for every priority 5 message.
 | `CLIENT_TOKENS` | secret | JSON `{app: sha256 hex of its client token}` |
 | `NTFY_URL` | secret | the alert topic URL |
 | `NTFY_TOKEN` | secret, optional | an ntfy access token |
+| `OPERATOR_TOKEN_SHA256` | secret, optional | the sha256 hex of the operator token, the bearer of `GET /v1/spend`; without it the route refuses every caller |
 | `CLOUDLEASE_TAG_PREFIX` | var | the tag prefix; no other cloudlease app may share it |
 | `HOURLY_SPEND_CAP_CENTS` | var | the hourly cap, default 100 |
 | `MACHINES_CONFIG` | var, JSON | `api_base`, `max_run_hours`, `max_machines_per_run`, `run_spend_cap_usd`, `heartbeat_ttl_secs` (default 180, at least 60), `boot_grace_secs` (the boot grace of DigitalOcean classes, default 480, at least the heartbeat window), `aws_launch` (by region, see AWS), `class_vars`, `classes` and the classes each app may use |

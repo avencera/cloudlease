@@ -297,19 +297,26 @@ impl MachineEntry<'_> {
         self.is_live() && !refused
     }
 
-    fn billed_life(&self) -> Option<BilledLife> {
+    /// Returns when every resource of the machine was confirmed gone, once it was admitted
+    /// and released
+    #[must_use]
+    pub fn released_at(&self) -> Option<UnixMillis> {
+        match self.holding.map(Holding::state) {
+            Some(HoldingState::Released { at, .. }) => Some(*at),
+            _ => None,
+        }
+    }
+
+    /// Returns the machine's billed life, or `None` when no resource of it was billed
+    #[must_use]
+    pub fn billed_life(&self) -> Option<BilledLife> {
         let admitted = self
             .record
             .admitted()
             .filter(|admitted| !admitted.out_of_stock)?;
-        let gone_at = match self.holding.map(Holding::state) {
-            Some(HoldingState::Released { at, .. }) => Some(*at),
-            _ => None,
-        };
-
         Some(BilledLife {
             from: admitted.created_at,
-            gone_at,
+            gone_at: self.released_at(),
         })
     }
 }

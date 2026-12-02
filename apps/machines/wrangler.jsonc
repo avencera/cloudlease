@@ -10,10 +10,15 @@
     "bindings": [
       { "name": "RUNS", "class_name": "Run" },
       { "name": "GATE", "class_name": "Gate" },
-      { "name": "MONITOR", "class_name": "Monitor" }
+      { "name": "MONITOR", "class_name": "Monitor" },
+      { "name": "RUN_INDEX", "class_name": "RunIndex" }
     ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Run", "Gate", "Monitor"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Run", "Gate", "Monitor"] },
+    // the run index, for the operator's spend report; runs created before it are not in it
+    { "tag": "v2", "new_sqlite_classes": ["RunIndex"] }
+  ],
   // the tag sweep's cadence
   "triggers": {
     "crons": ["*/5 * * * *"]
@@ -23,7 +28,8 @@
   // optionally NTFY_TOKEN, PNAP_CLIENT_ID with PNAP_CLIENT_SECRET for phoenixNAP classes,
   // LATITUDE_API_KEY with LATITUDE_PROJECT (the project's proj_ ID) for Latitude.sh classes, and
   // AWS_ACCESS_KEY_ID with AWS_SECRET_ACCESS_KEY (the cloudlease-machines IAM user from
-  // infra/aws-machines) for AWS classes, which also need the var AWS_REGIONS
+  // infra/aws-machines) for AWS classes, which also need the var AWS_REGIONS, and optionally
+  // OPERATOR_TOKEN_SHA256, the sha256 hex of the read-only bearer of GET /v1/spend
   "vars": {
     // every resource this Worker creates or sweeps carries tags with this prefix; no other
     // cloudlease app may use it

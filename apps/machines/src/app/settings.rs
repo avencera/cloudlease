@@ -5,7 +5,7 @@ use std::fmt::Display;
 use cloudlease_machines::{
     config::MachinesConfig,
     provider::{Optional, Providers},
-    token::ClientTokens,
+    token::{ClientTokens, TokenHash},
     wire::{ApiError, ErrorCode},
 };
 use cloudlease_worker::{
@@ -20,7 +20,10 @@ use cloudlease_worker::{
 use serde::Serialize;
 use worker::{Env, Response};
 
-use crate::{AWS, CLIENT_TOKENS, CONFIG_VAR, DIGITALOCEAN, GATE_CONFIG, LATITUDE, PHOENIXNAP};
+use crate::{
+    AWS, CLIENT_TOKENS, CONFIG_VAR, DIGITALOCEAN, GATE_CONFIG, LATITUDE, OPERATOR_TOKEN_SHA256,
+    PHOENIXNAP,
+};
 
 /// Every provider the Worker has credentials for
 pub type MachineProviders =
@@ -37,6 +40,16 @@ pub fn secret(env: &Env, name: &str) -> Option<String> {
         .map(|value| value.to_string())
         .or_else(|_| env.var(name).map(|value| value.to_string()))
         .ok()
+}
+
+/// Reads the operator token's hash, or `None` when `OPERATOR_TOKEN_SHA256` is not set
+pub fn operator_token(env: &Env) -> Result<Option<TokenHash>, ApiError> {
+    secret(env, OPERATOR_TOKEN_SHA256)
+        .map(|hex| {
+            TokenHash::parse_hex(hex.trim())
+                .map_err(|error| internal(format!("{OPERATOR_TOKEN_SHA256}: {error}")))
+        })
+        .transpose()
 }
 
 /// Reads and checks `MACHINES_CONFIG` and the class vars it names, each a JSON object or a
