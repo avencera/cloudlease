@@ -1,0 +1,111 @@
+# cloudlease queue
+
+A Cloudflare Worker that runs work queues and the managed worker pools that drain them. It
+speaks CloudDeck's queue protocol (v2 and v3) byte for byte, so existing CloudDeck clients,
+workers and the queue dashboard keep working against it. The queue rules live in
+`crates/cloudlease-queue`; this crate is the Worker around them.
+
+A managed pool launches its workers on one of two providers:
+
+- **Vast.ai**, driven directly through `cloudlease-provider`. Every worker is a
+  `cloudlease-core` holding owned by its pool, so Cloudflare enforces each worker's lifetime
+  and an instance whose pool forgot it is found by its label and deleted.
+- **Modal**, through the external adapter in `providers/modal`, which this Worker calls with
+  four operations: `ensure_worker`, `inspect_worker`, `terminate_worker` and `prove_absence`.
+
+## API
+
+Every route but `GET /v1/ready` decides its authority from `Authorization: Bearer <token>`:
+the admin token, the operator token, or a worker credential.
+
+| Route | Credential |
+| --- | --- |
+| `GET /v1/ready` | admin or operator; `200 {"ready": true}`, `503` when the Worker is not configured |
+| `POST /v1/queues` | admin; creates a queue with external workers |
+| `POST /v1/managed-queues` | admin; creates a queue and the managed pool that drains it |
+| `GET /v1/managed-pools/{pool_id}` | admin or operator; the pool and its workers |
+| `POST /v1/managed-pools/{pool_id}/cancel` | operator; drains the pool |
+| `GET /v1/queues`, `GET /v1/queue-overviews` | operator; the queue catalog |
+| `GET`, `PUT`, `DELETE /v1/queues/{queue_id}` | operator; one catalog entry |
+| `GET /v1/queues/{queue_id}/identity`, `/definition` | admin or operator |
+| `PUT /v1/queues/{queue_id}/operations/{result_export,provider_cleanup}` | operator |
+| `GET /v1/worker-profiles`, `GET /v1/worker-profiles/{profile_id}` | admin or operator |
+| `POST /v1/worker-profiles` | admin |
+| `GET /v1/status?queue_id=` | operator or a worker credential |
+| `POST /v1/work`, `/v1/work/handshake` | a worker credential |
+| `POST /v1/work/bootstrap` | a managed worker's one-time bootstrap token |
+
+## Managed Vast.ai workers
+
+Each launch takes a new holding generation and:
+
+1. checks the pool's spend cap, counting the new worker at its profile's
+   `max_hourly_price_cents`; the cap is the pool's `spend_cap_cents`, else
+   `QUEUE_RUN_SPEND_CAP_CENTS`
+2. starts a lease that ends at the profile's timeout or the queue's deadline, whichever comes
+   first
+3. takes a permit from the `GATE` hourly spend gate, weighted by that price, so all the Vast.ai
+   workers not yet confirmed gone stay within `HOURLY_SPEND_CAP_CENTS`
+4. records the requested slot, then rents
+
+If Vast.ai rents nothing the permit returns at once and the slot retries a minute later. If
+the outcome is uncertain the holding stays, so its instance is found by label and deleted,
+and the slot launches again under a new worker identity. A refused create stops the pool.
+
+The pool renews each running worker's lease every pass. When a worker ends, whether by drain,
+claim fence, deadline, interruption or a missed renewal, its instance is deleted and confirmed
+gone, then the permit returns, the worker's credential is revoked and the slot is marked
+absent with a digest of the evidence. A pool reports exact absence only once every
+generation is settled.
+
+A pool that reaches its spend cap stops: its workers drain and it fails with
+`spend_cap_reached`.
+
+## Sweep and alerts
+
+Every five minutes the cron sweep lists the Vast.ai instances labelled with
+`CLOUDLEASE_TAG_PREFIX`, asks each owning pool whether it still holds them, and deletes the
+ones no pool claims. Alerts go to ntfy at priority 4 or below when:
+
+- a pool reaches its spend cap
+- the hourly spend gate holds a pool back (at most hourly per pool)
+- Vast.ai refuses a create
+- the sweep deletes an orphan
+- the sweep keeps failing to reach a pool or delete an instance (after three passes, then
+  every hour)
+
+## Configuration
+
+`wrangler.jsonc` holds the bindings and vars. Durable Objects: `QUEUES`, `QUEUE_CATALOG`,
+`WORKER_PROFILES`, `MANAGED_POOLS`, `GATE` and `MONITOR`.
+
+| Var | Meaning |
+| --- | --- |
+| `CLOUDLEASE_TAG_PREFIX` | label prefix of every Vast.ai instance this Worker creates or sweeps (`clq`) |
+| `HOURLY_SPEND_CAP_CENTS` | the most the live Vast.ai workers may cost per hour |
+| `QUEUE_RUN_SPEND_CAP_CENTS` | spend cap of a pool that sets none |
+| `VAST_API_URL` | optional Vast.ai API origin |
+
+Secrets, set with `wrangler secret put`. Each `CLOUDLEASE_` name also reads its `CLOUDECK_`
+name, so a CloudDeck deployment's secrets keep working:
+
+| Secret | Meaning |
+| --- | --- |
+| `CLOUDLEASE_ADMIN_TOKEN`, `CLOUDLEASE_OPERATOR_TOKEN` | the two bearer tokens, which must differ |
+| `CLOUDLEASE_BOOTSTRAP_SIGNING_KEY` | signs managed workers' bootstrap tokens |
+| `CLOUDLEASE_PUBLIC_URL` | this Worker's `https://` origin, where managed workers bootstrap |
+| `CLOUDLEASE_MODAL_PROVIDER_URL`, `CLOUDLEASE_MODAL_PROVIDER_TOKEN` | the Modal adapter; Modal pools only |
+| `VAST_API_KEY` | Vast.ai pools only; without it the sweep does nothing |
+| `CLOUDLEASE_SECRET_<NAME>` | `USER:PASSWORD` for a Vast.ai profile whose `registry_auth_secret` is `<NAME>` |
+| `NTFY_URL`, optional `NTFY_TOKEN` | where alerts go |
+
+A registry secret only ever becomes a pull-only login for the image's registry. Vast.ai is
+untrusted, so a Vast.ai profile can't pass worker secrets.
+
+An optional `ARTIFACT_ISSUER` service binding issues result artifact access.
+
+## Build
+
+```sh
+worker-build apps/queue --release
+```

@@ -1,0 +1,62 @@
+{
+  // the queue Worker: work queues, worker profiles, and managed Vast.ai and Modal worker pools
+  "name": "cloudlease-queue",
+  "main": "build/index.js",
+  "compatibility_date": "2026-08-07",
+  "durable_objects": {
+    "bindings": [
+      { "name": "QUEUES", "class_name": "QueueDurableObject" },
+      { "name": "QUEUE_CATALOG", "class_name": "QueueCatalogDurableObject" },
+      { "name": "WORKER_PROFILES", "class_name": "WorkerProfileCatalogDurableObject" },
+      { "name": "MANAGED_POOLS", "class_name": "ManagedWorkerPoolDurableObject" },
+      // the hourly spend gate every Vast.ai worker takes a permit from
+      { "name": "GATE", "class_name": "Gate" },
+      // the alert streaks of the tag sweep
+      { "name": "MONITOR", "class_name": "Monitor" }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "QueueDurableObject",
+        "QueueCatalogDurableObject",
+        "WorkerProfileCatalogDurableObject",
+        "ManagedWorkerPoolDurableObject",
+        "Gate",
+        "Monitor"
+      ]
+    }
+  ],
+  // the Vast.ai tag sweep's cadence
+  "triggers": {
+    "crons": ["*/5 * * * *"]
+  },
+  "observability": { "enabled": true },
+  // secrets, set with `wrangler secret put`; each CLOUDLEASE_ name also reads its CLOUDECK_
+  // name, so an existing CloudDeck deployment's secrets keep working:
+  // - CLOUDLEASE_ADMIN_TOKEN and CLOUDLEASE_OPERATOR_TOKEN: the two bearer tokens, which must
+  //   differ
+  // - CLOUDLEASE_BOOTSTRAP_SIGNING_KEY: signs managed workers' one-time bootstrap tokens
+  // - CLOUDLEASE_PUBLIC_URL: this Worker's https:// origin, where managed workers bootstrap
+  // - CLOUDLEASE_MODAL_PROVIDER_URL and CLOUDLEASE_MODAL_PROVIDER_TOKEN: the Modal adapter in
+  //   providers/modal, needed only for Modal pools
+  // - VAST_API_KEY: needed only for Vast.ai pools; without it the sweep does nothing
+  // - CLOUDLEASE_SECRET_<NAME>: `USER:PASSWORD` for a Vast.ai profile whose
+  //   registry_auth_secret is <NAME>; it becomes a pull-only registry login and is never
+  //   passed to the worker
+  // - NTFY_URL, and optionally NTFY_TOKEN: where alerts go
+  // An optional ARTIFACT_ISSUER service binding issues result artifact access; without it
+  // artifact access answers that the issuer is unavailable, so the caller retries
+  "vars": {
+    // every Vast.ai instance this Worker creates or sweeps carries labels with this prefix; no
+    // other cloudlease app may use it
+    "CLOUDLEASE_TAG_PREFIX": "clq",
+    // the most the Vast.ai workers not yet confirmed gone may cost per hour, in US cents,
+    // counting each at its profile's max_hourly_price_cents
+    "HOURLY_SPEND_CAP_CENTS": "500",
+    // the spend cap of a managed pool that sets no spend_cap_cents, in US cents
+    "QUEUE_RUN_SPEND_CAP_CENTS": "1000"
+    // VAST_API_URL, when set, points the Vast.ai client at another API origin
+  }
+}
