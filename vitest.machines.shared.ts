@@ -91,6 +91,7 @@ export function machinesConfig(include: string[], extraBindings: Record<string, 
                   size: "c-48",
                   image: "ubuntu-24-04-x64",
                   price_per_hour_usd: "1.50",
+                  needs_raised_cap: true,
                   max_hours: 12,
                 },
                 // billed by the started hour, so a minimum is a whole hour's $0.02

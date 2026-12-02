@@ -28,25 +28,25 @@
     // every resource this Worker creates or sweeps carries tags with this prefix; no other
     // cloudlease app may use it
     "CLOUDLEASE_TAG_PREFIX": "clm",
-    // the most the machines not yet confirmed gone may cost per hour, in US cents: 96 fits
-    // three aws-4c or two s2.c2.large with their IP blocks, but not lat-m4-medium. The
-    // Worker refuses any class above $0.96 an hour (20 AWS classes, up to aws-192c-nvme at
-    // $8.51) with spend_cap_reached until this rate covers the machines alive at once and
-    // the total run_spend_cap_usd covers the run (one aws-192c-nvme for two hours needs 851
-    // here and $17.02 there); raise both in the deploy's copy of this file for the run, as
-    // `wrangler deploy` sets every var it names
-    "HOURLY_SPEND_CAP_CENTS": "96",
+    // the most the machines not yet confirmed gone may cost per hour, in US cents: 600 fits
+    // one machine of every class up to aws-96c-nvme at $5.51 an hour. The four 192 vCPU
+    // classes ($8.02 and $8.51) are above it and set needs_raised_cap: a run on one raises
+    // this rate and, for two hours, run_spend_cap_usd in the deploy's copy of this file (one
+    // aws-192c-nvme for two hours needs 851 here and $17.02 there), as `wrangler deploy`
+    // sets every var it names. The config refuses a class above either cap that does not
+    // set needs_raised_cap, and a class that sets it but fits
+    "HOURLY_SPEND_CAP_CENTS": "600",
     // the regions the AWS classes launch in and the sweep lists; infra/aws-machines covers
     // only us-east-1
     "AWS_REGIONS": "us-east-1",
     "MACHINES_CONFIG": {
       // where machines renew: the deployed Worker on the Avencera account
       "api_base": "https://cloudlease-machines.avencera.workers.dev",
-      // limits of the 2026-11-25 live checks: two machines per run, two hours, and $1, two
-      // hours of pnap-s2-small or an hour of two aws-4c-x86; raise them for a real pool
+      // the live limits: two machines per run, two hours, and $12, an hour of every class
+      // and two hours of one up to aws-96c-nvme at $5.51
       "max_run_hours": 2,
       "max_machines_per_run": 2,
-      "run_spend_cap_usd": "1.00",
+      "run_spend_cap_usd": "12.00",
       // a machine renews every 30 seconds; a run keeps the windows it was created with
       "heartbeat_ttl_secs": 180,
       // the boot grace of DigitalOcean classes; a phoenixNAP class waits 20 minutes, a
@@ -293,6 +293,8 @@
         "root_volume_gib": 50,
         "spot_max_price_usd": "8.00",
         "price_per_hour_usd": "8.02",
+        // above HOURLY_SPEND_CAP_CENTS; raise it in the deploy for a run on this class
+        "needs_raised_cap": true,
         "max_hours": 2
       }
     },
@@ -380,6 +382,8 @@
         "root_volume_gib": 40,
         "spot_max_price_usd": "8.50",
         "price_per_hour_usd": "8.51",
+        // above HOURLY_SPEND_CAP_CENTS; raise it in the deploy for a run on this class
+        "needs_raised_cap": true,
         "max_hours": 2
       }
     },
@@ -487,6 +491,8 @@
         "root_volume_gib": 50,
         "spot_max_price_usd": "8.00",
         "price_per_hour_usd": "8.02",
+        // above HOURLY_SPEND_CAP_CENTS; raise it in the deploy for a run on this class
+        "needs_raised_cap": true,
         "max_hours": 2
       }
     },
@@ -574,6 +580,8 @@
         "root_volume_gib": 40,
         "spot_max_price_usd": "8.50",
         "price_per_hour_usd": "8.51",
+        // above HOURLY_SPEND_CAP_CENTS; raise it in the deploy for a run on this class
+        "needs_raised_cap": true,
         "max_hours": 2
       }
     }

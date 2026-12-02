@@ -3,12 +3,13 @@
 
 use std::{collections::BTreeSet, fmt, path::Path};
 
+use cloudlease_core::capacity::CapacityLimit;
 use cloudlease_machines::{
     config::{MachinesConfig, ProviderClass},
     ids::{AppName, ClassName},
 };
 use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// Drops `//` and `/* */` comments outside strings, the only JSONC the file uses besides JSON
 fn strip_comments(jsonc: &str) -> String {
@@ -158,12 +159,23 @@ fn tfvar(tfvars: &str, name: &str) -> Value {
     serde_json::from_str(value).unwrap_or_else(|error| panic!("{name}: {error}"))
 }
 
+/// Reads the committed `HOURLY_SPEND_CAP_CENTS`, the cap every unmarked class must fit
+fn hourly_cap(vars: &Map<String, Value>) -> CapacityLimit {
+    let cents = vars["HOURLY_SPEND_CAP_CENTS"]
+        .as_str()
+        .expect("HOURLY_SPEND_CAP_CENTS is a string")
+        .parse::<u16>()
+        .expect("HOURLY_SPEND_CAP_CENTS is whole cents");
+
+    CapacityLimit::new(cents, u16::MAX).expect("a positive hourly cap")
+}
+
 #[test]
 fn the_committed_machines_config_parses_and_offers_its_classes() {
     let vars = wrangler_vars();
     let raw = &vars["MACHINES_CONFIG"];
 
-    let config = MachinesConfig::parse_with_vars(&raw.to_string(), |name| {
+    let config = MachinesConfig::parse_with_vars(&raw.to_string(), hourly_cap(&vars), |name| {
         vars.get(name).map(Value::to_string)
     })
     .expect("MACHINES_CONFIG parses");
@@ -237,7 +249,7 @@ fn every_committed_aws_class_fits_the_machines_stack_launch_policy() {
 
     let vars = wrangler_vars();
     let raw = &vars["MACHINES_CONFIG"];
-    let config = MachinesConfig::parse_with_vars(&raw.to_string(), |name| {
+    let config = MachinesConfig::parse_with_vars(&raw.to_string(), hourly_cap(&vars), |name| {
         vars.get(name).map(Value::to_string)
     })
     .expect("MACHINES_CONFIG parses");

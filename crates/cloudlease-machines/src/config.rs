@@ -5,6 +5,12 @@
 //! spend cap is the capacity gate's limit (`HOURLY_SPEND_CAP_CENTS`), not part of this
 //! object, so it can be lowered with the gate's override without a deploy.
 //!
+//! Every class must fit the configured caps: its price in whole cents per hour at most the
+//! hourly cap, and one hour of it at most `run_spend_cap_usd`. A class priced above either
+//! sets `"needs_raised_cap": true`, and a class that sets it must be above one, so the
+//! config always says which classes the caps it deploys with refuse. The check uses the
+//! configured hourly cap, not the gate's override.
+//!
 //! Cloudflare caps each Worker variable at 5 KB, so `class_vars` may name more variables,
 //! each starting with [`CLASS_VAR_PREFIX`] and holding a JSON object of further classes. A
 //! class name may appear only once across all of them.
@@ -22,7 +28,7 @@ use std::{
 };
 
 use cloudlease_core::{
-    capacity::PermitUnits,
+    capacity::{CapacityLimit, PermitUnits},
     ids::ResourceId,
     lease::{LeaseError, LeasePolicy},
 };
@@ -182,9 +188,12 @@ impl<'de> Deserialize<'de> for UniqueClasses {
 struct RawCommon {
     price_per_hour_usd: String,
     max_hours: u64,
+    // the caps refuse the class until a deploy raises them
+    #[serde(default)]
+    needs_raised_cap: bool,
 }
 
-const COMMON_FIELDS: [&str; 2] = ["price_per_hour_usd", "max_hours"];
+const COMMON_FIELDS: [&str; 3] = ["price_per_hour_usd", "max_hours", "needs_raised_cap"];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -555,15 +564,18 @@ pub struct MachinesConfig {
 pub struct UnknownClass;
 
 impl MachinesConfig {
-    /// Parses and checks `MACHINES_CONFIG` alone, refusing a config that names `class_vars`
-    pub fn parse(json: &str) -> Result<Self, ConfigError> {
-        Self::parse_with_vars(json, |_| None)
+    /// Parses and checks `MACHINES_CONFIG` alone against the configured hourly spend cap,
+    /// refusing a config that names `class_vars`
+    pub fn parse(json: &str, hourly_cap: CapacityLimit) -> Result<Self, ConfigError> {
+        Self::parse_with_vars(json, hourly_cap, |_| None)
     }
 
     /// Parses and checks `MACHINES_CONFIG` with the classes of every variable its
-    /// `class_vars` names, which `var` returns as JSON text, or `None` when it is not set
+    /// `class_vars` names, which `var` returns as JSON text, or `None` when it is not set,
+    /// against the configured hourly spend cap in cents per hour
     pub fn parse_with_vars(
         json: &str,
+        hourly_cap: CapacityLimit,
         var: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, ConfigError> {
         let mut raw: RawConfig =
@@ -611,6 +623,10 @@ impl MachinesConfig {
             heartbeat_ttl,
             digitalocean_boot_grace,
             aws_launch: &aws_launch,
+            caps: Caps {
+                hourly: hourly_cap,
+                run: run_spend_cap,
+            },
         };
 
         let classes = raw
@@ -740,6 +756,30 @@ struct ClassDefaults<'a> {
     heartbeat_ttl: Duration,
     digitalocean_boot_grace: Duration,
     aws_launch: &'a BTreeMap<AwsRegion, AwsLaunch>,
+    caps: Caps,
+}
+
+/// The spend caps every class must fit unless it says it needs them raised
+#[derive(Clone, Copy)]
+struct Caps {
+    /// `HOURLY_SPEND_CAP_CENTS`, in the gate's cents per hour
+    hourly: CapacityLimit,
+    /// `run_spend_cap_usd`
+    run: MicroUsd,
+}
+
+impl Caps {
+    /// Names each cap the class is above, empty when it fits both
+    fn exceeded(self, price_per_hour: MicroUsd, gate_units: PermitUnits) -> Vec<String> {
+        let mut exceeded = Vec::new();
+        if gate_units.get() > self.hourly.get() {
+            exceeded.push(format!("HOURLY_SPEND_CAP_CENTS {}", self.hourly.get()));
+        }
+        if price_per_hour > self.run {
+            exceeded.push(format!("run_spend_cap_usd {}", self.run));
+        }
+        exceeded
+    }
 }
 
 /// What every AWS class of one region launches with
@@ -919,6 +959,33 @@ fn machine_class(
     let gate_units = price_per_hour
         .cents_per_hour()
         .map_err(|error| ConfigError::invalid(field("price_per_hour_usd"), error))?;
+    // a class above a cap answers spend_cap_reached on every create, so the config must say
+    // so, and a stale mark would hide that the class launches
+    let exceeded = defaults.caps.exceeded(price_per_hour, gate_units);
+    match (exceeded.is_empty(), common.needs_raised_cap) {
+        (false, false) => {
+            return Err(ConfigError::invalid(
+                field("price_per_hour_usd"),
+                format!(
+                    "{price_per_hour} an hour is above {}; raise the cap or set \
+                     needs_raised_cap",
+                    exceeded.join(" and ")
+                ),
+            ));
+        }
+        (true, true) => {
+            return Err(ConfigError::invalid(
+                field("needs_raised_cap"),
+                format!(
+                    "{price_per_hour} an hour fits HOURLY_SPEND_CAP_CENTS {} and \
+                     run_spend_cap_usd {}; remove the mark",
+                    defaults.caps.hourly.get(),
+                    defaults.caps.run
+                ),
+            ));
+        }
+        _ => {}
+    }
     let heartbeat = Heartbeat::new(defaults.heartbeat_ttl, boot_grace)?;
 
     let class = MachineClass {
@@ -1160,6 +1227,7 @@ const fn gp3_field(error: Gp3Error) -> &'static str {
 pub(crate) mod tests {
     use std::time::Duration;
 
+    use cloudlease_core::capacity::CapacityLimit;
     use serde_json::{Value, json};
 
     use super::{ConfigError, Heartbeat, MachinesConfig, ProviderClass, UnknownClass};
@@ -1167,6 +1235,11 @@ pub(crate) mod tests {
         ids::{AppName, ClassName},
         money::Billing,
     };
+
+    /// The hourly cap the sample config is checked against, $10 an hour
+    pub(crate) fn hourly_cap() -> CapacityLimit {
+        CapacityLimit::new(1000, u16::MAX).unwrap()
+    }
 
     pub(crate) fn sample() -> Value {
         json!({
@@ -1249,7 +1322,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_valid_config_names_the_classes_each_app_may_use() {
-        let config = MachinesConfig::parse(&sample().to_string()).unwrap();
+        let config = MachinesConfig::parse(&sample().to_string(), hourly_cap()).unwrap();
         let homebased = AppName::parse("homebased").unwrap();
         let class = ClassName::parse("do-c16-image").unwrap();
 
@@ -1370,7 +1443,7 @@ pub(crate) mod tests {
         config["class_vars"] = json!(["MACHINES_CLASSES_AWS"]);
         let aws_var = json!({ "aws-c8a": spot }).to_string();
         let parse = |config: &Value, aws_var: &str| {
-            MachinesConfig::parse_with_vars(&config.to_string(), |name| {
+            MachinesConfig::parse_with_vars(&config.to_string(), hourly_cap(), |name| {
                 assert_eq!(
                     name, "MACHINES_CLASSES_AWS",
                     "only named class vars are read"
@@ -1393,7 +1466,7 @@ pub(crate) mod tests {
         assert!(parse(&config, r#"{"aws-c8a": {"provider": "aws"}}"#).is_err());
 
         assert_eq!(
-            refused_field(MachinesConfig::parse(&config.to_string())),
+            refused_field(MachinesConfig::parse(&config.to_string(), hourly_cap())),
             "class_vars.MACHINES_CLASSES_AWS: is not set"
         );
         // a class may be configured once only, wherever it is
@@ -1429,7 +1502,7 @@ pub(crate) mod tests {
             1,
         );
         assert!(
-            MachinesConfig::parse(&doubled_config)
+            MachinesConfig::parse(&doubled_config, hourly_cap())
                 .unwrap_err()
                 .to_string()
                 .contains("do-s1 is configured twice")
@@ -1449,7 +1522,7 @@ pub(crate) mod tests {
             // the max price of $0.45 plus up to $0.296667 an hour for a 1,200 GiB root at
             // 16,000 IOPS and 1,000 MiB/s and the public IPv4 address
             class["price_per_hour_usd"] = json!("0.75");
-            MachinesConfig::parse(&config.to_string())
+            MachinesConfig::parse(&config.to_string(), hourly_cap())
         };
         let root_volume = |config: &MachinesConfig| {
             let ProviderClass::Aws(instance) =
@@ -1468,7 +1541,7 @@ pub(crate) mod tests {
         class["root_volume_throughput_mibps"] = json!(1_000);
         class["price_per_hour_usd"] = json!("0.74");
         assert_eq!(
-            MachinesConfig::parse(&underpriced.to_string()),
+            MachinesConfig::parse(&underpriced.to_string(), hourly_cap()),
             Err(ConfigError::Invalid {
                 field: "classes.aws-c8a.price_per_hour_usd".to_owned(),
                 message: "must be at least $0.75: spot_max_price_usd plus the root volume and \
@@ -1482,7 +1555,7 @@ pub(crate) mod tests {
         assert_eq!(performance.iops(), 16_000);
         assert_eq!(performance.throughput_mibps(), 1_000);
         // a class that names neither stays at gp3's baseline
-        let baseline = MachinesConfig::parse(&sample().to_string()).unwrap();
+        let baseline = MachinesConfig::parse(&sample().to_string(), hourly_cap()).unwrap();
         assert_eq!(root_volume(&baseline).performance(), None);
 
         let refused_field =
@@ -1513,7 +1586,7 @@ pub(crate) mod tests {
         let refused = |requirements: Value| {
             let mut config = sample();
             config["classes"]["aws-c8a"]["requirements"] = requirements;
-            match MachinesConfig::parse(&config.to_string()) {
+            match MachinesConfig::parse(&config.to_string(), hourly_cap()) {
                 Err(ConfigError::Invalid { field, message }) => format!("{field}: {message}"),
                 other => panic!("expected a refused class, got {other:?}"),
             }
@@ -1567,14 +1640,14 @@ pub(crate) mod tests {
             .unwrap()
             .remove("arm64");
         assert_eq!(
-            MachinesConfig::parse(&x86_only.to_string()),
+            MachinesConfig::parse(&x86_only.to_string(), hourly_cap()),
             Err(ConfigError::Invalid {
                 field: field.to_owned(),
                 message: "architectures: arm64 has no image in aws_launch".to_owned()
             })
         );
         x86_only["classes"]["aws-c8a"]["requirements"]["architectures"] = json!(["x86_64"]);
-        let x86 = MachinesConfig::parse(&x86_only.to_string()).unwrap();
+        let x86 = MachinesConfig::parse(&x86_only.to_string(), hourly_cap()).unwrap();
         let homebased = AppName::parse("homebased").unwrap();
         let ProviderClass::Aws(class) = &x86
             .class_for(&homebased, &ClassName::parse("aws-c8a").unwrap())
@@ -1594,7 +1667,7 @@ pub(crate) mod tests {
         // an excluded family is left out of the pools
         let mut no_c7a = sample();
         no_c7a["classes"]["aws-c8a"]["requirements"]["exclude_types"] = json!(["c7a.*", "*g.*"]);
-        let config = MachinesConfig::parse(&no_c7a.to_string()).unwrap();
+        let config = MachinesConfig::parse(&no_c7a.to_string(), hourly_cap()).unwrap();
         let ProviderClass::Aws(class) = &config
             .class_for(&homebased, &ClassName::parse("aws-c8a").unwrap())
             .unwrap()
@@ -1615,7 +1688,7 @@ pub(crate) mod tests {
         // a region's exclusions apply to every class of the region, on top of its own
         let mut no_c7i = no_c7a.clone();
         no_c7i["aws_launch"]["us-east-1"]["exclude_types"] = json!(["c7i*"]);
-        let config = MachinesConfig::parse(&no_c7i.to_string()).unwrap();
+        let config = MachinesConfig::parse(&no_c7i.to_string(), hourly_cap()).unwrap();
         let ProviderClass::Aws(class) = &config
             .class_for(&homebased, &ClassName::parse("aws-c8a").unwrap())
             .unwrap()
@@ -1634,7 +1707,7 @@ pub(crate) mod tests {
         assert!(!names.contains(&"c7a.4xlarge"), "{names:?}");
         no_c7i["aws_launch"]["us-east-1"]["exclude_types"] = json!(["X*"]);
         assert_eq!(
-            MachinesConfig::parse(&no_c7i.to_string()),
+            MachinesConfig::parse(&no_c7i.to_string(), hourly_cap()),
             Err(ConfigError::Invalid {
                 field: "aws_launch.us-east-1.exclude_types".to_owned(),
                 message: "\"X*\" must be 1 to 30 lowercase letters, digits, `.`, `-` and `*`, such as c5* or *.metal*".to_owned()
@@ -1651,7 +1724,7 @@ pub(crate) mod tests {
                 target = &mut target[*key];
             }
             target[path[path.len() - 1]] = value;
-            MachinesConfig::parse(&config.to_string())
+            MachinesConfig::parse(&config.to_string(), hourly_cap())
         };
 
         assert!(matches!(
@@ -1809,7 +1882,7 @@ pub(crate) mod tests {
             let mut config = sample();
             config["heartbeat_ttl_secs"] = json!(120);
             config["boot_grace_secs"] = json!(300);
-            MachinesConfig::parse(&config.to_string()).unwrap()
+            MachinesConfig::parse(&config.to_string(), hourly_cap()).unwrap()
         };
         let class = |name: &str| {
             tuned
@@ -1837,5 +1910,62 @@ pub(crate) mod tests {
         let long = Heartbeat::new(Duration::from_secs(180), Duration::from_secs(7_200)).unwrap();
         let policy = long.lease_policy(Duration::from_secs(3_600)).unwrap();
         assert_eq!(policy.boot_grace(), Duration::from_secs(3_600));
+    }
+
+    #[test]
+    fn a_class_above_a_spend_cap_must_be_marked_and_a_marked_class_must_be_above_one() {
+        let cap = |cents| CapacityLimit::new(cents, u16::MAX).unwrap();
+        let refused = |config: &Value, cents, field: &str, message: &str| {
+            assert_eq!(
+                MachinesConfig::parse(&config.to_string(), cap(cents)),
+                Err(ConfigError::Invalid {
+                    field: field.to_owned(),
+                    message: message.to_owned(),
+                })
+            );
+        };
+
+        // lat-m4 costs $1.25 an hour, so 124 cents refuses it and the rest of the sample fits
+        refused(
+            &sample(),
+            124,
+            "classes.lat-m4.price_per_hour_usd",
+            "$1.25 an hour is above HOURLY_SPEND_CAP_CENTS 124; raise the cap or set \
+             needs_raised_cap",
+        );
+        let mut run_cap = sample();
+        run_cap["run_spend_cap_usd"] = json!("1.00");
+        refused(
+            &run_cap,
+            1000,
+            "classes.lat-m4.price_per_hour_usd",
+            "$1.25 an hour is above run_spend_cap_usd $1.00; raise the cap or set \
+             needs_raised_cap",
+        );
+        refused(
+            &run_cap,
+            124,
+            "classes.lat-m4.price_per_hour_usd",
+            "$1.25 an hour is above HOURLY_SPEND_CAP_CENTS 124 and run_spend_cap_usd $1.00; \
+             raise the cap or set needs_raised_cap",
+        );
+
+        let mut marked = sample();
+        marked["classes"]["lat-m4"]["needs_raised_cap"] = json!(true);
+        let config = MachinesConfig::parse(&marked.to_string(), cap(124)).unwrap();
+        let lat = ClassName::parse("lat-m4").unwrap();
+        let homebased = AppName::parse("homebased").unwrap();
+        assert_eq!(
+            config.class_for(&homebased, &lat).unwrap().gate_units.get(),
+            125
+        );
+        // the gate admits a permit that reaches the cap exactly, so 125 cents fits
+        refused(
+            &marked,
+            125,
+            "classes.lat-m4.needs_raised_cap",
+            "$1.25 an hour fits HOURLY_SPEND_CAP_CENTS 125 and run_spend_cap_usd $25.00; \
+             remove the mark",
+        );
     }
 }
