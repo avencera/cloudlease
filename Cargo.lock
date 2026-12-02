@@ -321,6 +321,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cloudlease-sim"
+version = "0.1.0"
+dependencies = [
+ "cloudlease-core",
+ "cloudlease-provider",
+ "serde",
+]
+
+[[package]]
 name = "cloudlease-smoke"
 version = "0.1.0"
 dependencies = [

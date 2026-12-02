@@ -1,0 +1,248 @@
+//! The simulated world: a compressed clock, the fake cloud, the gate, every owner's state, and
+//! the calls in flight between them
+//!
+//! Everything a task can observe lives here behind one `Rc<RefCell<_>>`, and every call that
+//! crosses a network boundary is an [`Op`] that completes at a seeded time. The driver
+//! completes ops one at a time in time order, so a run is a pure function of its seed.
+
+use std::{
+    any::Any,
+    cell::RefCell,
+    collections::{BTreeMap, VecDeque},
+    future::Future,
+    marker::PhantomData,
+    pin::Pin,
+    rc::Rc,
+    task::{Context, Poll},
+    time::Duration,
+};
+
+use cloudlease_core::{ids::OwnerId, time::UnixMillis};
+
+use crate::{Faults, cloud::Cloud, gate::Gate, owner::OwnerState, rng::Rng};
+
+/// The shared world every task holds
+pub(crate) type Sim = Rc<RefCell<World>>;
+
+/// When the simulated clock starts, late 2027, so ceilings and deadlines look like real ones
+pub(crate) const START: u64 = 1_820_000_000_000;
+
+/// How many recent events a failure report shows
+const TRACE_TAIL: usize = 80;
+
+/// How well the fake cloud is working
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Health {
+    /// Rare errors and lost responses
+    Healthy,
+    /// Frequent errors and lost responses
+    Degraded,
+    /// Every call fails
+    Down,
+}
+
+/// How often the run went down each fault path, so a test can show they are exercised
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Stats {
+    /// Creates that acted but lost their response
+    pub lost_creates: u64,
+    /// Billed creates refused for stock
+    pub out_of_stock: u64,
+    /// Servers the cloud took back
+    pub reclaims: u64,
+    /// Resources the sweep deleted
+    pub sweep_deletes: u64,
+    /// Suspect permits the sweep released
+    pub sweep_released: u64,
+    /// Gate calls that acted but lost their answer
+    pub lost_gate_answers: u64,
+    /// Owner objects reset mid-flight
+    pub crashes: u64,
+}
+
+/// What a call does to the world when it completes, returning its typed result
+type Apply = Box<dyn FnOnce(&mut World) -> Box<dyn Any>>;
+
+/// One call in flight, applied to the world when it completes
+struct Op {
+    label: String,
+    apply: Apply,
+}
+
+pub(crate) struct World {
+    pub(crate) now: u64,
+    pub(crate) rng: Rng,
+    pub(crate) health: Health,
+    pub(crate) faults: Faults,
+    pub(crate) cloud: Cloud,
+    pub(crate) gate: Gate,
+    pub(crate) owners: BTreeMap<OwnerId, OwnerState>,
+    /// Breaches a task noticed itself, such as an alarm pass refused by a holding rule
+    pub(crate) violations: Vec<String>,
+    /// How often the fault paths ran
+    pub(crate) stats: Stats,
+    ops: BTreeMap<(u64, u64), Op>,
+    results: BTreeMap<u64, Box<dyn Any>>,
+    next_op: u64,
+    trace: VecDeque<String>,
+    verbose: bool,
+}
+
+impl World {
+    pub(crate) fn new(seed: u64, gate: Gate, faults: Faults, verbose: bool) -> Self {
+        Self {
+            now: START,
+            rng: Rng::new(seed),
+            health: Health::Healthy,
+            faults,
+            cloud: Cloud::default(),
+            gate,
+            owners: BTreeMap::new(),
+            violations: Vec::new(),
+            stats: Stats::default(),
+            ops: BTreeMap::new(),
+            results: BTreeMap::new(),
+            next_op: 0,
+            trace: VecDeque::with_capacity(TRACE_TAIL),
+            verbose,
+        }
+    }
+
+    pub(crate) fn clock(&self) -> UnixMillis {
+        at(self.now)
+    }
+
+    /// Records an event for the failure report
+    pub(crate) fn log(&mut self, event: impl AsRef<str>) {
+        let line = format!("{} {}", elapsed(self.now), event.as_ref());
+        if self.verbose {
+            eprintln!("{line}");
+        }
+        if self.trace.len() == TRACE_TAIL {
+            self.trace.pop_front();
+        }
+        self.trace.push_back(line);
+    }
+
+    pub(crate) fn trace(&self) -> Vec<String> {
+        self.trace.iter().cloned().collect()
+    }
+
+    /// Schedules a call that completes after `delay`, returning its ID
+    fn schedule<T: 'static>(
+        &mut self,
+        delay: u64,
+        label: String,
+        apply: impl FnOnce(&mut Self) -> T + 'static,
+    ) -> u64 {
+        let id = self.next_op;
+        self.next_op += 1;
+        self.ops.insert(
+            (self.now + delay, id),
+            Op {
+                label,
+                apply: Box::new(move |world| Box::new(apply(world))),
+            },
+        );
+
+        id
+    }
+
+    /// Returns when the next call completes
+    pub(crate) fn next_op_at(&self) -> Option<u64> {
+        self.ops.keys().next().map(|(at, _)| *at)
+    }
+
+    pub(crate) fn ops_in_flight(&self) -> usize {
+        self.ops.len()
+    }
+
+    /// Completes the earliest call, which must be due at the current time
+    pub(crate) fn complete_next(&mut self) {
+        let Some(((due, id), op)) = self.ops.pop_first() else {
+            return;
+        };
+        debug_assert_eq!(due, self.now, "ops complete at their due time");
+        let result = (op.apply)(self);
+        self.log(format!("done {}", op.label));
+        self.results.insert(id, result);
+    }
+
+    fn take<T: 'static>(&mut self, id: u64) -> Option<T> {
+        let result = self.results.remove(&id)?;
+
+        Some(
+            *result
+                .downcast::<T>()
+                .unwrap_or_else(|_| panic!("op {id} completed with another type")),
+        )
+    }
+}
+
+/// Starts a call through the world and returns a future of its result
+pub(crate) fn call<T: 'static>(
+    sim: &Sim,
+    delay: u64,
+    label: String,
+    apply: impl FnOnce(&mut World) -> T + 'static,
+) -> Call<T> {
+    let mut world = sim.borrow_mut();
+    world.log(format!("send {label} (+{delay}ms)"));
+    let id = world.schedule(delay, label, apply);
+
+    Call {
+        sim: Rc::clone(sim),
+        id,
+        result: PhantomData,
+    }
+}
+
+/// A call in flight; ready once the driver completes it
+pub(crate) struct Call<T> {
+    sim: Sim,
+    id: u64,
+    result: PhantomData<fn() -> T>,
+}
+
+impl<T: 'static> Future for Call<T> {
+    type Output = T;
+
+    fn poll(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<T> {
+        // the driver re-polls every task after each completion, so no waker is needed
+        match self.sim.borrow_mut().take::<T>(self.id) {
+            Some(result) => Poll::Ready(result),
+            None => Poll::Pending,
+        }
+    }
+}
+
+pub(crate) fn at(millis: u64) -> UnixMillis {
+    UnixMillis::new(millis).expect("simulated times stay within the safe integer range")
+}
+
+pub(crate) const fn ms(duration: Duration) -> u64 {
+    // simulated durations are hours at most
+    duration.as_millis() as u64
+}
+
+pub(crate) const fn secs(seconds: u64) -> u64 {
+    seconds * 1_000
+}
+
+pub(crate) const fn mins(minutes: u64) -> u64 {
+    minutes * 60_000
+}
+
+/// Formats a simulated time as hours, minutes and seconds since the start
+pub(crate) fn elapsed(now: u64) -> String {
+    let millis = now.saturating_sub(START);
+    let seconds = millis / 1_000;
+
+    format!(
+        "+{:02}:{:02}:{:02}.{:03}",
+        seconds / 3_600,
+        seconds / 60 % 60,
+        seconds % 60,
+        millis % 1_000
+    )
+}
