@@ -94,7 +94,7 @@ describe("AWS Spot machines in miniflare", () => {
       // the security group comes from the pinned launch template version
       launchTemplate: "lt-0123456789abcdef0:3",
       rootDevice: "/dev/sda1",
-      rootVolumeGib: 150,
+      rootVolumeGib: 20,
       // a class that provisions no IOPS or throughput leaves gp3's baseline to EC2
       rootIops: null,
       rootThroughputMibps: null,
@@ -104,7 +104,7 @@ describe("AWS Spot machines in miniflare", () => {
       spotType: "one-time",
       interruptionBehavior: "terminate",
       allocationStrategy: "price-capacity-optimized",
-      maxPrice: "0.025",
+      maxPrice: "0.022",
     });
     const until = Math.floor(Date.parse(lease.hard_deadline_at) / 1000);
     // EC2 adds its own launch template and fleet tags after the ones the Worker sent
