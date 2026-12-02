@@ -30,9 +30,21 @@ The app declares its own Durable Object classes and wraps the handlers in
 
 ## Apps
 
-| App | What it is |
-| --- | --- |
-| `apps/machines` (rules in `crates/cloudlease-machines`) | Temporary DigitalOcean, phoenixNAP, Latitude.sh and AWS Spot machines for client apps such as homebased: runs, leases renewed by the machine, a provider per machine class, spend caps, an operator spend report across runs (`GET /v1/spend`) and ntfy alerts. See its [README](apps/machines/README.md) |
+The workspace deploys two Workers that share no secrets, plus a dashboard and a Modal
+adapter:
+
+| App | Trust | What it is |
+| --- | --- | --- |
+| `apps/machines` (`cloudlease-machines`, rules in `crates/cloudlease-machines`) | trusted | Temporary DigitalOcean, phoenixNAP, Latitude.sh and AWS Spot machines for client apps such as homebased: runs, leases renewed by the machine, a provider per machine class, spend caps, an operator spend report across runs (`GET /v1/spend`) and ntfy alerts. See its [README](apps/machines/README.md) |
+| `apps/queue` (`cloudlease-queue`, rules in `crates/cloudlease-queue`) | untrusted | CloudDeck's leased-work queues and the managed Vast.ai and Modal worker pools that drain them, with an hourly spend gate, per-pool spend caps, a 5-minute Vast.ai label sweep and ntfy alerts. See its [README](apps/queue/README.md) |
+| `apps/queue-dashboard` | operator | The SvelteKit queue dashboard, behind Cloudflare Access, which reads `apps/queue` with the operator token. See its [README](apps/queue-dashboard/README.md) |
+| `providers/modal` | untrusted | The command-only Modal adapter `apps/queue` calls with four operations: ensure, inspect, terminate and prove absence. See its [README](providers/modal/README.md) |
+
+The trusted Worker holds the keys of providers whose machines run with secrets in their boot
+data. The queue Worker rents only hosts that must be treated as hostile, so it holds none of
+those keys: a leaked worker credential or a malicious Vast.ai host reaches at most the queue
+Worker's own state. [SECURITY.md](SECURITY.md) has the rules for what an untrusted worker may
+receive.
 
 ## Lifetime rules
 
@@ -172,26 +184,33 @@ Requirements: stable Rust with the `wasm32-unknown-unknown` target, `worker-buil
 (`cargo install worker-build --version 0.8.5 --locked`), Node 22 and pnpm, and `b3sum` for
 `just test-staging` (`sudo apt-get install b3sum` or `cargo install b3sum --locked`).
 
+The Modal adapter also needs [uv](https://docs.astral.sh/uv/).
+
 ```sh
-just fmt          # check formatting (just fmt-write applies it)
-just clippy       # native and wasm32, warnings as errors
-just test         # Rust unit and integration tests
-just test-worker  # builds tests/worker and apps/machines and runs their miniflare suites
-just test-staging # stages and pulls a run through fakes with the infra/aws-staging scripts
-just check        # all of the above
+just fmt             # check formatting (just fmt-write applies it)
+just clippy          # native and wasm32, warnings as errors
+just test            # Rust unit and integration tests
+just test-worker     # builds tests/worker, apps/machines and apps/queue and runs their miniflare suites
+just test-staging    # stages and pulls a run through fakes with the infra/aws-staging scripts
+just test-modal      # the Modal adapter's pytest, ruff, ruff format and mypy
+just test-dashboard  # the dashboard's svelte-check, lint, unit tests and build
+just check           # all of the above, as CI runs it
 ```
 
 The miniflare suites run against fake provider APIs, installed over `fetch`, and need no
-account or token; `tests/worker/test` and `apps/machines/test` hold them.
+account or token; `tests/worker/test`, `apps/machines/test` and `apps/queue/test` hold them.
+The dashboard's Playwright suite (`pnpm --dir apps/queue-dashboard test:e2e`) needs a browser
+and is not part of `just check`.
 
 ## Not covered yet
 
 - Some live paths. Each provider has run a live machine through the machines Worker, but
   heartbeat-lapse and hard-deadline deletes ran live only on DigitalOcean, and out-of-stock
   fall-through only on Latitude.sh. How long EC2 keeps a `ClientToken` is unconfirmed
-- Vast.ai through a Worker. The adapter's REST calls were probed live, but no machine has
-  run through the machines Worker, and `gpu_name` filtering is unprobed: the adapter sends
-  underscores as spaces, the form offers report
+- Vast.ai through a deployed Worker. The adapter's REST calls were probed live, and
+  `apps/queue` runs a managed pool end to end in miniflare against a fake Vast.ai API, but no
+  pool has rented a live instance through a deployed queue Worker, and `gpu_name` filtering is
+  unprobed: the adapter sends underscores as spaces, the form offers report
 - Firewalls on DigitalOcean, phoenixNAP and Latitude.sh. `firewall::IngressPolicy` has only
   the AWS shared security group implementation
 - Batch-job records and exit status. These belong to the app, which builds on holdings
