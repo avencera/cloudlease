@@ -35,7 +35,7 @@ mod rng;
 mod world;
 
 pub use check::MAX_EXPIRY_LAG;
-pub use driver::{Config, Failure, Summary, replay_command, run};
+pub use driver::{Config, Failure, Summary, run};
 pub use world::Stats;
 
 /// A deliberate bug in the simulated app, so a test can show the checks catch it

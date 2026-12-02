@@ -11,13 +11,14 @@ existed, such as leftovers from a crashed create.
 | Crate | What it holds | Runtime |
 | --- | --- | --- |
 | `cloudlease-core` | Lease, holding, tag, capacity and sweep rules. No I/O, no clock | any |
-| `cloudlease-provider` | The `CloudProvider` trait, the reaper, the sweep executor, the DigitalOcean, phoenixNAP, Latitude.sh, AWS and Vast.ai adapters, and the `IngressPolicy` firewall extension | any, given an HTTP transport |
-| `cloudlease-worker` | workers-rs glue: owner alarms, holding storage, the capacity gate, the sweep driver, and building the DigitalOcean, phoenixNAP, Latitude.sh, AWS and Vast.ai adapters from bindings | Cloudflare Workers (`worker =0.8.5`) |
+| `cloudlease-provider` | The `CloudProvider` trait, the reaper, the owner's save, create and alarm rules over any `OwnerStore`, the sweep over any owners and gate, the DigitalOcean, phoenixNAP, Latitude.sh, AWS and Vast.ai adapters, and the `IngressPolicy` firewall extension | any, given an HTTP transport |
+| `cloudlease-worker` | workers-rs glue: the owner store and alarm over Durable Object storage, the capacity gate, the sweep's calls to owner and gate objects, and building the DigitalOcean, phoenixNAP, Latitude.sh, AWS and Vast.ai adapters from bindings | Cloudflare Workers (`worker =0.8.5`) |
 | `cloudlease-queue` | The leased-work queue: units, leases, progress, artifacts, capability handshakes, worker profiles, managed pools with optional spend caps, the external adapter contract, and the Vast.ai profile-to-`VastInstanceSpec` conversion. Work protocols v2 and v3 match CloudDeck's byte for byte | any, including `wasm32-unknown-unknown` |
 | `cloudlease-client` | Async HTTP client for workers and operators over the work protocols, including managed bootstrap | native |
 | `cloudlease-worker-runtime` | A reusable worker loop: claim, renew, heartbeat, artifacts, observations and log push. See its [README](crates/cloudlease-worker-runtime/README.md) | native |
 | `cloudlease-cli` | The `cloudlease` operator command line for queues, workers, units, pools, profiles and provider cleanup | native |
 | `cloudlease-smoke` | `cloudlease-smoke`, which drives a live queue deployment over real HTTP | native |
+| `cloudlease-sim` | Deterministic simulation of owners, the sweep and the capacity gate against a faulty fake cloud; tests only | any |
 
 `infra/` holds the AWS side as Terraform: `aws-machines` (the machines Worker's network, launch
 template and IAM user), `aws-operator` (permissions boundaries and the operator's IAM grants)
@@ -228,6 +229,39 @@ account or token; `tests/worker/test`, `apps/machines/test` and `apps/queue/test
 The dashboard's Playwright suite (`pnpm --dir apps/queue-dashboard test:e2e`) needs a browser
 and is not part of `just check`.
 
+### Deterministic simulation
+
+`crates/cloudlease-sim` runs owners, the tag sweep and the capacity gate against a fake
+cloud, all from one seed, on a clock that jumps to the next event. Owners run the same
+`cloudlease_provider::owner` rules as the Worker glue, and the sweep is the same
+`cloudlease_provider::sweep::run_sweep`. Around them the simulation models the app (admission
+through the gate, permit return and presence checks, as in the machines run object), the
+calls between objects, and the cloud. Each seed runs six simulated hours of work and four
+of drain.
+
+The fake cloud loses create responses after acting, keeps new resources out of tag searches
+and inventories for up to 85 seconds (inside the 120 second `TAG_SEARCH_SETTLE`), answers
+lists from a snapshot taken any time during the call, deletes slowly, reclaims servers,
+refuses creates for stock, and goes through seeded spells of degraded service and outage.
+Gate and owner calls fail or lose their answers, and owner objects are reset mid-handler.
+
+After every step the run checks that the gate stays within its limit with one permit per
+generation, that every running billed server is counted by a permit, that no resource
+outlives a holding released as gone, that every owner with work pending has an alarm in
+time and ends expired leases before its first provider call, and that no lease stays
+leased more than 15 minutes past its expiry. After the drain nothing may be left in the
+cloud, and every holding must be released and every permit returned.
+
+```sh
+just test   # includes 64 fixed seeds, about three seconds
+just dst    # 10,000 more seeds in release mode, about a minute; just dst 50000 for more
+DST_SEED=42 cargo test -p cloudlease-sim --test dst -- --exact replay --nocapture
+```
+
+A failure prints its seed, the broken invariant, the last 80 events and a replay command
+like the last line, which prints every event of that seed. Add a seed that once failed to
+`REGRESSIONS` in `crates/cloudlease-sim/tests/dst.rs` after fixing it.
+
 ## Not covered yet
 
 - Some live paths. Each provider has run a live machine through the machines Worker, but
@@ -247,7 +281,13 @@ and is not part of `just check`.
   first sweep (every five minutes) that hears from the run deletes the instance as
   unclaimed and sends an orphan alert; a sweep whose run does not answer keeps it, and the
   instance's hard deadline bounds the wait. A fresh lease ending that fast needs a release
-  within seconds of the create's answer
+  within seconds of the create's answer. The simulation reproduces it with by-ID reads that
+  lag: `DST_FAULTS=id-read-lag DST_SEED=247` with the replay command above
+- The machines run object itself in the simulation. It calls Durable Object storage and
+  alarms directly, so the simulation runs a model of its admission and permit return
+  instead; `Storage` and `Alarm` traits under `apps/machines/src/app/run.rs` would let it
+  run the real one. The provider adapters' HTTP retries are not simulated either; the fake
+  cloud sits at the `CloudProvider` boundary
 - A tag search after a lost create discards a resource whose tags are not exactly the
   scheme's, such as a droplet someone tagged by hand in the minutes before cleanup. Cleanup
   then proves the resource absent and returns its permit; the sweep leaves it running but
