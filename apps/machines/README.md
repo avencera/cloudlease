@@ -155,7 +155,12 @@ A Worker without `LATITUDE_API_KEY` and `LATITUDE_PROJECT` refuses a Latitude.sh
 ## AWS
 
 An AWS class names a `region`, up to 4 `instance_types`, a `root_volume_gib` of at least 8,
-and a `spot_max_price_usd` from 0.001 (EC2's minimum) to its `price_per_hour_usd`. The rest
+and a `spot_max_price_usd` from 0.001 (EC2's minimum). Its `price_per_hour_usd` must cover
+the max price plus what the root volume and the public IPv4 address cost per hour at
+us-east-1 list prices in a 28-day month (gp3 at $0.08 per GiB-month, $0.005 per IOPS-month
+above 3,000 and $0.04 per MiB/s-month above 125; IPv4 at $0.005 an hour), so the Worker never
+counts less than AWS bills; the config is refused otherwise. Each zone must be a lettered
+zone of the entry's region. The rest
 comes from the region's entry in `aws_launch`, which every AWS class of that region shares:
 up to 3 `zones` each with the `subnet_id` to launch into, an `image_id` (Canonical's Ubuntu
 24.04, pinned; see `infra/aws-machines`), an optional `root_device_name` (`/dev/sda1`, as on

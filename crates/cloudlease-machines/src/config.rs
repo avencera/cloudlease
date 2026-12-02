@@ -655,6 +655,17 @@ fn aws_launch(region: &str, raw: RawAwsLaunch) -> Result<AwsLaunch, ConfigError>
         .zones
         .into_iter()
         .map(|zone| {
+            // a fleet goes to the region's endpoint, which knows no other region's zones, so a
+            // zone copied from another region would fail every launch of every class here
+            let in_region = zone.zone.strip_prefix(region).is_some_and(|letter| {
+                letter.len() == 1 && letter.bytes().all(|b| b.is_ascii_lowercase())
+            });
+            if !in_region {
+                return Err(ConfigError::invalid(
+                    field("zones"),
+                    format!("{} is not a lettered zone of {region}", zone.zone),
+                ));
+            }
             Ok(AwsZone {
                 zone: AvailabilityZone::parse(zone.zone).map_err(invalid("zones"))?,
                 subnet_id: SubnetId::parse(zone.subnet_id).map_err(invalid("zones"))?,
@@ -755,11 +766,16 @@ fn machine_class(
     if let ProviderClass::Aws(aws) = &provider {
         let cap = MicroUsd::parse_dollars(aws.spot_max_price.as_str())
             .map_err(|error| ConfigError::invalid(field("spot_max_price_usd"), error))?;
-        // a cap above the counted price would let EC2 bill more than the run's spend shows
-        if cap > price_per_hour {
+        // EC2 may charge up to the cap, and the root volume and public IPv4 address bill on
+        // top, so a lower price would let AWS bill more than the run's spend shows
+        let least = cap.saturating_add(aws_overhead_per_hour(aws.root_volume));
+        if price_per_hour < least {
             return Err(ConfigError::invalid(
-                field("spot_max_price_usd"),
-                "must be at most price_per_hour_usd",
+                field("price_per_hour_usd"),
+                format!(
+                    "must be at least {least}: spot_max_price_usd plus the root volume and \
+                     public IPv4 address"
+                ),
             ));
         }
     }
@@ -950,6 +966,32 @@ fn aws_class(
         spot_max_price: SpotMaxPrice::parse(raw.spot_max_price_usd)
             .map_err(invalid("spot_max_price_usd"))?,
     })
+}
+
+/// Hours in a 28-day month: AWS prorates monthly prices by the second, so the shortest month
+/// bills the most per hour
+const SHORTEST_MONTH_HOURS: u64 = 672;
+
+/// What an AWS machine costs per hour besides its instance, at us-east-1 list prices on
+/// 2026-12-01, rounded up: its gp3 root at $0.08 per GiB-month, $0.005 per IOPS-month above
+/// 3,000 and $0.04 per MiB/s-month above 125, and its public IPv4 address at $0.005 an hour
+fn aws_overhead_per_hour(root: Gp3RootVolume) -> MicroUsd {
+    const GIB_MONTH: u64 = 80_000;
+    const IOPS_MONTH: u64 = 5_000;
+    const MIBPS_MONTH: u64 = 40_000;
+    const PUBLIC_IPV4_HOUR: u64 = 5_000;
+
+    let (iops, throughput_mibps) = root.performance().map_or((0, 0), |performance| {
+        (
+            u64::from(performance.iops().saturating_sub(3_000)),
+            u64::from(performance.throughput_mibps().saturating_sub(125)),
+        )
+    });
+    let monthly = u64::from(root.size_gib().get()) * GIB_MONTH
+        + iops * IOPS_MONTH
+        + throughput_mibps * MIBPS_MONTH;
+
+    MicroUsd::new(monthly.div_ceil(SHORTEST_MONTH_HOURS) + PUBLIC_IPV4_HOUR)
 }
 
 /// The class field a gp3 limit is about
@@ -1206,6 +1248,9 @@ pub(crate) mod tests {
             class["root_volume_gib"] = json!(size);
             class["root_volume_iops"] = iops;
             class["root_volume_throughput_mibps"] = throughput;
+            // the max price of $0.45 plus up to $0.296667 an hour for a 1,200 GiB root at
+            // 16,000 IOPS and 1,000 MiB/s and the public IPv4 address
+            class["price_per_hour_usd"] = json!("0.75");
             MachinesConfig::parse(&config.to_string())
         };
         let root_volume = |config: &MachinesConfig| {
@@ -1218,6 +1263,21 @@ pub(crate) mod tests {
         };
 
         let scratch = parse(1_200, json!(16_000), json!(1_000)).unwrap();
+        let mut underpriced = sample();
+        let class = &mut underpriced["classes"]["aws-c8a"];
+        class["root_volume_gib"] = json!(1_200);
+        class["root_volume_iops"] = json!(16_000);
+        class["root_volume_throughput_mibps"] = json!(1_000);
+        class["price_per_hour_usd"] = json!("0.74");
+        assert_eq!(
+            MachinesConfig::parse(&underpriced.to_string()),
+            Err(ConfigError::Invalid {
+                field: "classes.aws-c8a.price_per_hour_usd".to_owned(),
+                message: "must be at least $0.75: spot_max_price_usd plus the root volume and \
+                          public IPv4 address"
+                    .to_owned()
+            })
+        );
         let volume = root_volume(&scratch);
         assert_eq!(volume.size_gib().get(), 1_200);
         let performance = volume.performance().unwrap();
@@ -1292,6 +1352,38 @@ pub(crate) mod tests {
         // a Spot cap above the counted price would let EC2 bill more than the spend shows
         assert!(broken(&["classes", "aws-c8a", "spot_max_price_usd"], json!("0.49")).is_err());
         assert!(broken(&["classes", "aws-c8a", "spot_max_price_usd"], json!("0")).is_err());
+        // a zone copied from another region is refused at load, not at every launch
+        assert_eq!(
+            broken(
+                &["aws_launch", "us-east-1", "zones"],
+                json!([{ "zone": "us-west-2a", "subnet_id": "subnet-0123456789abcdef0" }])
+            ),
+            Err(ConfigError::Invalid {
+                field: "aws_launch.us-east-1.zones".to_owned(),
+                message: "us-west-2a is not a lettered zone of us-east-1".to_owned()
+            })
+        );
+        // and so would a price that leaves out the 150 GiB root ($0.017858 an hour in a
+        // 28-day month) and the public IPv4 address ($0.005)
+        assert_eq!(
+            broken(
+                &["classes", "aws-c8a", "price_per_hour_usd"],
+                json!("0.472857")
+            ),
+            Err(ConfigError::Invalid {
+                field: "classes.aws-c8a.price_per_hour_usd".to_owned(),
+                message: "must be at least $0.48: spot_max_price_usd plus the root volume and \
+                          public IPv4 address"
+                    .to_owned()
+            })
+        );
+        assert!(
+            broken(
+                &["classes", "aws-c8a", "price_per_hour_usd"],
+                json!("0.472858")
+            )
+            .is_ok()
+        );
         assert!(broken(&["classes", "aws-c8a", "instance_types"], json!([])).is_err());
         assert!(
             broken(

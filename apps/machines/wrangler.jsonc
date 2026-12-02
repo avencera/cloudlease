@@ -250,11 +250,12 @@
         "root_volume_iops": 16000,
         "root_volume_throughput_mibps": 1000,
         "spot_max_price_usd": "3.60",
-        // the max price plus about $0.274 an hour, rounded up: $0.1315 for 1,200 GiB of gp3
-        // at $0.08 per GiB-month, $0.0890 for the 13,000 IOPS above 3,000 at $0.005 per
-        // IOPS-month, $0.0479 for the 875 MiB/s above 125 at $0.04 per MiB/s-month (730
-        // hours a month), and $0.005 for the public IPv4 address
-        "price_per_hour_usd": "3.88",
+        // the max price plus $0.2967 an hour, rounded up, which the config checks at load:
+        // $0.1429 for 1,200 GiB of gp3 at $0.08 per GiB-month, $0.0967 for the 13,000 IOPS
+        // above 3,000 at $0.005 per IOPS-month, $0.0521 for the 875 MiB/s above 125 at $0.04
+        // per MiB/s-month (672 hours, a 28-day month, which bills the most per hour), and
+        // $0.005 for the public IPv4 address
+        "price_per_hour_usd": "3.90",
         "max_hours": 2
       },
       // m7a.4xlarge: 16 vCPU, 64 GiB, up to 12.5 Gbps; Spot $0.602 / $0.372 / $0.355, 7-day
