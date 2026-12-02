@@ -131,8 +131,44 @@ struct RawConfig {
     aws_launch: BTreeMap<String, RawAwsLaunch>,
     #[serde(default)]
     class_vars: Vec<String>,
-    classes: BTreeMap<ClassName, Value>,
+    classes: UniqueClasses,
     apps: BTreeMap<AppName, RawApp>,
+}
+
+/// A JSON object of classes that names no class twice: a map read by serde keeps the last of
+/// two entries with the same key, which would let a repeated class silently replace the first
+struct UniqueClasses(BTreeMap<ClassName, Value>);
+
+impl<'de> Deserialize<'de> for UniqueClasses {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Classes;
+
+        impl<'de> serde::de::Visitor<'de> for Classes {
+            type Value = UniqueClasses;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an object of classes")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<UniqueClasses, A::Error> {
+                let mut classes = BTreeMap::new();
+                while let Some((class, value)) = map.next_entry::<ClassName, Value>()? {
+                    if classes.contains_key(&class) {
+                        return Err(serde::de::Error::custom(format!(
+                            "{class} is configured twice"
+                        )));
+                    }
+                    classes.insert(class, value);
+                }
+                Ok(UniqueClasses(classes))
+            }
+        }
+
+        deserializer.deserialize_map(Classes)
+    }
 }
 
 /// The fields every class has, whatever its provider
@@ -463,7 +499,7 @@ impl MachinesConfig {
             serde_json::from_str(json).map_err(|error| ConfigError::Json(error.to_string()))?;
         let class_vars = std::mem::take(&mut raw.class_vars);
         for name in &class_vars {
-            add_class_var(&mut raw.classes, &class_vars, name, &var)?;
+            add_class_var(&mut raw.classes.0, &class_vars, name, &var)?;
         }
 
         if !raw.api_base.starts_with("https://") || raw.api_base.ends_with('/') {
@@ -508,6 +544,7 @@ impl MachinesConfig {
 
         let classes = raw
             .classes
+            .0
             .into_iter()
             .map(|(name, class)| {
                 let class = machine_class(&name, class, defaults)?;
@@ -611,7 +648,7 @@ fn add_class_var(
         return Err(ConfigError::invalid(field(), "is named twice"));
     }
     let json = var(name).ok_or_else(|| ConfigError::invalid(field(), "is not set"))?;
-    let more: BTreeMap<ClassName, Value> =
+    let UniqueClasses(more) =
         serde_json::from_str(&json).map_err(|error| ConfigError::invalid(field(), error))?;
     for (class, value) in more {
         if classes.contains_key(&class) {
@@ -1236,6 +1273,23 @@ pub(crate) mod tests {
             "class_vars.CLIENT_TOKENS: must be a variable name starting with MACHINES_CLASSES_"
         );
         assert!(parse(&config, r#"["aws-c8a"]"#).is_err());
+        // and once only within one var's text, where a map would keep the second silently
+        let doubled = format!(r#"{{"aws-c8a": {spot}, "aws-c8a": {spot}}}"#);
+        assert!(
+            refused_field(parse(&config, &doubled))
+                .starts_with("class_vars.MACHINES_CLASSES_AWS: aws-c8a is configured twice"),
+        );
+        let doubled_config = config.to_string().replacen(
+            r#""classes":{"#,
+            r#""classes":{"do-s1":{},"do-s1":{},"#,
+            1,
+        );
+        assert!(
+            MachinesConfig::parse(&doubled_config)
+                .unwrap_err()
+                .to_string()
+                .contains("do-s1 is configured twice")
+        );
     }
 
     #[test]
