@@ -1,5 +1,7 @@
 [workspace]
 members = ["apps/*", "crates/*", "tests/worker"]
+# the dashboard is a SvelteKit app, not a crate
+exclude = ["apps/queue-dashboard"]
 resolver = "3"
 
 [workspace.package]
