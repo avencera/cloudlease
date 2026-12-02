@@ -59,7 +59,10 @@ absent with a digest of the evidence. A pool reports exact absence only once eve
 generation is settled.
 
 A pool that reaches its spend cap stops: its workers drain and it fails with
-`spend_cap_reached`.
+`spend_cap_reached`. A stopping pool, whether at its cap, cancelled or done, ends every
+worker's lease in its first draining pass, so all its instances are deleted together rather
+than one slot at a time. Only Vast.ai pools are metered; a Modal pool that sets
+`spend_cap_cents` is refused.
 
 ## Sweep and alerts
 
@@ -82,8 +85,8 @@ ones no pool claims. Alerts go to ntfy at priority 4 or below when:
 | Var | Meaning |
 | --- | --- |
 | `CLOUDLEASE_TAG_PREFIX` | label prefix of every Vast.ai instance this Worker creates or sweeps (`clq`) |
-| `HOURLY_SPEND_CAP_CENTS` | the most the live Vast.ai workers may cost per hour |
-| `QUEUE_RUN_SPEND_CAP_CENTS` | spend cap of a pool that sets none |
+| `HOURLY_SPEND_CAP_CENTS` | the most the live Vast.ai workers may cost per hour (default 100) |
+| `QUEUE_RUN_SPEND_CAP_CENTS` | spend cap of a Vast.ai pool that sets none (default 1000) |
 | `VAST_API_URL` | optional Vast.ai API origin |
 
 Secrets, set with `wrangler secret put`. Each `CLOUDLEASE_` name also reads its `CLOUDECK_`
@@ -116,5 +119,6 @@ and ntfy endpoints installed over `fetch`. It covers protocol v3 and a stored v2
 handshake to byte-exact completion, operator controls, the catalog routes the dashboard reads,
 profile validation, a Vast.ai pool from rent to bootstrap to proven absence, empty and taken
 offers, an uncertain create recovered by label, the hourly gate and per-pool spend caps with
-their alerts, pool cancellation, the cron sweep, and a Modal pool through all four adapter
-operations.
+their alerts, pool cancellation with every instance deleted in the same pass, the cron
+sweep, a Modal pool through all four adapter operations, and a Modal create refused after
+Modal accepted it, which draining finds by name and terminates.

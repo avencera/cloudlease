@@ -31,13 +31,18 @@ describe("managed Modal pools through the command-only adapter in miniflare", ()
     vi.unstubAllGlobals();
   });
 
-  it("refuses a pool that asks for a service worker", async () => {
+  it("refuses a pool that asks for a service worker or a spend cap it cannot meter", async () => {
     const profile = await modalProfile();
     const digest = await putProfile(profile);
     const fixture = await queueFixture({ units: 1 });
-    const body = managedQueueBody(fixture, profile, digest, { service: { port: 8080 } });
+    const service = managedQueueBody(fixture, profile, digest, { service: { port: 8080 } });
+    await expectRouteError(await call("POST", "/v1/managed-queues", ADMIN, service), 400, "invalid_request");
 
-    await expectRouteError(await call("POST", "/v1/managed-queues", ADMIN, body), 400, "invalid_request");
+    // only Vast.ai workers are metered, so a cap on a Modal pool would limit nothing
+    const capped = managedQueueBody(fixture, profile, digest, { spend_cap_cents: 500 });
+    const refused = await call("POST", "/v1/managed-queues", ADMIN, capped);
+    await expectRouteError(refused.clone(), 400, "invalid_request");
+    expect(await refused.text()).toContain("spend_cap_cents applies only to Vast.ai pools");
     expect(modal.calls).toEqual([]);
   });
 
@@ -81,5 +86,22 @@ describe("managed Modal pools through the command-only adapter in miniflare", ()
     expect(operations.slice(-2)).toEqual(["terminate_worker", "prove_absence"]);
     expect(new Set(operations)).toEqual(new Set(["ensure_worker", "inspect_worker", "terminate_worker", "prove_absence"]));
     expect([...modal.sandboxes.values()].map((sandbox) => sandbox.state)).toEqual(["absent"]);
+  });
+
+  it("finds and terminates a sandbox whose create was refused after Modal accepted it", async () => {
+    const profile = await modalProfile();
+    const queue = await createManagedQueue(profile, await putProfile(profile));
+    modal.ensureFailures = [409];
+
+    // the refusal stops the pool with the slot holding no resource id
+    const failed = await reconcileUntil(queue.poolId, (status) => status.draining);
+    expect(failed.workers[0]?.lifecycle).toMatchObject({ state: "failed", provider_resource_id: null });
+    expect(modal.sandboxes.size).toBe(1);
+
+    // draining looks the sandbox up by name instead of asking straight for an absence proof
+    const absent = await reconcileUntil(queue.poolId, (status) => status.exact_absence_proved);
+    expect(stateOf(absent)).toBe("absent");
+    expect([...modal.sandboxes.values()].map((sandbox) => sandbox.state)).toEqual(["absent"]);
+    expect(modal.operations()).toEqual(["ensure_worker", "inspect_worker", "terminate_worker", "prove_absence"]);
   });
 });

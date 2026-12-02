@@ -315,7 +315,7 @@ export async function modalProfile(overrides: Record<string, unknown> = {}): Pro
     cpu_millis: 2_000,
     memory_mib: 4_096,
     timeout_seconds: 3_600,
-    network: "isolated",
+    network: "egress",
     registry_auth_secret: "GHCR",
     allowed_secrets: ["HF_TOKEN"],
     capacity_limit: 4,

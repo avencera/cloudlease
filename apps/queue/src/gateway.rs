@@ -7,12 +7,12 @@
 //! worker sent, including whitespace and key order.
 
 use cloudlease_queue::{
-    MAX_QUEUE_OVERVIEW_STATUS_ERROR_BYTES, ManagedPoolId, ManagedQueueInitializationRequest,
-    QueueCatalogEntry, QueueOverview, QueueOverviewPage, QueueOverviewStatus,
-    QueueOverviewStatusError, QueueSummary, StoredWorkerProfile, WorkAction, WorkErrorCode,
-    WorkHandshakeRequest, WorkHandshakeResponse, WorkHandshakeResult, WorkProtocolError,
-    WorkProtocolRequest, WorkProtocolResponse, WorkProtocolVersion, WorkQueueId, WorkResult,
-    WorkerCredential, WorkerProfile, WorkerProfileId,
+    CapacityError, MAX_QUEUE_OVERVIEW_STATUS_ERROR_BYTES, ManagedPoolId,
+    ManagedQueueInitializationRequest, QueueCatalogEntry, QueueOverview, QueueOverviewPage,
+    QueueOverviewStatus, QueueOverviewStatusError, QueueSummary, StoredWorkerProfile, WorkAction,
+    WorkErrorCode, WorkHandshakeRequest, WorkHandshakeResponse, WorkHandshakeResult,
+    WorkProtocolError, WorkProtocolRequest, WorkProtocolResponse, WorkProtocolVersion, WorkQueueId,
+    WorkResult, WorkerCredential, WorkerProfile, WorkerProfileId,
 };
 use serde::{Deserialize, Serialize};
 use worker::js_sys::{Array, Promise, futures::JsFuture};
@@ -363,12 +363,22 @@ async fn initialize_managed_queue(request: Request, env: &Env) -> Result<Respons
             );
         }
     };
-    if initialization.pool.validate_for(&profile.profile).is_err() {
-        return route_error(
-            409,
-            "profile_conflict",
-            "managed pool does not match the immutable worker profile",
-        );
+    match initialization.pool.validate_for(&profile.profile) {
+        Ok(()) => {}
+        Err(CapacityError::SpendCapUnsupported) => {
+            return route_error(
+                400,
+                "invalid_request",
+                "spend_cap_cents applies only to Vast.ai pools",
+            );
+        }
+        Err(_) => {
+            return route_error(
+                409,
+                "profile_conflict",
+                "managed pool does not match the immutable worker profile",
+            );
+        }
     }
 
     let queue_id = initialization.request.queue_id.clone();

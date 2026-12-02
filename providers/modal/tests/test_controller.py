@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -162,16 +162,15 @@ def test_ensure_creates_one_named_command_sandbox_then_recovers_it() -> None:
     }
 
 
-def test_isolated_vm_runtime_blocks_network_and_enables_vm() -> None:
+def test_vm_runtime_keeps_egress_and_enables_vm() -> None:
     modal = FakeModal()
     value = ensure_request()
-    value["profile"]["network"] = "isolated"
     value["profile"]["provider"]["runtime"] = "vm_sandbox"
 
     ensure(controller(modal), value)
 
     options = modal.creates[0][1]
-    assert options["block_network"] is True
+    assert options["block_network"] is False
     assert options["experimental_options"] == {"vm_runtime": True}
     assert "i6pn" not in options
     assert "readiness_probe" not in options
@@ -212,6 +211,72 @@ def test_uncertain_create_is_not_resubmitted_without_named_recovery() -> None:
     assert attempts == 1
 
 
+def test_a_concurrent_retry_that_loses_the_fence_does_not_create() -> None:
+    modal = FakeModal()
+    store = Store()
+
+    class RacingStore(Store):
+        def get(self, key: str, default: Any = None) -> Any:
+            # both retries read before either fenced
+            return default
+
+        def put(self, key: str, value: Any, *, skip_if_exists: bool = False) -> bool:
+            return store.put(key, value, skip_if_exists=skip_if_exists)
+
+    store.put(f"cloudlease-managed-submission:{LAUNCH_ID}", {"started_at": "x"})
+
+    with pytest.raises(SubmissionUncertain, match="still in flight"):
+        ensure(controller(modal, RacingStore()), ensure_request())
+    assert modal.creates == []
+
+
+def test_absence_waits_for_an_unsettled_create_to_report_back() -> None:
+    modal = FakeModal()
+    store = Store()
+    clock = [NOW]
+
+    def create(*args: str, **options: Any) -> Sandbox:
+        # the create may still land after the adapter stopped waiting for it
+        raise TimeoutError
+
+    modal.create = create  # type: ignore[method-assign]
+    subject = ModalWorkerController(
+        ModalConstructors(modal.create, modal.from_name, modal.from_id, Missing),
+        store,
+        now=lambda: clock[0],
+    )
+    with pytest.raises(SubmissionUncertain):
+        ensure(subject, ensure_request())
+
+    with pytest.raises(SubmissionUncertain, match="not settled"):
+        subject.prove_absence(target_request(None))
+    clock[0] = NOW + timedelta(minutes=14)
+    with pytest.raises(SubmissionUncertain, match="not settled"):
+        subject.prove_absence(target_request(None))
+
+    clock[0] = NOW + timedelta(minutes=15)
+    proof = subject.prove_absence(target_request(None))
+    assert proof["proof"]["launch_id"] == LAUNCH_ID
+
+
+def test_a_settled_create_does_not_delay_absence() -> None:
+    modal = FakeModal()
+    store = Store()
+    subject = controller(modal, store)
+    created = ensure(subject, ensure_request())
+    assert store.values[f"cloudlease-managed-submission:{LAUNCH_ID}"] == {
+        "started_at": NOW.isoformat(),
+        "settled": True,
+    }
+
+    with pytest.raises(ProviderConflict, match="still active"):
+        subject.prove_absence(target_request(created["provider_resource_id"]))
+    modal.by_id["sb-1"].return_code = 0
+
+    proof = subject.prove_absence(target_request("sb-1"))
+    assert proof["proof"]["provider_resource_id"] == "sb-1"
+
+
 @pytest.mark.parametrize(
     ("mutate", "message"),
     [
@@ -226,6 +291,10 @@ def test_uncertain_create_is_not_resubmitted_without_named_recovery() -> None:
             "private IPv6",
         ),
         (lambda value: value["profile"].update(network="public"), "network policy"),
+        (
+            lambda value: value["profile"].update(network="isolated"),
+            "cannot reach its bootstrap URL",
+        ),
         (lambda value: value["profile"].update(command=[]), "command"),
         (lambda value: value["profile"].update(cpu_millis=True), "cpu_millis"),
     ],
