@@ -19,12 +19,16 @@ output "launch_template_id" {
 }
 
 output "class_fields" {
-  description = "The region, zones, AMI and launch template an AWS class in MACHINES_CONFIG names"
+  description = "The region, zones, AMIs and launch template of aws_launch in MACHINES_CONFIG"
   value = {
-    provider                = "aws"
-    region                  = var.aws_region
-    image_id                = var.ami_id
-    root_device_name        = data.aws_ami.ubuntu.root_device_name
+    provider = "aws"
+    region   = var.aws_region
+    images = {
+      for architecture, image in data.aws_ami.ubuntu : architecture => {
+        image_id         = image.id
+        root_device_name = image.root_device_name
+      }
+    }
     launch_template_id      = aws_launch_template.machines.id
     launch_template_version = aws_launch_template.machines.latest_version
     zones = [

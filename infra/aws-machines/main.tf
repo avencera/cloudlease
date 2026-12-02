@@ -1,9 +1,11 @@
 data "aws_partition" "current" {}
 
 data "aws_ami" "ubuntu" {
+  for_each = var.ami_ids
+
   filter {
     name   = "image-id"
-    values = [var.ami_id]
+    values = [each.value]
   }
 }
 
@@ -32,10 +34,17 @@ locals {
 
   ec2_account_arn_prefix = "arn:${data.aws_partition.current.partition}:ec2:${var.aws_region}:${var.aws_account_id}"
   fleet_arn              = "${local.ec2_account_arn_prefix}:fleet/*"
-  image_arn              = "arn:${data.aws_partition.current.partition}:ec2:${var.aws_region}::image/${var.ami_id}"
+  # one image per architecture: a launch gives each pool the image of its type's architecture
+  image_arns = [
+    for image_id in values(var.ami_ids) :
+    "arn:${data.aws_partition.current.partition}:ec2:${var.aws_region}::image/${image_id}"
+  ]
   instance_arn           = "${local.ec2_account_arn_prefix}:instance/*"
   network_interface_arn  = "${local.ec2_account_arn_prefix}:network-interface/*"
-  snapshot_arn           = "arn:${data.aws_partition.current.partition}:ec2:${var.aws_region}:${data.aws_ami.ubuntu.owner_id}:snapshot/${data.aws_ami.ubuntu.root_snapshot_id}"
+  snapshot_arns = [
+    for image in values(data.aws_ami.ubuntu) :
+    "arn:${data.aws_partition.current.partition}:ec2:${var.aws_region}:${image.owner_id}:snapshot/${image.root_snapshot_id}"
+  ]
   spot_request_arn       = "${local.ec2_account_arn_prefix}:spot-instances-request/*"
   volume_arn             = "${local.ec2_account_arn_prefix}:volume/*"
   subnet_arns            = [for subnet in aws_subnet.machines : subnet.arn]
@@ -108,12 +117,12 @@ resource "aws_security_group" "machines" {
 # no network interface block, so the subnets' automatic public IPv4 applies. Each launch pins a
 # version number, so a change here takes effect only once aws_launch in MACHINES_CONFIG
 # names the new version. The image, subnet, root volume, IMDSv2 and user data come with each
-# launch as overrides
+# launch as overrides, so the template's x86_64 image is only a placeholder
 resource "aws_launch_template" "machines" {
   name        = "cloudlease-machines"
   description = "cloudlease machines: outbound-only Spot instances"
 
-  image_id                             = var.ami_id
+  image_id                             = var.ami_ids["x86_64"]
   instance_initiated_shutdown_behavior = "terminate"
   vpc_security_group_ids               = [aws_security_group.machines.id]
 
@@ -179,6 +188,13 @@ data "aws_iam_policy_document" "launch" {
       test     = "StringLike"
       variable = "ec2:InstanceType"
       values   = sort(tolist(var.allowed_instance_type_patterns))
+    }
+
+    # a type in neither list is refused; StringNotLike holds only when no pattern matches
+    condition {
+      test     = "StringNotLike"
+      variable = "ec2:InstanceType"
+      values   = sort(tolist(var.denied_instance_type_patterns))
     }
 
     condition {
@@ -248,7 +264,9 @@ data "aws_iam_policy_document" "launch" {
     effect  = "Allow"
     actions = ["ec2:RunInstances"]
     resources = concat(
-      [local.image_arn, local.snapshot_arn, aws_launch_template.machines.arn],
+      local.image_arns,
+      local.snapshot_arns,
+      [aws_launch_template.machines.arn],
       local.subnet_arns,
     )
 
@@ -505,7 +523,7 @@ data "aws_iam_policy_document" "fleet" {
     sid       = "FleetFromPinnedTemplateImageAndSubnets"
     effect    = "Allow"
     actions   = ["ec2:CreateFleet"]
-    resources = concat([aws_launch_template.machines.arn, local.image_arn], local.subnet_arns)
+    resources = concat([aws_launch_template.machines.arn], local.image_arns, local.subnet_arns)
 
     condition {
       test     = "StringEquals"

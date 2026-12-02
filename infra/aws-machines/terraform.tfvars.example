@@ -1,14 +1,16 @@
 aws_account_id     = "123456789012"
 aws_region         = "us-east-1"
 availability_zones = ["us-east-1a", "us-east-1b", "us-east-1c"]
+# for each of amd64 and arm64:
 # aws ssm get-parameter --region us-east-1 \
 #   --name /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id \
 #   --query Parameter.Value --output text
-ami_id = "ami-0123456789abcdef0"
+ami_ids = { x86_64 = "ami-0123456789abcdef0", arm64 = "ami-0123456789abcdef1" }
 
-# c6id, m6id and i4i bring local NVMe scratch; c8a has none, so a large-scratch c8a class
-# needs a large, provisioned gp3 root volume instead
-allowed_instance_type_patterns   = ["c7a.*", "c8a.*", "m7a.*", "c7i.*", "c6id.*", "m6id.*", "i4i.*"]
+# the Standard Spot quota families a class can match, less Inferentia and Mac hosts; X has
+# no Spot quota in the account, so it is left out here and in aws_launch's exclude_types
+allowed_instance_type_patterns   = ["a*.*", "c*.*", "i*.*", "m*.*", "r*.*", "z*.*"]
+denied_instance_type_patterns    = ["inf*.*", "mac*.*"]
 max_root_volume_gib              = 1500
 max_root_volume_iops             = 16000
 max_root_volume_throughput_mibps = 1000

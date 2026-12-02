@@ -37,21 +37,28 @@ variable "availability_zones" {
   }
 }
 
-variable "ami_id" {
-  description = "Canonical Ubuntu 24.04 amd64 AMI from the SSM public parameter"
-  type        = string
+variable "ami_ids" {
+  description = "Canonical Ubuntu 24.04 AMI of each architecture AWS classes run on, from the SSM public parameters: x86_64 (amd64) and, for Graviton types, arm64"
+  type        = map(string)
 
   validation {
-    condition     = can(regex("^ami-(?:[0-9a-f]{8}|[0-9a-f]{17})$", var.ami_id))
-    error_message = "ami_id must be an AWS AMI ID"
+    condition = (
+      contains(keys(var.ami_ids), "x86_64") &&
+      alltrue([for architecture in keys(var.ami_ids) : contains(["x86_64", "arm64"], architecture)]) &&
+      alltrue([for image_id in values(var.ami_ids) : can(regex("^ami-(?:[0-9a-f]{8}|[0-9a-f]{17})$", image_id))])
+    )
+    error_message = "ami_ids must map x86_64, and optionally arm64, to AWS AMI IDs"
   }
 }
 
 variable "allowed_instance_type_patterns" {
-  description = "EC2 instance-type patterns the machines Worker may launch, directly or through a fleet's RunInstances"
+  description = "EC2 instance-type patterns the machines Worker may launch, directly or through a fleet's RunInstances, less denied_instance_type_patterns"
   type        = set(string)
-  # c6id, m6id and i4i carry local NVMe instance store, which a launch gets without asking
-  default = ["c7a.*", "c8a.*", "m7a.*", "c7i.*", "c6id.*", "m6id.*", "i4i.*"]
+  # every family of the account's Standard Spot quota that a class can match: D and H hold
+  # only HDD instance store and T only burstable types, which no class launches (and t* would
+  # cover Trainium). The quota, each class's max price and the Worker's spend caps bound the
+  # cost rather than a list of types
+  default = ["a*.*", "c*.*", "i*.*", "m*.*", "r*.*", "z*.*"]
 
   validation {
     condition = (
@@ -64,6 +71,26 @@ variable "allowed_instance_type_patterns" {
       ])
     )
     error_message = "allowed_instance_type_patterns must contain valid EC2 instance-type patterns"
+  }
+}
+
+variable "denied_instance_type_patterns" {
+  description = "EC2 instance-type patterns the machines Worker may never launch, even when an allowed pattern matches"
+  type        = set(string)
+  # what the allowed patterns would otherwise cover: Inferentia (i*) and Mac hosts (m*)
+  default = ["inf*.*", "mac*.*"]
+
+  validation {
+    condition = (
+      length(var.denied_instance_type_patterns) > 0 &&
+      alltrue([
+        for pattern in var.denied_instance_type_patterns : (
+          length(pattern) <= 63 &&
+          can(regex("^[a-z0-9*?][a-z0-9*?-]*\\.[a-z0-9*?-]+$", pattern))
+        )
+      ])
+    )
+    error_message = "denied_instance_type_patterns must contain valid EC2 instance-type patterns"
   }
 }
 
