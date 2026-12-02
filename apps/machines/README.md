@@ -212,10 +212,13 @@ instance store or none, and a 50 GiB gp3 root. `MACHINES_CLASSES_AWS_NVME` holds
 `aws-8c-nvme` through `aws-192c-nvme` with at least 400, 800, 1,600, 2,400, 3,500 and 5,000
 GB of local NVMe SSD (the 64 vCPU class takes 48 to 64 vCPUs), and a 40 GiB root.
 `MACHINES_CLASSES_AWS_X86` and `MACHINES_CLASSES_AWS_X86_NVME` hold the same classes on
-x86_64 only, named with `-x86`, for jobs that run x86 binaries. Each class meets 41 to 285
-pools in us-east-1f, 1b and 1d; `cargo test -p cloudlease-machines --test wrangler_config
--- --nocapture` prints each class's pools. Check the max prices with `aws ec2
-describe-spot-price-history` before a run.
+x86_64 only, named with `-x86`, for jobs that run x86 binaries.
+`MACHINES_CLASSES_AWS_X86_NVME` also holds `aws-96c-nvme-100g-x86`, 96 vCPUs with at least
+30,000 GB of NVMe and 100 Gbps, which is `i3en.24xlarge` (`i7ie` is left out for its price)
+at a Spot max of $3.20. Each of the other classes meets 41 to 285 pools in us-east-1f, 1b
+and 1d; `cargo test -p cloudlease-machines --test wrangler_config -- --nocapture` prints
+each class's pools. Check the max prices with `aws ec2 describe-spot-price-history` before
+a run.
 
 The committed `HOURLY_SPEND_CAP_CENTS` (600) and `run_spend_cap_usd` ($12) are the live
 limits, and the deploy uses the committed file as is. `HOURLY_SPEND_CAP_CENTS` is a rate, in
