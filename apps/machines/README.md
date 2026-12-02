@@ -222,10 +222,12 @@ limits, and the deploy uses the committed file as is. `HOURLY_SPEND_CAP_CENTS` i
 cents per hour, over every machine not yet confirmed gone, so at 600 the Worker refuses
 every class above $6.00 an hour with `spend_cap_reached`. The four 192 vCPU classes
 (`aws-192c` and `aws-192c-x86` at $8.02, `aws-192c-nvme` and `aws-192c-nvme-x86` at $8.51)
-are above it and set `needs_raised_cap`; a run on one raises the hourly cap in the deploy,
-and `run_spend_cap_usd` too for more than an hour. `run_spend_cap_usd` is a total, the most
-one run may spend, and is the run's cap when its create sends no
-`spend_cap_cents`; a client may ask for less but never more. One `aws-96c` at $5.02 an
+are above it and set `needs_raised_cap`. A run on one first commits a higher hourly cap,
+and `run_spend_cap_usd` too for more than an hour, drops the mark from each class the new
+caps admit, and deploys that commit; a mark left on a class that fits fails the config, and
+health answers `503`. `run_spend_cap_usd` is a total, the most one run may spend, and is the
+run's cap when its create sends no `spend_cap_cents`; a client may ask for less but never
+more. One `aws-96c` at $5.02 an
 hour needs an hourly cap of at least 502, and a two hour run of it needs a total of at least
 $10.04, from `run_spend_cap_usd` or the run's `spend_cap_cents`; a run whose total covers
 only one hour ends with reason `spend_cap` after about an hour.

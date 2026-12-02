@@ -30,11 +30,11 @@
     "CLOUDLEASE_TAG_PREFIX": "clm",
     // the most the machines not yet confirmed gone may cost per hour, in US cents: 600 fits
     // one machine of every class up to aws-96c-nvme at $5.51 an hour. The four 192 vCPU
-    // classes ($8.02 and $8.51) are above it and set needs_raised_cap: a run on one raises
-    // this rate and, for two hours, run_spend_cap_usd in the deploy's copy of this file (one
-    // aws-192c-nvme for two hours needs 851 here and $17.02 there), as `wrangler deploy`
-    // sets every var it names. The config refuses a class above either cap that does not
-    // set needs_raised_cap, and a class that sets it but fits
+    // classes ($8.02 and $8.51) are above it and set needs_raised_cap: a run on one first
+    // commits a higher rate and, for two hours, run_spend_cap_usd (one aws-192c-nvme for two
+    // hours needs 851 here and $17.02 there), drops the mark from each class the new caps
+    // admit, and deploys that commit. The config refuses a class above either cap that does
+    // not set needs_raised_cap, and a class that sets it but fits, so health answers 503
     "HOURLY_SPEND_CAP_CENTS": "600",
     // the regions the AWS classes launch in and the sweep lists; infra/aws-machines covers
     // only us-east-1
@@ -293,7 +293,7 @@
         "root_volume_gib": 50,
         "spot_max_price_usd": "8.00",
         "price_per_hour_usd": "8.02",
-        // above HOURLY_SPEND_CAP_CENTS; raise it in the deploy for a run on this class
+        // above HOURLY_SPEND_CAP_CENTS; a run on it commits a higher cap without this mark
         "needs_raised_cap": true,
         "max_hours": 2
       }
@@ -382,7 +382,7 @@
         "root_volume_gib": 40,
         "spot_max_price_usd": "8.50",
         "price_per_hour_usd": "8.51",
-        // above HOURLY_SPEND_CAP_CENTS; raise it in the deploy for a run on this class
+        // above HOURLY_SPEND_CAP_CENTS; a run on it commits a higher cap without this mark
         "needs_raised_cap": true,
         "max_hours": 2
       }
@@ -491,7 +491,7 @@
         "root_volume_gib": 50,
         "spot_max_price_usd": "8.00",
         "price_per_hour_usd": "8.02",
-        // above HOURLY_SPEND_CAP_CENTS; raise it in the deploy for a run on this class
+        // above HOURLY_SPEND_CAP_CENTS; a run on it commits a higher cap without this mark
         "needs_raised_cap": true,
         "max_hours": 2
       }
@@ -580,7 +580,7 @@
         "root_volume_gib": 40,
         "spot_max_price_usd": "8.50",
         "price_per_hour_usd": "8.51",
-        // above HOURLY_SPEND_CAP_CENTS; raise it in the deploy for a run on this class
+        // above HOURLY_SPEND_CAP_CENTS; a run on it commits a higher cap without this mark
         "needs_raised_cap": true,
         "max_hours": 2
       }
