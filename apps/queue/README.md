@@ -61,7 +61,9 @@ generation is settled.
 A pool that reaches its spend cap stops: its workers drain and it fails with
 `spend_cap_reached`. A stopping pool, whether at its cap, cancelled or done, ends every
 worker's lease in its first draining pass, so all its instances are deleted together rather
-than one slot at a time. Only Vast.ai pools are metered; a Modal pool that sets
+than one slot at a time, up to eight holdings at once. A cancel that lands while a create is
+already searching offers can still rent that one instance; the next draining pass ends its
+lease and deletes it. Only Vast.ai pools are metered; a Modal pool that sets
 `spend_cap_cents` is refused.
 
 ## Sweep and alerts

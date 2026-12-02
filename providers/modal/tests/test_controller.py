@@ -259,6 +259,38 @@ def test_absence_waits_for_an_unsettled_create_to_report_back() -> None:
     assert proof["proof"]["launch_id"] == LAUNCH_ID
 
 
+def test_an_absence_proof_bars_a_later_create_for_the_launch() -> None:
+    modal = FakeModal()
+    subject = controller(modal)
+
+    subject.prove_absence(target_request(None))
+
+    with pytest.raises(ProviderConflict, match="already proven absent"):
+        ensure(subject, ensure_request())
+    assert modal.creates == []
+
+
+def test_an_absence_proof_that_wins_the_fence_bars_an_ensure_already_past_its_check() -> (
+    None
+):
+    modal = FakeModal()
+    store = Store()
+
+    class LateStore(Store):
+        def get(self, key: str, default: Any = None) -> Any:
+            return store.get(key, default)
+
+        def put(self, key: str, value: Any, *, skip_if_exists: bool = False) -> bool:
+            # the proof lands between the ensure's marker check and its fence write
+            if "started_at" in value:
+                controller(FakeModal(), store).prove_absence(target_request(None))
+            return store.put(key, value, skip_if_exists=skip_if_exists)
+
+    with pytest.raises(ProviderConflict, match="already proven absent"):
+        ensure(controller(modal, LateStore()), ensure_request())
+    assert modal.creates == []
+
+
 def test_a_settled_create_does_not_delay_absence() -> None:
     modal = FakeModal()
     store = Store()
