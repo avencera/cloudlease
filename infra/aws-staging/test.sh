@@ -69,6 +69,7 @@ case "$1 $2" in
 	echo "${value:-None}"
 	;;
 "s3api list-objects-v2")
+	[[ -z ${FAKE_FAIL_LIST:-} ]] || { echo "An error occurred (ServiceUnavailable) when calling the ListObjectsV2 operation" >&2; exit 254; }
 	keys=$(cd "$FAKE_S3/$4" && find . -type f -path "./$6*" 2>/dev/null | sed 's|^\./||' | LC_ALL=C sort | paste -sd '\t')
 	echo "${keys:-None}"
 	;;
@@ -185,6 +186,14 @@ STAGE_RUN=run-5 "$stage" put "$work/src/big.bin" whole.bin >/dev/null
 	fail "a restage stopped mid-way should fail"
 [[ ! -e $work/s3/bucket/staging/run-5/whole.bin ]] ||
 	fail "a file staged whole after being split should go up only once its old parts are gone"
+# a listing S3 refuses is not an empty one: the restage stops before it uploads, so the old
+# parts stay the only shape, and seal stops rather than seal what it could not see
+! STAGE_RUN=run-5 FAKE_FAIL_LIST=1 "$stage" put "$work/src/whole.bin" >/dev/null 2>&1 ||
+	fail "a restage whose listing fails should fail"
+[[ ! -e $work/s3/bucket/staging/run-5/whole.bin ]] ||
+	fail "a restage whose listing fails should upload nothing"
+! STAGE_RUN=run-5 FAKE_FAIL_LIST=1 "$stage" seal >/dev/null 2>&1 ||
+	fail "a seal whose listing fails should fail"
 
 [[ $(<"$work/meta/bucket/staging/run-1/a.bin") == "blake3=$(b3 "$work/src/a.bin")" ]] ||
 	fail "a staged file should carry its blake3 hash"

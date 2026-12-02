@@ -80,10 +80,12 @@ meta() {
 	[[ $value == None ]] || printf '%s' "$value"
 }
 
-# prints the keys under a prefix, one per line
+# prints the keys under a prefix, one per line, and fails when S3 does; a caller captures
+# the list before reading it, since a failed listing read straight from a process
+# substitution would look like an empty one
 keys() {
 	local listed
-	listed=$(s3 s3api list-objects-v2 --bucket "$bucket" --prefix "$1" --query 'Contents[].Key' --output text)
+	listed=$(s3 s3api list-objects-v2 --bucket "$bucket" --prefix "$1" --query 'Contents[].Key' --output text) || return
 	[[ $listed == None ]] || tr '\t' '\n' <<<"$listed" | sed '/^$/d'
 }
 
@@ -130,7 +132,9 @@ upload_range() {
 # removes the shape a name was staged in before, so a file staged whole and then split, or
 # split into more parts than now, leaves nothing stale for seal to trip on
 remove_stale() {
-	local name=$1 keep_whole=$2 parts=$3 object index
+	local name=$1 keep_whole=$2 parts=$3 object index listed
+	# before anything is deleted or uploaded, so a failed listing leaves the old shape whole
+	listed=$(keys "$root$name.part-") || die "could not list the parts of $name staged before"
 	if [[ $keep_whole == no && -n $(meta "$root$name" blake3) ]]; then
 		s3 s3api delete-object --bucket "$bucket" --key "$root$name" >/dev/null
 	fi
@@ -140,7 +144,7 @@ remove_stale() {
 		if ((index >= parts)); then
 			s3 s3api delete-object --bucket "$bucket" --key "$object" >/dev/null
 		fi
-	done < <(keys "$root$name.part-")
+	done <<<"$listed"
 }
 
 put() {
@@ -184,12 +188,14 @@ has() {
 }
 
 seal() {
-	local work object name hash whole parts base
+	local work object name hash whole parts base listed
 	need_b3sum
 	work=$(mktemp -d)
 	: >"$work/sums"
 	: >"$work/wholes"
+	listed=$(keys "$root") || die "could not list $root"
 	while IFS= read -r object; do
+		[[ -n $object ]] || continue
 		name=${object#"$root"}
 		[[ $name == "$sums" || $name == "$assemble" ]] && continue
 		hash=$(meta "$object" blake3)
@@ -203,7 +209,7 @@ seal() {
 				die "$object is a part without its file's blake3 hash; stage it with stage.sh put"
 			printf '%s  %s  %s\n' "$whole" "$base" "$parts" >>"$work/wholes"
 		fi
-	done < <(keys "$root")
+	done <<<"$listed"
 	[[ -s $work/sums ]] || die "nothing staged under $root"
 
 	# every part of a split file must come from the same file, and all of them must be there
