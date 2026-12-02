@@ -1,15 +1,19 @@
 //! The invariants checked after every step, and the ones a drained world must meet
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cloudlease_core::{
-    alarm::FAILED_ALARM_RETRY, capacity::PermitKey, holding::HoldingState, ids::OwnerId,
+    alarm::FAILED_ALARM_RETRY,
+    capacity::PermitKey,
+    holding::HoldingState,
+    ids::{Generation, OwnerId, PermitId},
+    lease::Lease,
     time::UnixMillis,
 };
 
 use crate::{
     owner::Record,
-    world::{World, at, elapsed, mins, ms},
+    world::{World, elapsed, mins, ms},
 };
 
 /// How long a lease may stay leased past its expiry, the wall time a Durable Object alarm
@@ -45,6 +49,35 @@ fn permits(world: &World) -> Result<(), String> {
                 "two permits are held for {}/{}",
                 permit.owner_id, permit.generation
             ));
+        }
+    }
+
+    // each permit an owner still holds is its own, and no other owner holds it too
+    let mut holders: BTreeMap<&PermitId, (&OwnerId, Generation)> = BTreeMap::new();
+    for (owner, state) in &world.owners {
+        for (generation, record) in &state.records {
+            let Record::Admitted(admitted) = record else {
+                continue;
+            };
+            if admitted.returned {
+                continue;
+            }
+            if let Some((other, other_generation)) =
+                holders.insert(&admitted.permit, (owner, *generation))
+            {
+                return Err(format!(
+                    "{} is held by both {other}/{other_generation} and {owner}/{generation}",
+                    admitted.permit
+                ));
+            }
+            if let Some(permit) = world.gate.permits.get(&admitted.permit)
+                && (permit.owner_id != *owner || permit.generation != *generation)
+            {
+                return Err(format!(
+                    "{owner}/{generation} holds {}, which the gate counts for {}/{}",
+                    admitted.permit, permit.owner_id, permit.generation
+                ));
+            }
         }
     }
 
@@ -100,9 +133,7 @@ fn alarms(world: &World) -> Result<(), String> {
         for holding in state.holdings.values() {
             let generation = holding.generation();
             if let Some(lease) = holding.lease()
-                && lease
-                    .expiry(at(now.saturating_sub(MAX_EXPIRY_LAG)))
-                    .is_some()
+                && expired_by(lease, now.saturating_sub(MAX_EXPIRY_LAG))
             {
                 return Err(format!(
                     "{owner}/{generation} is still leased {} after it expired",
@@ -161,7 +192,7 @@ pub(crate) fn expired_first(world: &World, owner: &OwnerId, started: u64) -> Res
         for holding in state.holdings.values() {
             if holding
                 .lease()
-                .is_some_and(|lease| lease.expiry(at(started)).is_some())
+                .is_some_and(|lease| expired_by(lease, started))
             {
                 return Err(format!(
                     "{owner}/{} expired by {} but the alarm pass reached a provider call first",
@@ -217,6 +248,12 @@ pub(crate) fn drained(world: &World) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// Whether a lease has ended by `time`, judged from its deadlines rather than by
+/// [`Lease::expiry`], so a wrong expiry rule in the core cannot hide its own breach
+fn expired_by(lease: &Lease, time: u64) -> bool {
+    time >= lease.heartbeat_due_at().as_millis() || time >= lease.hard_deadline().as_millis()
 }
 
 fn span(now: u64, since: UnixMillis) -> String {

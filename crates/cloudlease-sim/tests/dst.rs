@@ -2,12 +2,12 @@
 //!
 //! - `cargo test -p cloudlease-sim --test dst` runs the fixed seeds
 //! - `DST_SEED=<seed> cargo test -p cloudlease-sim --test dst -- --exact replay --nocapture` replays
-//!   one seed and prints every event; a failure's replay line also carries `DST_FAULTS` or
-//!   `DST_SABOTAGE` when its run used them
+//!   one seed and prints every event; a failure's replay line also carries `DST_FAULTS`,
+//!   `DST_SABOTAGE`, `DST_ACTIVE_SECS` or `DST_DRAIN_SECS` when its run set them
 //! - `DST_SEEDS=<count> [DST_SEED_START=<first>] cargo test --release -p cloudlease-sim
 //!   --test dst seed_sweep -- --ignored --nocapture` runs many more seeds
 
-use std::env;
+use std::{env, time::Duration};
 
 use cloudlease_sim::{Config, Failure, Faults, Sabotage, Stats, run};
 
@@ -107,12 +107,41 @@ fn a_permit_returned_before_deletion_is_caught() {
     );
     assert!(failure.to_string().contains(&replay), "{failure}");
     let replayed = Config::default()
-        .with_env(None, Some("return-permit-on-release"))
+        .with_env(|name| (name == "DST_SABOTAGE").then(|| "return-permit-on-release".to_owned()))
         .expect("a known sabotage");
     assert_eq!(
         run(failure.seed, &replayed)
             .err()
             .map(|again| again.message),
+        Some(failure.message)
+    );
+}
+
+#[test]
+fn a_replay_restores_a_shortened_run() {
+    // no drain leaves resources and permits behind, so the drained checks fail
+    let config = Config {
+        active: Duration::from_secs(30 * 60),
+        drain: Duration::ZERO,
+        ..Config::default()
+    };
+    let failure = run(3, &config).expect_err("a run with no drain leaves work behind");
+    assert!(
+        failure
+            .replay
+            .starts_with("DST_ACTIVE_SECS=1800 DST_DRAIN_SECS=0 DST_SEED=3 "),
+        "{failure}"
+    );
+
+    let replayed = Config::default()
+        .with_env(|name| match name {
+            "DST_ACTIVE_SECS" => Some("1800".to_owned()),
+            "DST_DRAIN_SECS" => Some("0".to_owned()),
+            _ => None,
+        })
+        .expect("valid durations");
+    assert_eq!(
+        run(3, &replayed).err().map(|again| again.message),
         Some(failure.message)
     );
 }
@@ -143,10 +172,7 @@ fn replay() {
         verbose: true,
         ..Config::default()
     }
-    .with_env(
-        env::var("DST_FAULTS").ok().as_deref(),
-        env::var("DST_SABOTAGE").ok().as_deref(),
-    )
+    .with_env(|name| env::var(name).ok())
     .unwrap_or_else(|error| panic!("{error}"));
 
     let summary = check(seed, &config);

@@ -244,9 +244,12 @@ and inventories for up to 85 seconds (inside the 120 second `TAG_SEARCH_SETTLE`)
 lists from a snapshot taken any time during the call, deletes slowly, reclaims servers,
 refuses creates for stock, and goes through seeded spells of degraded service and outage.
 Gate and owner calls fail or lose their answers, and owner objects are reset mid-handler.
+Deletes and reads by ID reach only the endpoint of the kind they name, so cleanup that
+mixes up kinds leaves the resource running.
 
 After every step the run checks that the gate stays within its limit with one permit per
-generation, that every running billed server is counted by a permit, that no resource
+generation, that no permit an owner holds is counted for or held by another owner, that every
+running billed server is counted by a permit, that no resource
 outlives a holding released as gone, that every owner with work pending has an alarm in
 time and ends expired leases before its first provider call, and that no lease stays
 leased more than 15 minutes past its expiry. After the drain nothing may be left in the
@@ -259,7 +262,8 @@ DST_SEED=42 cargo test -p cloudlease-sim --test dst -- --exact replay --nocaptur
 ```
 
 A failure prints its seed, the broken invariant, the last 80 events and a replay command
-like the last line, which prints every event of that seed. Add a seed that once failed to
+like the last line, which prints every event of that seed. The command also carries any
+setting the run changed: `DST_FAULTS`, `DST_SABOTAGE`, `DST_ACTIVE_SECS` or `DST_DRAIN_SECS`. Add a seed that once failed to
 `REGRESSIONS` in `crates/cloudlease-sim/tests/dst.rs` after fixing it.
 
 ## Not covered yet
