@@ -1,0 +1,229 @@
+// the operator's spend report: GET /v1/spend over the run index
+
+import { runInDurableObject } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { FakeDigitalOcean } from "../../../tests/worker/test/fake-digitalocean";
+import { FakeEc2 } from "./fake-ec2";
+import { FakeLatitude } from "./fake-latitude";
+import { FakeNtfy } from "./fake-ntfy";
+import { FakePhoenixNap } from "./fake-phoenixnap";
+import {
+  backdateMachine,
+  call,
+  CLIENT,
+  createMachine,
+  createRun,
+  expectError,
+  gateStub,
+  HOUR,
+  type LeaseView,
+  MINUTE,
+  permits,
+  settle,
+} from "./support";
+
+const OPERATOR = "operator-test";
+
+interface RunSpend {
+  run_id: string;
+  app: string;
+  name: string;
+  class: string;
+  provider: string;
+  state: "open" | "releasing" | "released";
+  created_at: string;
+  ended_at: string | null;
+  accrued_usd: string;
+  per_hour_usd: string;
+}
+
+interface ProviderSpend {
+  provider: string;
+  accrued_usd: string;
+  per_hour_usd: string;
+  runs: number;
+  unanswered: number;
+  complete: boolean;
+}
+
+interface SpendReport {
+  since: string;
+  until: string;
+  complete: boolean;
+  providers: ProviderSpend[];
+  runs: RunSpend[];
+  unanswered: { run_id: string; provider: string; error: string }[];
+}
+
+async function report(since: Date): Promise<SpendReport> {
+  const response = await call("GET", `/v1/spend?since=${encodeURIComponent(since.toISOString())}`, OPERATOR);
+  expect(response.status).toBe(200);
+  return response.json();
+}
+
+function runIn(spend: SpendReport, runId: string): RunSpend | undefined {
+  return spend.runs.find((run) => run.run_id === runId);
+}
+
+function indexStub(): DurableObjectStub {
+  return env.RUN_INDEX.get(env.RUN_INDEX.idFromName("global"));
+}
+
+// the micro-dollars of a wire amount, exactly
+function micros(amount: string): number {
+  const [whole, fraction = ""] = amount.split(".");
+  return Number(whole) * 1_000_000 + Number(fraction.padEnd(6, "0"));
+}
+
+describe("the operator's spend report", () => {
+  beforeEach(async () => {
+    const digitalocean = new FakeDigitalOcean();
+    digitalocean.dropletReadsAfterDelete = 0;
+    digitalocean.install();
+    new FakePhoenixNap().install();
+    new FakeLatitude().install();
+    new FakeEc2().install();
+    new FakeNtfy().install();
+
+    // permits of earlier tests' machines would count against the hourly cap
+    await permits();
+    await runInDurableObject(gateStub(), (_instance, state) => {
+      state.storage.sql.exec("DELETE FROM cloudlease_permits");
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("answers only the operator token, for a window that starts in the past", async () => {
+    const since = new Date(Date.now() - HOUR).toISOString();
+    await expectError(await call("GET", `/v1/spend?since=${since}`, null), 401, "unauthorized");
+    await expectError(await call("GET", `/v1/spend?since=${since}`, "cll_not-a-lease"), 401, "unauthorized");
+    await expectError(await call("GET", `/v1/spend?since=${since}`, CLIENT), 403, "forbidden");
+    // the operator token reads the report and nothing else
+    await expectError(await call("POST", "/v1/runs", OPERATOR, {}), 401, "unauthorized");
+
+    await expectError(await call("GET", "/v1/spend", OPERATOR), 400, "invalid_request");
+    await expectError(await call("GET", "/v1/spend?since=yesterday", OPERATOR), 400, "invalid_request");
+    const future = new Date(Date.now() + HOUR).toISOString();
+    await expectError(await call("GET", `/v1/spend?since=${future}`, OPERATOR), 400, "invalid_request");
+  });
+
+  it("reports each run's spend within the window and its live hourly rate, per provider", async () => {
+    // a droplet at $0.01 an hour, three hours old: the last hour of it falls in the window
+    const droplets = await createRun({ name: "pool-spend-do" });
+    const droplet = await createMachine(droplets, "hb-spend-do-1");
+    await backdateMachine(droplet, 3 * HOUR);
+    // a phoenixNAP server at $0.02 an hour, 90 minutes old: billed by the started hour, so the
+    // window holds only the hour that started 30 minutes ago
+    const metal = await createRun({ class: "metal", name: "pool-spend-metal" });
+    const server = await createMachine(metal, "hb-spend-metal-1");
+    await backdateMachine(server, 90 * MINUTE);
+    // a run that made no machine is reported, at nothing
+    const idle = await createRun({ name: "pool-spend-idle" });
+
+    const spend = await report(new Date(Date.now() - HOUR));
+
+    const dropletRun = runIn(spend, droplets.run_id);
+    expect(dropletRun).toMatchObject({
+      app: "homebased",
+      name: "pool-spend-do",
+      class: "small",
+      provider: "digitalocean",
+      state: "open",
+      created_at: droplets.created_at,
+      ended_at: null,
+      per_hour_usd: "0.010000",
+    });
+    // an hour of $0.01, give or take the seconds the test takes
+    expect(Math.abs(micros(dropletRun?.accrued_usd ?? "0") - 10_000)).toBeLessThan(100);
+
+    expect(runIn(spend, metal.run_id)).toMatchObject({
+      provider: "phoenixnap",
+      state: "open",
+      accrued_usd: "0.020000",
+      per_hour_usd: "0.020000",
+    });
+    expect(runIn(spend, idle.run_id)).toMatchObject({
+      provider: "digitalocean",
+      accrued_usd: "0.000000",
+      per_hour_usd: "0.000000",
+    });
+
+    // each provider's total is the sum of its runs
+    for (const total of spend.providers) {
+      const runs = spend.runs.filter((run) => run.provider === total.provider);
+      expect(total.runs).toBe(runs.length);
+      expect(micros(total.accrued_usd)).toBe(runs.reduce((sum, run) => sum + micros(run.accrued_usd), 0));
+      expect(micros(total.per_hour_usd)).toBe(runs.reduce((sum, run) => sum + micros(run.per_hour_usd), 0));
+    }
+    expect(spend.complete).toBe(true);
+
+    // a window that starts after the server's hour began bills nothing new for it
+    expect(runIn(await report(new Date(Date.now() - 20 * MINUTE)), metal.run_id)?.accrued_usd).toBe("0.000000");
+  });
+
+  it("keeps a released run's spend and drops it from windows after it ended", async () => {
+    const run = await createRun({ name: "pool-spend-released" });
+    const lease: LeaseView = await createMachine(run, "hb-spend-released-1");
+    await backdateMachine(lease, 2 * HOUR);
+    const released = await call("POST", `/v1/runs/${run.run_id}/release`, CLIENT, { reason: "requested" });
+    expect(released.status).toBe(202);
+    const gone = await settle(lease);
+    expect(gone.state).toBe("released");
+
+    const before = new Date(Date.now() - 3 * HOUR);
+    const spend = runIn(await report(before), run.run_id);
+    expect(spend).toMatchObject({ state: "released", ended_at: gone.gone_at, per_hour_usd: "0.000000" });
+    // two hours of $0.01, and the seconds since
+    expect(Math.abs(micros(spend?.accrued_usd ?? "0") - 20_000)).toBeLessThan(100);
+
+    // that report marked the run released in the index, so a later window skips it
+    const ended = await runInDurableObject(indexStub(), (_instance, state) =>
+      state.storage.sql.exec("SELECT ended_at FROM machines_index WHERE run_id = ?", run.run_id).one(),
+    );
+    expect(ended.ended_at).toBe(Date.parse(gone.gone_at ?? ""));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(runIn(await report(new Date()), run.run_id)).toBeUndefined();
+  });
+
+  it("lists a run that gives no answer and marks its provider incomplete", async () => {
+    const run = await createRun({ name: "pool-spend-silent" });
+    // an index entry whose run object holds no run cannot answer
+    const silent = "run_000000000000000000000000";
+    await runInDurableObject(indexStub(), (_instance, state) => {
+      const indexed = JSON.parse(
+        state.storage.sql.exec("SELECT run FROM machines_index WHERE run_id = ?", run.run_id).one().run as string,
+      );
+      state.storage.sql.exec(
+        "INSERT INTO machines_index (run_id, run, created_at) VALUES (?, ?, ?)",
+        silent,
+        JSON.stringify({ ...indexed, run_id: silent, provider: "latitude" }),
+        indexed.created_at,
+      );
+    });
+
+    try {
+      const spend = await report(new Date(Date.now() - HOUR));
+      expect(spend.complete).toBe(false);
+      expect(spend.unanswered).toEqual([
+        expect.objectContaining({ run_id: silent, provider: "latitude", error: expect.stringContaining("404") }),
+      ]);
+      expect(spend.providers.find((total) => total.provider === "latitude")).toEqual({
+        provider: "latitude",
+        accrued_usd: "0.000000",
+        per_hour_usd: "0.000000",
+        runs: 0,
+        unanswered: 1,
+        complete: false,
+      });
+      expect(spend.providers.find((total) => total.provider === "digitalocean")?.complete).toBe(true);
+    } finally {
+      await runInDurableObject(indexStub(), (_instance, state) => {
+        state.storage.sql.exec("DELETE FROM machines_index WHERE run_id = ?", silent);
+      });
+    }
+  });
+});

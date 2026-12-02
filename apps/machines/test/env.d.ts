@@ -6,6 +6,7 @@ declare namespace Cloudflare {
     RUNS: DurableObjectNamespace;
     GATE: DurableObjectNamespace;
     MONITOR: DurableObjectNamespace;
+    RUN_INDEX: DurableObjectNamespace;
     CLOUDLEASE_TAG_PREFIX: string;
   }
 }

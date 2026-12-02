@@ -16,6 +16,7 @@ cloudlease-core = { path = "crates/cloudlease-core" }
 cloudlease-machines = { path = "crates/cloudlease-machines" }
 cloudlease-provider = { path = "crates/cloudlease-provider" }
 cloudlease-worker = { path = "crates/cloudlease-worker" }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 getrandom = { version = "0.3", features = ["wasm_js"] }
 hmac = "0.12"
 quick-xml = { version = "0.41", default-features = false, features = ["serialize"] }

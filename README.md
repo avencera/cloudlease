@@ -27,7 +27,7 @@ The app declares its own Durable Object classes and wraps the handlers in
 
 | App | What it is |
 | --- | --- |
-| `apps/machines` (rules in `crates/cloudlease-machines`) | Temporary DigitalOcean, phoenixNAP, Latitude.sh and AWS Spot machines for client apps such as homebased: runs, leases renewed by the machine, a provider per machine class, spend caps and ntfy alerts. See its [README](apps/machines/README.md) |
+| `apps/machines` (rules in `crates/cloudlease-machines`) | Temporary DigitalOcean, phoenixNAP, Latitude.sh and AWS Spot machines for client apps such as homebased: runs, leases renewed by the machine, a provider per machine class, spend caps, an operator spend report across runs (`GET /v1/spend`) and ntfy alerts. See its [README](apps/machines/README.md) |
 
 ## Lifetime rules
 

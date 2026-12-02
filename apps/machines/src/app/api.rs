@@ -10,10 +10,12 @@
 //! | `GET /v1/leases/{lease_id}` | client or that lease's token |
 //! | `POST /v1/leases/{lease_id}/release` | client or that lease's token |
 //! | `POST /v1/leases/{lease_id}/renew` | that lease's token |
+//! | `GET /v1/spend?since=<RFC 3339>` | operator |
 //! | `GET /v1/health` | none; says only whether each setting works |
 //!
 //! A bearer that is no client token is passed to the run object as a hash, which compares it
-//! with the lease's stored hash; only the run object knows lease tokens.
+//! with the lease's stored hash; only the run object knows lease tokens. The operator token
+//! only reads the spend report: a client token there answers `403`, any other bearer `401`.
 
 use cloudlease_machines::{
     config::MachinesConfig,
@@ -28,9 +30,12 @@ use worker::{Env, Headers, Method, Request, RequestInit, Response};
 
 use crate::{
     NTFY_URL, RUNS,
-    app::settings::{
-        aws, client_tokens, config, digitalocean, error_response, internal, latitude, phoenixnap,
-        secret,
+    app::{
+        settings::{
+            aws, client_tokens, config, digitalocean, error_response, internal, latitude,
+            operator_token, phoenixnap, secret,
+        },
+        spend,
     },
 };
 
@@ -52,6 +57,11 @@ async fn route(request: &mut Request, env: &Env) -> Result<Response, ApiError> {
 
     if let (Method::Get, ["v1", "health"]) = (&method, segments.as_slice()) {
         return health(env);
+    }
+
+    if let (Method::Get, ["v1", "spend"]) = (&method, segments.as_slice()) {
+        authorize_operator(request, env)?;
+        return spend::serve(request, env).await;
     }
 
     let caller = authenticate(request, env)?;
@@ -104,23 +114,46 @@ async fn route(request: &mut Request, env: &Env) -> Result<Response, ApiError> {
     forward(env, &call).await
 }
 
-fn authenticate(request: &Request, env: &Env) -> Result<Caller, ApiError> {
+fn bearer(request: &Request) -> Result<String, ApiError> {
     let header = request
         .headers()
         .get("authorization")
         .map_err(internal)?
         .ok_or_else(unauthorized)?;
-    let token = header
+
+    header
         .strip_prefix("Bearer ")
         .map(str::trim)
         .filter(|token| !token.is_empty())
-        .ok_or_else(unauthorized)?;
+        .map(str::to_owned)
+        .ok_or_else(unauthorized)
+}
+
+fn authenticate(request: &Request, env: &Env) -> Result<Caller, ApiError> {
+    let token = bearer(request)?;
 
     let tokens = client_tokens(env)?;
-    Ok(match tokens.app_for(token) {
+    Ok(match tokens.app_for(&token) {
         Some(app) => Caller::Client(app.clone()),
-        None => Caller::Lease(TokenHash::of(token)),
+        None => Caller::Lease(TokenHash::of(&token)),
     })
+}
+
+fn authorize_operator(request: &Request, env: &Env) -> Result<(), ApiError> {
+    let token = bearer(request)?;
+    let presented = TokenHash::of(&token);
+    // without the setting no bearer is the operator's
+    if operator_token(env)?.is_some_and(|operator| operator.matches(&presented)) {
+        return Ok(());
+    }
+    if client_tokens(env)?.app_for(&token).is_some() {
+        return Err(ApiError::new(
+            ErrorCode::Forbidden,
+            "the spend report needs the operator token",
+        ));
+    }
+
+    Err(unauthorized())
 }
 
 fn unauthorized() -> ApiError {
@@ -249,13 +282,19 @@ fn health(env: &Env) -> Result<Response, ApiError> {
         digitalocean(env).map(drop).map_err(|e| e.to_string()),
     );
     let ntfy = secret(env, NTFY_URL).is_some();
+    // null when unset, as the spend report is optional; false when set but not a hash
+    let operator = match operator_token(env) {
+        Ok(token) => token.map(|_| true),
+        Err(error) => Some(check("operator", Err(error.message))),
+    };
     // ntfy is reported but not required: without it alerts still reach the log
     let ok = config
         && tokens
         && digitalocean
         && phoenixnap != Some(false)
         && latitude != Some(false)
-        && aws != Some(false);
+        && aws != Some(false)
+        && operator != Some(false);
     let checks = serde_json::json!({
         "ok": ok,
         "config": config,
@@ -265,6 +304,7 @@ fn health(env: &Env) -> Result<Response, ApiError> {
         "latitude": latitude,
         "aws": aws,
         "ntfy": ntfy,
+        "operator": operator,
     });
 
     json_response(if ok { 200 } else { 503 }, &checks).map_err(internal)

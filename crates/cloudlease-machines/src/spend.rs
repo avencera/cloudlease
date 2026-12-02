@@ -1,0 +1,455 @@
+//! Accrued spend across runs, for the operator's spend report
+//!
+//! Each run is its own object, so nothing can list them; the run index records every run
+//! when it is created ([`IndexedRun`]) and when it was found released ([`IndexEntry`]). The
+//! report asks each indexed run that may have lived in its [`SpendWindow`] for its
+//! [`RunSpend`], and [`SpendReport::build`] adds the answers up per provider. A run that did
+//! not answer is listed as such and leaves its provider's total incomplete; it never counts
+//! as nothing.
+
+use std::collections::BTreeMap;
+
+use cloudlease_core::time::UnixMillis;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    ids::{AppName, ClassName, RunId, RunName},
+    money::{Dollars, MicroUsd},
+    provider::ProviderName,
+    run::{MachineEntry, RunEnd, RunRecord, run_state},
+    time::Timestamp,
+    wire::RunState,
+};
+
+/// A closed window of time, `since` no later than `until`
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct SpendWindow {
+    since: UnixMillis,
+    until: UnixMillis,
+}
+
+/// A window whose start is after its end
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("since must not be after the end of the window")]
+pub struct WindowError;
+
+impl SpendWindow {
+    /// Creates the window from `since` to `until`
+    pub fn new(since: UnixMillis, until: UnixMillis) -> Result<Self, WindowError> {
+        if since > until {
+            return Err(WindowError);
+        }
+
+        Ok(Self { since, until })
+    }
+
+    /// Returns the start
+    #[must_use]
+    pub const fn since(self) -> UnixMillis {
+        self.since
+    }
+
+    /// Returns the end
+    #[must_use]
+    pub const fn until(self) -> UnixMillis {
+        self.until
+    }
+}
+
+impl<'de> Deserialize<'de> for SpendWindow {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            since: UnixMillis,
+            until: UnixMillis,
+        }
+
+        let raw = Raw::deserialize(deserializer)?;
+        Self::new(raw.since, raw.until).map_err(serde::de::Error::custom)
+    }
+}
+
+/// A run as the index records it when the run is created
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct IndexedRun {
+    /// The run
+    pub run_id: RunId,
+    /// The app that created it
+    pub app: AppName,
+    /// Its display name
+    pub name: RunName,
+    /// Its machine class
+    pub class: ClassName,
+    /// Its class's provider
+    pub provider: ProviderName,
+    /// When it was created
+    pub created_at: UnixMillis,
+    /// No lease outlives this
+    pub deadline_at: UnixMillis,
+}
+
+impl IndexedRun {
+    /// Takes the indexed fields of a run
+    #[must_use]
+    pub fn of(run: &RunRecord) -> Self {
+        Self {
+            run_id: run.run_id.clone(),
+            app: run.app.clone(),
+            name: run.name.clone(),
+            class: run.class.clone(),
+            provider: run.provider,
+            created_at: run.created_at,
+            deadline_at: run.deadline_at,
+        }
+    }
+}
+
+/// One run in the index
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct IndexEntry {
+    /// The run as created
+    #[serde(flatten)]
+    pub run: IndexedRun,
+    /// When the run was released, once a report found it released
+    pub ended_at: Option<UnixMillis>,
+}
+
+impl IndexEntry {
+    /// Reports whether the run may have had a machine within `window`
+    ///
+    /// A run not yet found released may still hold machines, whatever its deadline: a
+    /// resource the provider keeps failing to delete is billed until it is gone.
+    #[must_use]
+    pub fn may_have_lived_in(&self, window: SpendWindow) -> bool {
+        self.run.created_at <= window.until
+            && self
+                .ended_at
+                .is_none_or(|ended_at| ended_at >= window.since)
+    }
+}
+
+/// A run's spend within a window, as its run object reports it
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RunSpend {
+    /// The run
+    pub run_id: RunId,
+    /// The app that created it
+    pub app: AppName,
+    /// Its display name
+    pub name: RunName,
+    /// Its machine class
+    pub class: ClassName,
+    /// Its class's provider
+    pub provider: ProviderName,
+    /// Where it is in its life at the window's end
+    pub state: RunState,
+    /// When it was created
+    pub created_at: Timestamp,
+    /// When it was released: the later of its end and the moment its last machine was
+    /// confirmed gone, or `null` while it is not released
+    pub ended_at: Option<Timestamp>,
+    /// What its machines were billed for the increments that started within the window
+    pub accrued_usd: Dollars,
+    /// What its machines that may still exist cost per hour at the window's end
+    pub per_hour_usd: Dollars,
+}
+
+/// Reports a run's spend within `window`, as of the window's end
+///
+/// Machine lives are clipped to the window: each machine adds the increments of its billing
+/// that started within it, at the price the run was created with.
+#[must_use]
+pub fn run_spend_within(
+    run: &RunRecord,
+    machines: &[MachineEntry<'_>],
+    window: SpendWindow,
+) -> RunSpend {
+    let lives: Vec<_> = machines
+        .iter()
+        .filter_map(MachineEntry::billed_life)
+        .collect();
+    let accrued = lives.iter().fold(MicroUsd::ZERO, |total, life| {
+        total.saturating_add(life.billed_within(
+            run.billing,
+            run.price_per_hour,
+            window.since,
+            window.until,
+        ))
+    });
+    let per_hour = lives
+        .iter()
+        .filter(|life| life.gone_at.is_none())
+        .fold(MicroUsd::ZERO, |total, _| {
+            total.saturating_add(run.price_per_hour)
+        });
+
+    RunSpend {
+        run_id: run.run_id.clone(),
+        app: run.app.clone(),
+        name: run.name.clone(),
+        class: run.class.clone(),
+        provider: run.provider,
+        state: run_state(run, machines, window.until),
+        created_at: Timestamp(run.created_at),
+        ended_at: run_ended_at(run, machines, window.until).map(Timestamp),
+        accrued_usd: Dollars(accrued),
+        per_hour_usd: Dollars(per_hour),
+    }
+}
+
+/// Returns when the run was released, or `None` while it is not: the later of its own end
+/// and the moment each of its machines was confirmed gone
+#[must_use]
+pub fn run_ended_at(
+    run: &RunRecord,
+    machines: &[MachineEntry<'_>],
+    now: UnixMillis,
+) -> Option<UnixMillis> {
+    if run_state(run, machines, now) != RunState::Released {
+        return None;
+    }
+    let ended = match run.ended {
+        Some(RunEnd::Requested { at } | RunEnd::SpendCap { at }) => at.min(run.deadline_at),
+        None => run.deadline_at,
+    };
+
+    Some(
+        machines
+            .iter()
+            .filter_map(MachineEntry::released_at)
+            .fold(ended, UnixMillis::max),
+    )
+}
+
+/// An indexed run whose object gave no answer
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct UnansweredRun {
+    /// The run
+    pub run_id: RunId,
+    /// The app that created it
+    pub app: AppName,
+    /// Its display name
+    pub name: RunName,
+    /// Its machine class
+    pub class: ClassName,
+    /// Its class's provider
+    pub provider: ProviderName,
+    /// When it was created
+    pub created_at: Timestamp,
+    /// Why it gave no answer
+    pub error: String,
+}
+
+/// One provider's runs within the window
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ProviderSpend {
+    /// The provider
+    pub provider: ProviderName,
+    /// What the answered runs' machines were billed within the window
+    pub accrued_usd: Dollars,
+    /// What the answered runs' machines that may still exist cost per hour now
+    pub per_hour_usd: Dollars,
+    /// How many runs answered
+    pub runs: usize,
+    /// How many runs gave no answer
+    pub unanswered: usize,
+    /// Whether every run answered, so the totals are the whole of the indexed spend
+    pub complete: bool,
+}
+
+/// The operator's spend report: every indexed run that may have had a machine in the window
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SpendReport {
+    /// The window's start
+    pub since: Timestamp,
+    /// The window's end, the moment the report was made
+    pub until: Timestamp,
+    /// Whether every run answered
+    pub complete: bool,
+    /// Totals per provider that had a run in the window
+    pub providers: Vec<ProviderSpend>,
+    /// Each run that answered, oldest first
+    pub runs: Vec<RunSpend>,
+    /// Each run that gave no answer, oldest first
+    pub unanswered: Vec<UnansweredRun>,
+}
+
+/// What asking one run object gave
+#[derive(Clone, Debug)]
+pub enum RunAnswer {
+    /// It reported its spend
+    Answered(RunSpend),
+    /// It failed, timed out, or had no run
+    Unanswered(String),
+}
+
+impl SpendReport {
+    /// Adds up each indexed run's answer per provider
+    #[must_use]
+    pub fn build(window: SpendWindow, answers: Vec<(IndexEntry, RunAnswer)>) -> Self {
+        let mut providers: BTreeMap<ProviderName, ProviderSpend> = BTreeMap::new();
+        let mut runs = Vec::new();
+        let mut unanswered = Vec::new();
+        for (entry, answer) in answers {
+            let total = providers
+                .entry(entry.run.provider)
+                .or_insert_with(|| ProviderSpend {
+                    provider: entry.run.provider,
+                    accrued_usd: Dollars(MicroUsd::ZERO),
+                    per_hour_usd: Dollars(MicroUsd::ZERO),
+                    runs: 0,
+                    unanswered: 0,
+                    complete: true,
+                });
+            match answer {
+                RunAnswer::Answered(spend) => {
+                    total.accrued_usd =
+                        Dollars(total.accrued_usd.0.saturating_add(spend.accrued_usd.0));
+                    total.per_hour_usd =
+                        Dollars(total.per_hour_usd.0.saturating_add(spend.per_hour_usd.0));
+                    total.runs += 1;
+                    runs.push(spend);
+                }
+                RunAnswer::Unanswered(error) => {
+                    total.unanswered += 1;
+                    total.complete = false;
+                    let run = entry.run;
+                    unanswered.push(UnansweredRun {
+                        run_id: run.run_id,
+                        app: run.app,
+                        name: run.name,
+                        class: run.class,
+                        provider: run.provider,
+                        created_at: Timestamp(run.created_at),
+                        error,
+                    });
+                }
+            }
+        }
+        runs.sort_by(|left, right| {
+            (left.created_at, &left.run_id).cmp(&(right.created_at, &right.run_id))
+        });
+        unanswered.sort_by(|left, right| {
+            (left.created_at, &left.run_id).cmp(&(right.created_at, &right.run_id))
+        });
+
+        Self {
+            since: Timestamp(window.since),
+            until: Timestamp(window.until),
+            complete: unanswered.is_empty(),
+            providers: providers.into_values().collect(),
+            runs,
+            unanswered,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cloudlease_core::time::UnixMillis;
+
+    use super::{IndexEntry, IndexedRun, RunAnswer, RunSpend, SpendReport, SpendWindow};
+    use crate::{
+        ids::{AppName, ClassName, RunName},
+        money::{Dollars, MicroUsd},
+        provider::ProviderName,
+        time::Timestamp,
+        wire::RunState,
+    };
+
+    fn at(millis: u64) -> UnixMillis {
+        UnixMillis::new(millis).unwrap()
+    }
+
+    fn entry(request: u128, provider: ProviderName, ended_at: Option<u64>) -> IndexEntry {
+        let app = AppName::parse("homebased").unwrap();
+        IndexEntry {
+            run: IndexedRun {
+                run_id: crate::ids::RunId::derive(
+                    &app,
+                    crate::ids::RequestId::parse(&uuid::Uuid::from_u128(request).to_string())
+                        .unwrap(),
+                ),
+                app,
+                name: RunName::parse("pool").unwrap(),
+                class: ClassName::parse("small").unwrap(),
+                provider,
+                created_at: at(1_000 + u64::try_from(request).unwrap()),
+                deadline_at: at(100_000),
+            },
+            ended_at: ended_at.map(at),
+        }
+    }
+
+    fn answered(entry: &IndexEntry, accrued: u64, per_hour: u64) -> RunAnswer {
+        RunAnswer::Answered(RunSpend {
+            run_id: entry.run.run_id.clone(),
+            app: entry.run.app.clone(),
+            name: entry.run.name.clone(),
+            class: entry.run.class.clone(),
+            provider: entry.run.provider,
+            state: RunState::Open,
+            created_at: Timestamp(entry.run.created_at),
+            ended_at: None,
+            accrued_usd: Dollars(MicroUsd::new(accrued)),
+            per_hour_usd: Dollars(MicroUsd::new(per_hour)),
+        })
+    }
+
+    #[test]
+    fn a_window_selects_runs_that_were_not_yet_released_at_its_start() {
+        let window = SpendWindow::new(at(5_000), at(9_000)).unwrap();
+        assert!(entry(1, ProviderName::Aws, None).may_have_lived_in(window));
+        assert!(entry(1, ProviderName::Aws, Some(5_000)).may_have_lived_in(window));
+        assert!(!entry(1, ProviderName::Aws, Some(4_999)).may_have_lived_in(window));
+        assert!(!entry(9_000, ProviderName::Aws, None).may_have_lived_in(window));
+        assert!(SpendWindow::new(at(2), at(1)).is_err());
+    }
+
+    #[test]
+    fn a_report_totals_answers_per_provider_and_never_counts_a_silent_run() {
+        let window = SpendWindow::new(at(0), at(50_000)).unwrap();
+        let first = entry(1, ProviderName::Aws, None);
+        let second = entry(2, ProviderName::Aws, None);
+        let silent = entry(3, ProviderName::Aws, None);
+        let droplet = entry(4, ProviderName::DigitalOcean, Some(40_000));
+        let answers = vec![
+            (second.clone(), answered(&second, 250_000, 0)),
+            (first.clone(), answered(&first, 1_000_000, 3_210_000)),
+            (silent.clone(), RunAnswer::Unanswered("timed out".into())),
+            (droplet.clone(), answered(&droplet, 10_000, 0)),
+        ];
+
+        let report = SpendReport::build(window, answers);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["complete"], false);
+        assert_eq!(
+            json["providers"],
+            serde_json::json!([
+                {
+                    "provider": "digitalocean",
+                    "accrued_usd": "0.010000",
+                    "per_hour_usd": "0.000000",
+                    "runs": 1,
+                    "unanswered": 0,
+                    "complete": true,
+                },
+                {
+                    "provider": "aws",
+                    "accrued_usd": "1.250000",
+                    "per_hour_usd": "3.210000",
+                    "runs": 2,
+                    "unanswered": 1,
+                    "complete": false,
+                },
+            ])
+        );
+        let order: Vec<_> = report.runs.iter().map(|run| run.run_id.clone()).collect();
+        assert_eq!(
+            order,
+            [first.run.run_id, second.run.run_id, droplet.run.run_id]
+        );
+        assert_eq!(report.unanswered[0].run_id, silent.run.run_id);
+        assert_eq!(report.unanswered[0].error, "timed out");
+    }
+}

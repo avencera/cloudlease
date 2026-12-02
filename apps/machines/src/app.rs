@@ -2,9 +2,11 @@
 
 mod alerts;
 mod api;
+mod index;
 mod monitor;
 mod run;
 mod settings;
+mod spend;
 mod store;
 mod sweep;
 

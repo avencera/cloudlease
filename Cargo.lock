@@ -95,6 +95,7 @@ dependencies = [
  "cloudlease-machines",
  "cloudlease-provider",
  "cloudlease-worker",
+ "futures-util",
  "getrandom 0.3.4",
  "serde",
  "serde_json",
