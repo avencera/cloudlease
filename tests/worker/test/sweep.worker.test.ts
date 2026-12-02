@@ -422,6 +422,26 @@ describe("cloudlease sweep in miniflare", () => {
     expect(release.status).toBe(400);
   });
 
+  it("releases a permit only for the owner and generation it was granted to", async () => {
+    expect((await acquirePermit("job_a", 1, 60_000)).status).toBe(201);
+    const [permit] = await permits();
+    if (!permit) throw new Error("the acquire left no permit");
+    const releaseAs = (ownerId: string, generation: number) =>
+      capacityStub().fetch("https://capacity/cloudlease/capacity/release", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ permitId: permit.permitId, ownerId, generation, ownerAbsent: true }),
+      });
+
+    // a caller naming another owner or generation leaves the permit counted
+    expect((await releaseAs("job_b", 1)).status).toBe(200);
+    expect((await releaseAs("job_a", 2)).status).toBe(200);
+    expect((await permits()).map((held) => held.permitId)).toEqual([permit.permitId]);
+
+    expect((await releaseAs("job_a", 1)).status).toBe(200);
+    expect(await permits()).toEqual([]);
+  });
+
   it("an owner alarm deletes and confirms the resources of an expired lease", async () => {
     const now = Date.now();
     await seedHolding(
