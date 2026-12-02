@@ -6,7 +6,9 @@
 //!
 //! - [`provider::CloudProvider`]: create, delete, presence, find by tags, inventory
 //! - [`trust`]: the trusted and untrusted zones, and the boot data each accepts
+//! - [`owner`]: the owner side of a lease over any [`owner::OwnerStore`]: save, create, alarm
 //! - [`reaper::reap`]: one delete-and-confirm pass over a releasing holding
+//! - [`sweep::run_sweep`]: one tag sweep over any owners and capacity gate
 //! - [`sweep::delete_doomed`]: deletes the resources a sweep doomed, lowest rank first
 //! - [`firewall::IngressPolicy`]: inbound access for one generation, an optional capability
 //! - [`digitalocean`]: droplets over the DigitalOcean v2 API
@@ -22,6 +24,7 @@ pub mod error;
 pub mod firewall;
 pub mod http;
 pub mod latitude;
+pub mod owner;
 pub mod phoenixnap;
 pub mod provider;
 pub mod reaper;
