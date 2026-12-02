@@ -173,6 +173,7 @@
             "aws-32c-nvme-x86",
             "aws-64c-nvme-x86",
             "aws-96c-nvme-x86",
+            "aws-96c-nvme-100g-x86",
             "aws-192c-nvme-x86"
           ]
         }
@@ -566,6 +567,24 @@
         "root_volume_gib": 40,
         "spot_max_price_usd": "5.50",
         "price_per_hour_usd": "5.51",
+        "max_hours": 2
+      },
+      // 30 TB of NVMe and a 100 Gbps floor for blob-beam's benchmarks: i3en.24xlarge, with
+      // i7ie left out for its price
+      "aws-96c-nvme-100g-x86": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "requirements": {
+          "architectures": ["x86_64"],
+          "vcpus": { "min": 96, "max": 96 },
+          "memory_gib": { "min": 192 },
+          "local_storage": { "min_total_gb": 30000 },
+          "min_network_gbps": 100,
+          "exclude_types": ["i7ie*"]
+        },
+        "root_volume_gib": 40,
+        "spot_max_price_usd": "3.20",
+        "price_per_hour_usd": "3.21",
         "max_hours": 2
       },
       "aws-192c-nvme-x86": {
