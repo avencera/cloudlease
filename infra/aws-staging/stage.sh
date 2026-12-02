@@ -70,6 +70,8 @@ check_name() {
 	[[ $1 =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]] || die "name must be '/'-separated segments of letters, digits, '.', '_' and '-': $1"
 	[[ /$1/ != */./* && /$1/ != */../* ]] || die "name must not have a '.' or '..' segment: $1"
 	[[ $1 != "$sums" && $1 != "$assemble" ]] || die "$1 is reserved for the seal"
+	# pull.sh keeps its manifests and partial downloads there, and refuses names under it
+	[[ $1 != .pull && $1 != .pull/* ]] || die "names under .pull are reserved for pull.sh: $1"
 	[[ ! $1 =~ \.part-[0-9]{4}$ ]] || die "names ending in .part-NNNN are reserved for split files: $1"
 }
 
@@ -223,6 +225,20 @@ seal() {
 		[[ $(awk -v b="$base" 'index($2, b ".part-") == 1 && length($2) == length(b) + 10' "$work/sums" | wc -l) -eq $parts ]] ||
 			die "$base has missing parts; stage it again"
 	done <"$work/assemble"
+
+	# pull.sh refuses a run where one name is also another's directory, so seal does too,
+	# before it seals a run that could never be pulled
+	declare -A taken=()
+	while read -r _ name; do taken[$name]=1; done <"$work/sums"
+	while read -r _ base _; do taken[$base]=1; done <"$work/assemble"
+	local path
+	for name in "${!taken[@]}"; do
+		path=$name
+		while [[ $path == */* ]]; do
+			path=${path%/*}
+			[[ -z ${taken[$path]:-} ]] || die "$path is both a file and a directory of $name; stage one of them under another name"
+		done
+	done
 
 	if [[ -s $work/assemble ]]; then
 		hash=$(b3 "$work/assemble")
