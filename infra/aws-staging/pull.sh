@@ -88,12 +88,19 @@ make_parent() {
 	[[ ! -L $1 ]] || die "$1 is a symlink; refusing to follow it out of $out"
 }
 
+# refuses a state file under .pull that is a symlink, which a write or rename would follow out
+# of the output tree
+no_link() {
+	[[ ! -L $1 ]] || die "$1 is a symlink; refusing to write through it"
+}
+
 # downloads one object into place once its BLAKE3 hash matches; the partial lives in .pull under
 # the object's line number, so names that nest or share a prefix never collide mid-download.
 # A file already there that does not match stays until its replacement checks out
 fetch() {
 	local index=$1 expected=$2 name=$3 dest=$4 partial
 	partial=$out/$state/$index.partial
+	no_link "$partial"
 	make_parent "$dest"
 	if [[ -f $dest ]]; then
 		[[ $(hash_of "$dest") == "$expected" ]] && return 0
@@ -118,6 +125,7 @@ pull() {
 		die "needs b3sum to check the run; install it with 'sudo apt-get install b3sum' (Ubuntu 22.04 or later) or 'cargo install b3sum --locked'"
 	mkdir -p "$out"
 	make_parent "$out/$state/x"
+	no_link "$out/$state/$sums.partial"
 	query=$(sign "$run")
 
 	# a run is sealed once BLAKE3SUMS exists, and only names in it are ever fetched
@@ -176,7 +184,7 @@ pull() {
 		fi
 	done
 
-	export -f fetch hash_of make_parent die
+	export -f fetch hash_of make_parent no_link die
 	export out run query origin prefix state
 	# shellcheck disable=SC2016 # xargs' arguments are expanded by the inner bash
 	for name in "${!names[@]}"; do
@@ -194,6 +202,7 @@ pull() {
 		[[ -n ${joined[$base]:-} ]] && continue
 		read -r whole parts <<<"${wholes[$base]}"
 		partial=$out/$state/join.partial
+		no_link "$partial"
 		: >"$partial"
 		for ((index_part = 0; index_part < parts; index_part++)); do
 			name=$(printf '%s.part-%04d' "$base" "$index_part")

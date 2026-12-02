@@ -195,6 +195,21 @@ STAGE_RUN=run-5 "$stage" put "$work/src/big.bin" whole.bin >/dev/null
 ! STAGE_RUN=run-5 FAKE_FAIL_LIST=1 "$stage" seal >/dev/null 2>&1 ||
 	fail "a seal whose listing fails should fail"
 
+# names pull.sh could never land are refused when staged or sealed: anything under its .pull,
+# and a name that is also another's directory
+! STAGE_RUN=run-9 "$stage" put "$work/src/a.bin" .pull/a.bin >/dev/null 2>&1 ||
+	fail "a name under .pull should be refused"
+! STAGE_RUN=run-9 "$stage" put "$work/src/a.bin" .pull >/dev/null 2>&1 ||
+	fail "the name .pull should be refused"
+# (split, since the fake S3 is a directory that cannot hold both nest and nest/a.bin)
+STAGE_RUN=run-9 "$stage" put "$work/src/big.bin" nest >/dev/null
+STAGE_RUN=run-9 "$stage" put "$work/src/a.bin" nest/a.bin >/dev/null
+! STAGE_RUN=run-9 "$stage" seal >/dev/null 2>"$work/nest.err" ||
+	fail "a seal with a name that is also a directory should fail"
+grep -q "nest is both a file and a directory of nest/a.bin" "$work/nest.err" ||
+	fail "a refused seal should name the clash: $(<"$work/nest.err")"
+[[ ! -e $work/s3/bucket/staging/run-9/BLAKE3SUMS ]] || fail "a refused seal should seal nothing"
+
 [[ $(<"$work/meta/bucket/staging/run-1/a.bin") == "blake3=$(b3 "$work/src/a.bin")" ]] ||
 	fail "a staged file should carry its blake3 hash"
 [[ $(<"$work/meta/bucket/staging/run-1/big.bin.part-0001") == "blake3=$(dd if="$work/src/big.bin" bs=1000000 skip=1 count=1 status=none | b3 -)
@@ -248,6 +263,16 @@ ln -s "$work/outside" "$work/linked/sub"
 ! STAGE_SUMS_BLAKE3=$sums_b3 "$pull" run-1 "$work/linked" >/dev/null 2>&1 ||
 	fail "a pull through a symlinked directory should fail"
 [[ $(cat "$work/outside/b.bin") == keep ]] || fail "a pull should never touch a file outside its output"
+
+# a symlink planted at a state file under .pull is never written through
+for planted in BLAKE3SUMS.partial join.partial; do
+	mkdir -p "$work/planted-$planted/.pull"
+	printf 'keep' >"$work/outside/$planted"
+	ln -s "$work/outside/$planted" "$work/planted-$planted/.pull/$planted"
+	! STAGE_SUMS_BLAKE3=$shrink_b3 "$pull" run-4 "$work/planted-$planted" >/dev/null 2>&1 ||
+		fail "a pull with a symlinked .pull/$planted should fail"
+	[[ $(cat "$work/outside/$planted") == keep ]] || fail "a pull should never write through .pull/$planted"
+done
 
 # a destination that cannot be replaced fails the pull rather than going missing
 mkdir -p "$work/blocked/a.bin/inside"

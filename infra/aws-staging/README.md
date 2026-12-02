@@ -205,7 +205,8 @@ stage.sh seal                                  # prints the BLAKE3 hash to repor
   accepts and `seal` rejects.
 - `has` answers whether a name is staged in full: the object, or every part of one file.
 - `seal` lists the run, checks every split file's parts are all there and from one file,
-  writes `BLAKE3SUMS` (and `ASSEMBLE` for split files) last, and prints the manifest's
+  refuses a name that is also another's directory (`x` beside `x/y`, which `pull.sh` could
+  never land), writes `BLAKE3SUMS` (and `ASSEMBLE` for split files) last, and prints the manifest's
   BLAKE3 hash. Seal only once every shard is staged; `pull.sh` takes a run without
   `BLAKE3SUMS` as not finished.
 - `watch` polls the instance metadata (IMDSv2) for `spot/instance-action` every 5 seconds and
@@ -214,8 +215,9 @@ stage.sh seal                                  # prints the BLAKE3 hash to repor
   replacement machine (`--job-retries`) only when its machine is lost, and takes a job that
   exits, even with an error, as finished. The replacement skips every shard already staged.
 
-Names are `/`-separated segments of letters, digits, `.`, `_` and `-`; `BLAKE3SUMS`, `ASSEMBLE`
-and names ending in `.part-NNNN` are reserved. A run's objects live under
+Names are `/`-separated segments of letters, digits, `.`, `_` and `-`; `BLAKE3SUMS`, `ASSEMBLE`,
+names ending in `.part-NNNN`, and `.pull` and names under it (where `pull.sh` keeps its
+state) are reserved. A run's objects live under
 `staging/<run>/<name>`.
 
 ## Pulling to `code`
