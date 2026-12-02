@@ -5,7 +5,8 @@
 //! [`cloudlease_provider::sweep::run_sweep`]; this module reaches the owners through their
 //! Durable Object namespace and the permits through the app's capacity gate object. An owner
 //! that fails or does not answer within [`SweepConfig::owner_timeout`] keeps its resources
-//! below their ceiling until the next sweep.
+//! below their ceiling until the next sweep. A missing owner binding fails the sweep, but only
+//! after resources past their ceiling are deleted, since those need no owner's answer.
 
 use std::time::Duration;
 
@@ -57,15 +58,21 @@ where
     P: CloudProvider,
     R: Runtime,
 {
+    // a broken binding must not stop deletes past the ceiling, so it fails the sweep after them
+    let (namespace, broken) = match env.durable_object(config.owner_binding) {
+        Ok(namespace) => (Some(namespace), None),
+        Err(error) => (None, Some(error)),
+    };
     let owners = OwnerObjects {
-        namespace: env.durable_object(config.owner_binding)?,
+        namespace,
+        binding: config.owner_binding,
         timeout: config.owner_timeout,
     };
     let gate = config
         .capacity
         .map(|(binding, name)| GateObject { env, binding, name });
 
-    Ok(sweep::run_sweep(
+    let report = sweep::run_sweep(
         provider,
         runtime,
         &owners,
@@ -73,19 +80,32 @@ where
         config.confirm,
         now,
     )
-    .await?)
+    .await?;
+    if let Some(error) = broken {
+        return Err(error.into());
+    }
+
+    Ok(report)
 }
 
-struct OwnerObjects {
-    namespace: ObjectNamespace,
+struct OwnerObjects<'a> {
+    /// Unset when the binding is broken, so every owner fails without a call
+    namespace: Option<ObjectNamespace>,
+    binding: &'a str,
     timeout: Duration,
 }
 
-impl<K: ResourceKind> SweepOwners<K> for OwnerObjects {
+impl<K: ResourceKind> SweepOwners<K> for OwnerObjects<'_> {
     type Error = CloudleaseError;
 
     async fn ask(&self, owner: &OwnerId, query: &OwnerQuery<K>) -> CloudleaseResult<OwnerAnswer> {
-        let stub = self.namespace.get_by_name(owner.as_str())?;
+        let Some(namespace) = &self.namespace else {
+            return Err(CloudleaseError::Config(format!(
+                "no owner namespace bound as {}",
+                self.binding
+            )));
+        };
+        let stub = namespace.get_by_name(owner.as_str())?;
         let url = format!("https://owner{SWEEP_PATH}");
         let call = call_json(&stub, owner.as_str(), Method::Post, &url, Some(query));
 
