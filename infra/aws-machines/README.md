@@ -187,8 +187,8 @@ a boot file and runs it first:
 ```
 
 The largest types need the Spot vCPU quota for them: one `c8a.48xlarge` is 192 vCPUs and one
-`c6id.32xlarge` is 128, against a quota of 256 in us-east-1 on 2026-11-24, so one such machine
-fits and two do not.
+`c6id.32xlarge` is 128, against a quota of 256 in us-east-1 on 2026-11-24: two 128 vCPU
+machines just fit, but two 192 vCPU machines, or one of each, do not.
 
 ## AMI
 
