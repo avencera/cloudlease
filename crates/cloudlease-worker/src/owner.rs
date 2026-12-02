@@ -2,7 +2,9 @@
 //!
 //! An owner Durable Object keeps its holdings in a [`HoldingStore`], saves every change with
 //! [`save`], creates resources with [`create`], runs [`run_alarm`] from its `alarm` handler
-//! and serves [`answer_sweep`] at [`SWEEP_PATH`].
+//! and serves [`answer_sweep`] at [`SWEEP_PATH`]. The rules themselves are in
+//! [`cloudlease_provider::owner`]; this module runs them over the object's SQLite storage
+//! and alarm.
 
 use cloudlease_core::{
     alarm::{Backoff, Wake},
@@ -12,10 +14,10 @@ use cloudlease_core::{
     tags::ResourceKind,
     time::UnixMillis,
 };
+pub use cloudlease_provider::owner::Processed;
 use cloudlease_provider::{
-    error::ProviderError,
-    provider::{CloudProvider, CreateSpec},
-    reaper::reap,
+    owner::{self, OwnerError, OwnerStore},
+    provider::CloudProvider,
 };
 use serde::de::DeserializeOwned;
 use worker::{Request, Response, Storage};
@@ -24,25 +26,64 @@ use crate::{
     alarm::{pull_earlier, rearm, rearm_after_failure},
     error::{CloudleaseError, CloudleaseResult},
     http::{HttpError, json_response, read_json},
+    runtime::WorkersRuntime,
     store::HoldingStore,
 };
 
 /// The path the sweep posts an [`OwnerQuery`] to
 pub const SWEEP_PATH: &str = "/cloudlease/sweep";
 
-/// What one alarm pass did
-#[derive(Debug)]
-pub struct Processed<K> {
-    /// Holdings that reached `Released` during this pass, whose permits the app can release
-    pub released: Vec<Holding<K>>,
-    /// Provider failures, each already turned into a retry
-    pub errors: Vec<ProviderError>,
+/// An owner object's holdings and alarm
+struct ObjectStore<'a> {
+    storage: &'a Storage,
+    store: &'a HoldingStore,
+}
+
+impl<K> OwnerStore<K> for ObjectStore<'_>
+where
+    K: ResourceKind + DeserializeOwned,
+{
+    type Error = CloudleaseError;
+
+    fn get(&self, generation: Generation) -> CloudleaseResult<Option<Holding<K>>> {
+        self.store.get(generation)
+    }
+
+    fn list(&self) -> CloudleaseResult<Vec<Holding<K>>> {
+        self.store.list()
+    }
+
+    fn put(&self, holding: &Holding<K>, now: UnixMillis) -> CloudleaseResult<()> {
+        self.store.put(holding, now)
+    }
+
+    async fn rearm(&self, wakes: Vec<Wake>, now: UnixMillis) -> CloudleaseResult<()> {
+        rearm(self.storage, wakes, now).await
+    }
+
+    async fn pull_earlier(&self, wakes: Vec<Wake>, now: UnixMillis) -> CloudleaseResult<()> {
+        pull_earlier(self.storage, wakes, now).await
+    }
+
+    async fn rearm_after_failure(&self, now: UnixMillis) -> CloudleaseResult<()> {
+        rearm_after_failure(self.storage, now).await
+    }
+}
+
+impl From<OwnerError<Self>> for CloudleaseError {
+    fn from(error: OwnerError<Self>) -> Self {
+        match error {
+            OwnerError::Store(error) => error,
+            OwnerError::Holding(error) => Self::Holding(error),
+            OwnerError::Provider(error) => Self::Provider(error),
+            OwnerError::UnknownGeneration(generation) => Self::UnknownGeneration(generation),
+        }
+    }
 }
 
 /// Saves a holding and moves the alarm earlier if one of the holdings is due before it
 ///
-/// The alarm is never moved later here: the owner may have deadlines of its own beyond its
-/// holdings, and only its alarm handler, which knows them all, re-arms from scratch.
+/// See [`cloudlease_provider::owner::save`].
 pub async fn save<K>(
     storage: &Storage,
     store: &HoldingStore,
@@ -52,23 +93,12 @@ pub async fn save<K>(
 where
     K: ResourceKind + DeserializeOwned,
 {
-    store.put(holding, now)?;
-    let holdings = store.list::<K>()?;
-
-    pull_earlier(storage, holdings.iter().filter_map(Holding::wake), now).await
+    owner::save(&ObjectStore { storage, store }, holding, now).await
 }
 
 /// Creates one resource for a leased generation, saving the intent before the provider call
 ///
-/// The `Requested` slot is saved first, so a sweep that runs while the create is in flight,
-/// or after this object dies before recording the ID, finds the resource claimed by a live
-/// lease. If the ID is never recorded, the lease's expiry turns the slot into a delete by
-/// tags. The resource's ceiling tag is the lease's hard deadline.
-///
-/// The holding is read again after the provider call, and the clock too, since an alarm
-/// may have ended the lease meanwhile or it may have expired without one yet; the ID is
-/// then not recorded, the holding error is returned, and cleanup finds the resource by its
-/// tags. A provider error leaves the slot requested for the same reason.
+/// See [`cloudlease_provider::owner::create`].
 pub async fn create<K, P>(
     storage: &Storage,
     store: &HoldingStore,
@@ -81,35 +111,14 @@ where
     K: ResourceKind + DeserializeOwned,
     P: CloudProvider<Kind = K>,
 {
-    let kind = spec.kind();
-    let holding = load(store, generation)?;
-    let tags = holding.owner_tags()?;
-    let requested = holding.request(kind, now)?;
-    save(storage, store, &requested, now).await?;
+    let objects = ObjectStore { storage, store };
 
-    let id = provider.create(&tags, spec).await?;
-
-    // a create can take seconds, so `now` from before it is too early to check the lease
-    let after = crate::runtime::now().max(now);
-    let created = load(store, generation)?.record_created(kind, id.clone(), after)?;
-    save(storage, store, &created, after).await?;
-
-    Ok((id, created))
-}
-
-fn load<K>(store: &HoldingStore, generation: Generation) -> CloudleaseResult<Holding<K>>
-where
-    K: ResourceKind + DeserializeOwned,
-{
-    store
-        .get(generation)?
-        .ok_or(CloudleaseError::UnknownGeneration(generation))
+    Ok(owner::create(&objects, provider, &WorkersRuntime, generation, spec, now).await?)
 }
 
 /// Expires overdue leases, runs a cleanup pass over each due holding, and re-arms the alarm
 ///
-/// Every expiry is persisted before the first provider call, so a failing provider cannot
-/// keep an expired lease alive.
+/// See [`cloudlease_provider::owner::process_due`].
 pub async fn process_due<K, P>(
     storage: &Storage,
     store: &HoldingStore,
@@ -121,42 +130,9 @@ where
     K: ResourceKind + DeserializeOwned,
     P: CloudProvider<Kind = K>,
 {
-    let mut released = Vec::new();
-    let mut errors = Vec::new();
+    let objects = ObjectStore { storage, store };
 
-    let mut holdings = store.list::<K>()?;
-    for holding in &mut holdings {
-        if let Some(expired) = holding.expire(now) {
-            store.put(&expired, now)?;
-            // a lease with no resources goes straight to released
-            if expired.is_released() {
-                released.push(expired.clone());
-            }
-            *holding = expired;
-        }
-    }
-
-    for holding in &mut holdings {
-        if !is_due(holding.wake(), now) || holding.lease().is_some() {
-            continue;
-        }
-
-        let clock = || crate::runtime::now().max(now);
-        let reaped = reap(provider, holding, clock, backoff).await?;
-        store.put(&reaped.holding, clock())?;
-        errors.extend(reaped.errors);
-        if reaped.holding.is_released() {
-            released.push(reaped.holding.clone());
-        }
-        *holding = reaped.holding;
-    }
-
-    // requests run while the provider calls above are awaited and may have saved new
-    // holdings, so the alarm is re-armed from storage rather than from this pass's copy
-    let current = store.list::<K>()?;
-    rearm(storage, current.iter().filter_map(Holding::wake), now).await?;
-
-    Ok(Processed { released, errors })
+    Ok(owner::process_due(&objects, provider, &WorkersRuntime, now, backoff).await?)
 }
 
 /// Runs [`process_due`] and leaves a retry alarm behind if it fails
@@ -171,12 +147,9 @@ where
     K: ResourceKind + DeserializeOwned,
     P: CloudProvider<Kind = K>,
 {
-    let result = process_due(storage, store, provider, now, backoff).await;
-    if result.is_err() {
-        rearm_after_failure(storage, now).await?;
-    }
+    let objects = ObjectStore { storage, store };
 
-    result
+    Ok(owner::run_alarm(&objects, provider, &WorkersRuntime, now, backoff).await?)
 }
 
 /// Answers the sweep's question about this owner's resources
@@ -201,12 +174,4 @@ where
     };
 
     json_response(200, &answer(&holdings, &query, now))
-}
-
-fn is_due(wake: Option<Wake>, now: UnixMillis) -> bool {
-    match wake {
-        Some(Wake::Now) => true,
-        Some(Wake::At(at)) => at <= now,
-        None => false,
-    }
 }
