@@ -1,0 +1,4 @@
+{
+  "extends": "../../tests/worker/tsconfig.json",
+  "include": ["test/**/*.ts", "../machines/test/fake-ntfy.ts", "../../vitest.queue.config.ts"]
+}

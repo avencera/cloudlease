@@ -15,12 +15,28 @@ clippy:
 test:
     cargo test --workspace
 
-# build the test and machines Workers and run their miniflare suites
+# build the test, machines and queue Workers and run their miniflare suites
 test-worker:
     pnpm install --frozen-lockfile
     pnpm run typecheck
     pnpm run test:worker
     pnpm run test:machines
+    pnpm run test:queue
+
+# test, lint, format-check and type-check the command-only Modal adapter
+test-modal:
+    cd providers/modal && uv run --locked --group dev pytest
+    cd providers/modal && uv run --locked --group dev ruff check
+    cd providers/modal && uv run --locked --group dev ruff format --check
+    cd providers/modal && uv run --locked --group dev mypy
+
+# type-check, lint, unit-test and build the queue dashboard
+test-dashboard:
+    pnpm --dir apps/queue-dashboard install --frozen-lockfile
+    pnpm --dir apps/queue-dashboard check
+    pnpm --dir apps/queue-dashboard lint
+    pnpm --dir apps/queue-dashboard test:unit
+    pnpm --dir apps/queue-dashboard build
 
 # everything CI runs
-check: fmt clippy test test-worker
+check: fmt clippy test test-worker test-modal test-dashboard

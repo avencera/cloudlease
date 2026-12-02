@@ -25,4 +25,6 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+      # the Modal adapter's pytest, ruff and mypy run through uv
+      - uses: astral-sh/setup-uv@v6
       - run: just check

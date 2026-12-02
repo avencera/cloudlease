@@ -104,8 +104,17 @@ untrusted, so a Vast.ai profile can't pass worker secrets.
 
 An optional `ARTIFACT_ISSUER` service binding issues result artifact access.
 
-## Build
+## Build and test
 
 ```sh
 worker-build apps/queue --release
+pnpm run test:queue   # builds the Worker and runs its miniflare suite
 ```
+
+`apps/queue/test` runs the compiled Worker in miniflare against fake Vast.ai, Modal adapter
+and ntfy endpoints installed over `fetch`. It covers protocol v3 and a stored v2 queue from
+handshake to byte-exact completion, operator controls, the catalog routes the dashboard reads,
+profile validation, a Vast.ai pool from rent to bootstrap to proven absence, empty and taken
+offers, an uncertain create recovered by label, the hourly gate and per-pool spend caps with
+their alerts, pool cancellation, the cron sweep, and a Modal pool through all four adapter
+operations.
