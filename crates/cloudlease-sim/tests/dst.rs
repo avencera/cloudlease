@@ -3,7 +3,7 @@
 //! - `cargo test -p cloudlease-sim --test dst` runs the fixed seeds
 //! - `DST_SEED=<seed> cargo test -p cloudlease-sim --test dst -- --exact replay --nocapture` replays
 //!   one seed and prints every event; a failure's replay line also carries `DST_FAULTS`,
-//!   `DST_SABOTAGE`, `DST_ACTIVE_SECS` or `DST_DRAIN_SECS` when its run set them
+//!   `DST_SABOTAGE`, `DST_ACTIVE_MS` or `DST_DRAIN_MS` when its run set them
 //! - `DST_SEEDS=<count> [DST_SEED_START=<first>] cargo test --release -p cloudlease-sim
 //!   --test dst seed_sweep -- --ignored --nocapture` runs many more seeds
 
@@ -121,7 +121,8 @@ fn a_permit_returned_before_deletion_is_caught() {
 fn a_replay_restores_a_shortened_run() {
     // no drain leaves resources and permits behind, so the drained checks fail
     let config = Config {
-        active: Duration::from_secs(30 * 60),
+        // a fraction of a second, so a replay that rounds the duration runs differently
+        active: Duration::from_millis(30 * 60 * 1_000 + 250),
         drain: Duration::ZERO,
         ..Config::default()
     };
@@ -129,14 +130,14 @@ fn a_replay_restores_a_shortened_run() {
     assert!(
         failure
             .replay
-            .starts_with("DST_ACTIVE_SECS=1800 DST_DRAIN_SECS=0 DST_SEED=3 "),
+            .starts_with("DST_ACTIVE_MS=1800250 DST_DRAIN_MS=0 DST_SEED=3 "),
         "{failure}"
     );
 
     let replayed = Config::default()
         .with_env(|name| match name {
-            "DST_ACTIVE_SECS" => Some("1800".to_owned()),
-            "DST_DRAIN_SECS" => Some("0".to_owned()),
+            "DST_ACTIVE_MS" => Some("1800250".to_owned()),
+            "DST_DRAIN_MS" => Some("0".to_owned()),
             _ => None,
         })
         .expect("valid durations");

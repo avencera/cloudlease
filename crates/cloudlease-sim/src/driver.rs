@@ -62,7 +62,7 @@ pub struct Summary {
 
 impl Config {
     /// Applies the settings a replay command carries, read through `var`: `DST_FAULTS`,
-    /// `DST_SABOTAGE`, and `DST_ACTIVE_SECS` and `DST_DRAIN_SECS` for non-default durations
+    /// `DST_SABOTAGE`, and `DST_ACTIVE_MS` and `DST_DRAIN_MS` for non-default durations
     pub fn with_env(self, var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let faults = match var("DST_FAULTS").as_deref() {
             None | Some("") => Faults::default(),
@@ -75,17 +75,17 @@ impl Config {
             Some("keep-permits") => Some(Sabotage::KeepPermits),
             Some(other) => return Err(format!("unknown DST_SABOTAGE {other:?}")),
         };
-        let seconds = |name: &str, default: Duration| match var(name) {
+        let millis = |name: &str, default: Duration| match var(name) {
             None => Ok(default),
             Some(value) => value
                 .parse()
-                .map(Duration::from_secs)
-                .map_err(|_| format!("{name} must be whole seconds, not {value:?}")),
+                .map(Duration::from_millis)
+                .map_err(|_| format!("{name} must be whole milliseconds, not {value:?}")),
         };
 
         Ok(Self {
-            active: seconds("DST_ACTIVE_SECS", self.active)?,
-            drain: seconds("DST_DRAIN_SECS", self.drain)?,
+            active: millis("DST_ACTIVE_MS", self.active)?,
+            drain: millis("DST_DRAIN_MS", self.drain)?,
             faults,
             sabotage,
             ..self
@@ -98,10 +98,10 @@ impl Config {
         let default = Self::default();
         let mut settings = String::new();
         if self.active != default.active {
-            settings.push_str(&format!("DST_ACTIVE_SECS={} ", self.active.as_secs()));
+            settings.push_str(&format!("DST_ACTIVE_MS={} ", self.active.as_millis()));
         }
         if self.drain != default.drain {
-            settings.push_str(&format!("DST_DRAIN_SECS={} ", self.drain.as_secs()));
+            settings.push_str(&format!("DST_DRAIN_MS={} ", self.drain.as_millis()));
         }
         if self.faults.id_read_lag {
             settings.push_str("DST_FAULTS=id-read-lag ");

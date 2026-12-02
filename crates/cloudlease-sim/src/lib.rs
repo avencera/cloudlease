@@ -23,9 +23,10 @@
 //! - no lease stays leased more than [`MAX_EXPIRY_LAG`] after it expired, whatever the
 //!   provider is doing
 //!
-//! After the active period the cloud turns healthy and no new machines start, though running
-//! clients still heartbeat and release; once the drain ends, nothing may be left in the cloud,
-//! every holding must be released and every permit back.
+//! After the active period the cloud turns healthy and clients ask for no new machines. Work
+//! already under way goes on: a machine asked for earlier may still be admitted and created,
+//! and running clients still heartbeat and release. Once the drain ends, nothing may be left
+//! in the cloud, every holding must be released and every permit back.
 
 mod check;
 mod cloud;
