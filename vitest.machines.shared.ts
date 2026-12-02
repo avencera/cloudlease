@@ -50,12 +50,21 @@ export function machinesConfig(include: string[], extraBindings: Record<string, 
               other: sha256("client-other"),
             }),
             ...extraBindings,
-            // an AWS Spot instance, billed per second; one fleet offers two types in two zones
+            // an AWS Spot instance, billed per second; one fleet offers the two types of the
+            // committed catalog that meet these requirements, Graviton c7g.4xlarge and x86
+            // c8a.4xlarge, in two zones
             MACHINES_CLASSES_SPOT: {
               spot: {
                 provider: "aws",
                 region: "us-east-1",
-                instance_types: ["c8a.4xlarge", "c7a.4xlarge"],
+                requirements: {
+                  architectures: ["x86_64", "arm64"],
+                  vcpus: { min: 16, max: 16 },
+                  memory_gib: { min: 32, max: 32 },
+                  local_storage: "excluded",
+                  min_network_gbps: 7,
+                  exclude_types: ["c6*", "c7gn*", "c8g*", "c8i*", "c9*"],
+                },
                 // the 20 GiB root and public IPv4 address add $0.007381 an hour, within the price
                 root_volume_gib: 20,
                 spot_max_price_usd: "0.022",
@@ -112,7 +121,10 @@ export function machinesConfig(include: string[], extraBindings: Record<string, 
                     { zone: "us-east-1a", subnet_id: "subnet-0123456789abcdef0" },
                     { zone: "us-east-1b", subnet_id: "subnet-0123456789abcdef1" },
                   ],
-                  image_id: "ami-0123456789abcdef0",
+                  images: {
+                    x86_64: { image_id: "ami-0123456789abcdef0" },
+                    arm64: { image_id: "ami-0123456789abcdef1", root_device_name: "/dev/xvda" },
+                  },
                   launch_template_id: "lt-0123456789abcdef0",
                   launch_template_version: 3,
                 },

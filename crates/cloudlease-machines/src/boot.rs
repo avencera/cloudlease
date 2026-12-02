@@ -4,7 +4,10 @@
 //!
 //! 1. writes `/etc/cloudlease/lease.json` (mode 0600): the lease ID, its token, the API base,
 //!    the hard deadline and the heartbeat TTL
-//! 2. writes each client file, then runs each client command, stopping at the first failure
+//! 2. on AWS, writes `/etc/cloudlease/machine.json` (mode 0644): the instance type, zone and
+//!    architecture EC2 chose from the class's pools, read from the instance metadata service,
+//!    so the client's jobs can record what they ran on
+//! 3. writes each client file, then runs each client command, stopping at the first failure
 //!
 //! Everything goes to `/var/log/cloudlease-boot.log`. File contents travel base64-encoded and
 //! every path and argument is single-quoted, so nothing the client sends is parsed by the
@@ -23,6 +26,9 @@ use crate::time::Timestamp;
 
 /// Where the machine finds its lease and lease token
 pub const LEASE_FILE: &str = "/etc/cloudlease/lease.json";
+
+/// Where an AWS machine finds the instance type, zone and architecture it launched as
+pub const MACHINE_FILE: &str = "/etc/cloudlease/machine.json";
 
 /// Where the boot script logs
 pub const BOOT_LOG: &str = "/var/log/cloudlease-boot.log";
@@ -179,8 +185,41 @@ pub struct LeaseFile<'a> {
     pub heartbeat_ttl_secs: u64,
 }
 
-/// Renders the droplet's user data
-pub fn render_user_data(lease: &LeaseFile<'_>, boot: &Boot) -> Result<BootScript, BootError> {
+/// What the boot script records about the machine it runs on, before the client's files
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MachineReport {
+    /// Nothing: the class names the one machine it gets
+    None,
+    /// An EC2 instance's type, zone and architecture, which EC2 chose among the class's
+    /// pools, read with IMDSv2 into [`MACHINE_FILE`]; a failed read is logged and the boot
+    /// goes on
+    Aws,
+}
+
+// `uname -m` says aarch64 where EC2 says arm64
+const AWS_MACHINE_REPORT: &str = r#"cloudlease_aws_machine() {
+	imds=http://169.254.169.254/latest
+	token=$(curl -fsS -m 5 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' "$imds/api/token") || return 1
+	get() { curl -fsS -m 5 -H "X-aws-ec2-metadata-token: $token" "$imds/meta-data/$1"; }
+	instance_id=$(get instance-id) || return 1
+	instance_type=$(get instance-type) || return 1
+	zone=$(get placement/availability-zone) || return 1
+	case "$(uname -m)" in aarch64) architecture=arm64 ;; *) architecture=$(uname -m) ;; esac
+	mkdir -p /etc/cloudlease
+	printf '{"provider":"aws","instance_id":"%s","instance_type":"%s","availability_zone":"%s","architecture":"%s"}
+' 		"$instance_id" "$instance_type" "$zone" "$architecture" >/etc/cloudlease/machine.json
+	chmod 0644 /etc/cloudlease/machine.json
+	echo "cloudlease boot: $instance_type ($architecture) in $zone"
+}
+cloudlease_aws_machine || echo 'cloudlease boot: no instance metadata, so no /etc/cloudlease/machine.json'
+"#;
+
+/// Renders the machine's user data
+pub fn render_user_data(
+    lease: &LeaseFile<'_>,
+    boot: &Boot,
+    report: MachineReport,
+) -> Result<BootScript, BootError> {
     let lease_json = serde_json::to_string(lease).map_err(|_| BootError::UserDataTooLarge)?;
     let mut script = String::new();
 
@@ -203,6 +242,10 @@ pub fn render_user_data(lease: &LeaseFile<'_>, boot: &Boot) -> Result<BootScript
         lease_file = quote(LEASE_FILE),
         lease = quote(&STANDARD.encode(lease_json)),
     );
+    match report {
+        MachineReport::None => {}
+        MachineReport::Aws => script.push_str(AWS_MACHINE_REPORT),
+    }
 
     for file in &boot.payload().files {
         let _ = writeln!(
@@ -234,7 +277,11 @@ pub fn render_user_data(lease: &LeaseFile<'_>, boot: &Boot) -> Result<BootScript
 /// so boot data too large once rendered is refused before a machine is admitted or anything
 /// is created. A provider that wraps the script checks the result again with
 /// [`ProviderClass::check_user_data`](crate::config::ProviderClass::check_user_data).
-pub fn check_fits(boot: &Boot, api_base: &str) -> Result<BootScript, BootError> {
+pub fn check_fits(
+    boot: &Boot,
+    api_base: &str,
+    report: MachineReport,
+) -> Result<BootScript, BootError> {
     let longest_run = format!("run_{}", "f".repeat(24));
     let lease_id = format!("{longest_run}-{}", u64::MAX);
     let token = format!("cll_{}", "f".repeat(64));
@@ -248,7 +295,7 @@ pub fn check_fits(boot: &Boot, api_base: &str) -> Result<BootScript, BootError> 
         heartbeat_ttl_secs: u64::MAX,
     };
 
-    render_user_data(&lease, boot)
+    render_user_data(&lease, boot, report)
 }
 
 /// Quotes a value for a POSIX shell: inside single quotes nothing is special except the
@@ -265,7 +312,8 @@ mod tests {
     use cloudlease_core::time::UnixMillis;
 
     use super::{
-        Boot, BootError, BootFile, BootPayload, LeaseFile, check_fits, quote, render_user_data,
+        Boot, BootError, BootFile, BootPayload, LeaseFile, MachineReport, check_fits, quote,
+        render_user_data,
     };
     use crate::time::Timestamp;
 
@@ -298,7 +346,7 @@ mod tests {
     fn boot_data_that_quoting_inflates_past_the_user_data_limit_is_refused_up_front() {
         let api_base = "https://machines.example.test";
         assert_eq!(
-            check_fits(&Boot::new(payload()).unwrap(), api_base).map(drop),
+            check_fits(&Boot::new(payload()).unwrap(), api_base, MachineReport::Aws).map(drop),
             Ok(())
         );
 
@@ -309,9 +357,76 @@ mod tests {
         };
         let boot = Boot::new(quotes).unwrap();
         assert_eq!(
-            check_fits(&boot, api_base).map(drop),
+            check_fits(&boot, api_base, MachineReport::None).map(drop),
             Err(BootError::UserDataTooLarge)
         );
+    }
+
+    #[test]
+    fn an_aws_machine_records_its_type_zone_and_architecture_from_instance_metadata() {
+        let script =
+            render_user_data(&lease(), &Boot::new(payload()).unwrap(), MachineReport::Aws).unwrap();
+        let script = script.as_str();
+        // written after the lease and before the client's files, so its commands can read it
+        let report_at = script.find("cloudlease_aws_machine()").unwrap();
+        assert!(script.find("lease.json").unwrap() < report_at);
+        assert!(report_at < script.find("'/etc/homebased/config.toml'").unwrap());
+
+        let report = super::AWS_MACHINE_REPORT;
+        let dir = std::env::temp_dir().join(format!("cloudlease-imds-{}", std::process::id()));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = |name: &str, body: &str| {
+            let path = bin.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+        };
+        // IMDSv2: a token from a PUT, then each value with the token header
+        fake(
+            "curl",
+            r#"case "$*" in
+  *"-X PUT"*api/token) echo tok ;;
+  *"token: tok"*instance-id) echo i-0123456789abcdef0 ;;
+  *"token: tok"*instance-type) echo c7g.4xlarge ;;
+  *"token: tok"*placement/availability-zone) echo us-east-1b ;;
+  *) exit 22 ;;
+esac"#,
+        );
+        fake("uname", "echo aarch64");
+        let run = |script: &str| {
+            let script = script.replace("/etc/cloudlease", dir.to_str().unwrap());
+            Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap()
+        };
+
+        let output = run(report);
+        assert!(output.status.success());
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("machine.json")).unwrap()).unwrap();
+        assert_eq!(
+            written,
+            serde_json::json!({
+                "provider": "aws",
+                "instance_id": "i-0123456789abcdef0",
+                "instance_type": "c7g.4xlarge",
+                "availability_zone": "us-east-1b",
+                "architecture": "arm64"
+            })
+        );
+
+        // without the metadata service the boot goes on, and says why there is no file
+        std::fs::remove_file(dir.join("machine.json")).unwrap();
+        fake("curl", "exit 7");
+        let output = run(&format!("set -eu\n{report}echo next"));
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("no instance metadata") && stdout.ends_with("next\n"));
+        assert!(!dir.join("machine.json").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -328,8 +443,14 @@ mod tests {
 
     #[test]
     fn user_data_writes_the_lease_first_then_the_files_and_commands_in_order() {
-        let script = render_user_data(&lease(), &Boot::new(payload()).unwrap()).unwrap();
+        let script = render_user_data(
+            &lease(),
+            &Boot::new(payload()).unwrap(),
+            MachineReport::None,
+        )
+        .unwrap();
         let script = script.as_str();
+        assert!(!script.contains("machine.json"));
 
         let lease_at = script.find("'/etc/cloudlease/lease.json' 0600").unwrap();
         let file_at = script.find("'/etc/homebased/config.toml' '0600'").unwrap();

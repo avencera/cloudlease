@@ -373,6 +373,12 @@ function overridesOf(params: URLSearchParams): Pool[] {
 }
 
 // what EC2 refuses outright, and what cloudlease must always send
+// the images of the test config's aws_launch, by the architecture each is built for
+const IMAGE_ARCHITECTURES: Record<string, "x86_64" | "arm64"> = {
+  "ami-0123456789abcdef0": "x86_64",
+  "ami-0123456789abcdef1": "arm64",
+};
+
 function invalidFleet(params: URLSearchParams, pools: Pool[]): string | undefined {
   const template = "LaunchTemplateConfigs.1.LaunchTemplateSpecification";
   const expected: Record<string, string> = {
@@ -395,6 +401,17 @@ function invalidFleet(params: URLSearchParams, pools: Pool[]): string | undefine
   }
   if (pools.length === 0 || pools.some((pool) => pool.subnetId === "" || pool.zone === "")) {
     return "every override needs a subnet and a zone";
+  }
+  // a Graviton type (a g after the generation, as in c7g or m8gd) boots only an arm64 image
+  for (const [index, pool] of pools.entries()) {
+    const image = params.get(`LaunchTemplateConfigs.1.Overrides.${index + 1}.ImageId`) ?? "";
+    const architecture = IMAGE_ARCHITECTURES[image];
+    if (architecture === undefined) {
+      return `override ${index + 1} names no known image`;
+    }
+    if (architecture !== (/^[a-z]+[0-9]+g/.test(pool.instanceType) ? "arm64" : "x86_64")) {
+      return `${pool.instanceType} cannot boot the ${architecture} image ${image}`;
+    }
   }
   if ([...params.keys()].some((name) => name.includes("SecurityGroup") || name.includes("NetworkInterface"))) {
     return "a fleet cannot override security groups or network interfaces";

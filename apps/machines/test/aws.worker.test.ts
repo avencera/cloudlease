@@ -46,8 +46,9 @@ function leaseToken(hostname: string): string {
   return leaseFile(hostname).token as string;
 }
 
-// every pool of the spot class, in the order the class names them
-const ALL_POOLS = ["c8a.4xlarge@us-east-1a", "c8a.4xlarge@us-east-1b", "c7a.4xlarge@us-east-1a", "c7a.4xlarge@us-east-1b"];
+// every pool the spot class's requirements expand to, smallest and then by name, each in the
+// zones' order
+const ALL_POOLS = ["c7g.4xlarge@us-east-1a", "c7g.4xlarge@us-east-1b", "c8a.4xlarge@us-east-1a", "c8a.4xlarge@us-east-1b"];
 
 async function alarmAt(runId: string): Promise<number | null> {
   return runInDurableObject(runStub(runId), (_instance, state) => state.storage.getAlarm());
@@ -87,13 +88,14 @@ describe("AWS Spot machines in miniflare", () => {
     expect(ec2.fleets).toEqual([ALL_POOLS]);
     const instance = instanceOf("hb-spot-1");
     expect(instance).toMatchObject({
-      instanceType: "c8a.4xlarge",
+      instanceType: "c7g.4xlarge",
       zone: "us-east-1a",
       subnetId: "subnet-0123456789abcdef0",
-      imageId: "ami-0123456789abcdef0",
+      // a Graviton pool launches the arm64 image, with that image's root device
+      imageId: "ami-0123456789abcdef1",
       // the security group comes from the pinned launch template version
       launchTemplate: "lt-0123456789abcdef0:3",
-      rootDevice: "/dev/sda1",
+      rootDevice: "/dev/xvda",
       rootVolumeGib: 20,
       // a class that provisions no IOPS or throughput leaves gp3's baseline to EC2
       rootIops: null,
@@ -113,6 +115,9 @@ describe("AWS Spot machines in miniflare", () => {
     // a fleet cannot tag the Spot request it opens
     expect(ec2.spotRequests.get(instance.spotRequestId ?? "")?.tags).toEqual([]);
     expect(instance.userData).toMatch(/^#!\/bin\/sh\n/);
+    // the machine records the type, zone and architecture EC2 chose from instance metadata
+    expect(instance.userData).toContain("/etc/cloudlease/machine.json");
+    expect(instance.userData).toContain("placement/availability-zone");
     expect(leaseToken("hb-spot-1")).toMatch(/^cll_[0-9a-f]{64}$/);
     // EC2 gives no notice the Worker relays: the presence check ends an interrupted lease
     expect(leaseFile("hb-spot-1")).not.toHaveProperty("interruption_notice");
@@ -127,16 +132,22 @@ describe("AWS Spot machines in miniflare", () => {
   });
 
   it("launches in the first pool with capacity, and fails the create when every pool refuses", async () => {
-    ec2.noCapacity.add("c8a.4xlarge@us-east-1a");
-    ec2.noCapacity.add("c8a.4xlarge@us-east-1b");
+    ec2.noCapacity.add("c7g.4xlarge@us-east-1a");
+    ec2.noCapacity.add("c7g.4xlarge@us-east-1b");
     const run = await spotRun();
 
     await createMachine(run, "hb-spot-capacity-1");
-    expect(instanceOf("hb-spot-capacity-1")).toMatchObject({ instanceType: "c7a.4xlarge", zone: "us-east-1a" });
+    // an x86 pool launches the x86_64 image
+    expect(instanceOf("hb-spot-capacity-1")).toMatchObject({
+      instanceType: "c8a.4xlarge",
+      zone: "us-east-1a",
+      imageId: "ami-0123456789abcdef0",
+      rootDevice: "/dev/sda1",
+    });
     // one fleet, not one launch per pool
     expect(ec2.launches()).toHaveLength(1);
 
-    ec2.noCapacity.add("c7a.4xlarge");
+    ec2.noCapacity.add("c8a.4xlarge");
     const response = await call("POST", `/v1/runs/${run.run_id}/machines`, CLIENT, machineBody("hb-spot-capacity-2"));
     expect(response.status).toBe(201);
     const failed = (await response.json()) as LeaseView;
@@ -145,7 +156,7 @@ describe("AWS Spot machines in miniflare", () => {
     expect(ec2.launches()).toHaveLength(2);
     expect(ntfy.titles()).toEqual(["cloudlease: machine create failed in run pool-spot"]);
     expect(ntfy.sent[0]?.body).toContain(
-      "no Spot capacity under the price cap for c8a.4xlarge in us-east-1a, c8a.4xlarge in us-east-1b, c7a.4xlarge in us-east-1a, c7a.4xlarge in us-east-1b",
+      "no Spot capacity under the price cap for c7g.4xlarge in us-east-1a, c7g.4xlarge in us-east-1b, c8a.4xlarge in us-east-1a, c8a.4xlarge in us-east-1b",
     );
 
     // EC2 launched nothing, so the refused create's permit is back at once
