@@ -288,7 +288,8 @@ impl ManagedWorkerPoolDurableObject {
         headers.set("content-type", "application/json")?;
         headers.set("authorization", &format!("Bearer {}", credentials.token))?;
         let mut init = RequestInit::new();
-        // a redirect must not carry the adapter token elsewhere, so it fails as a 3xx
+        // a redirect must not carry the adapter token elsewhere, so a 3xx is an uncertain
+        // answer the slot retries
         init.with_method(Method::Post)
             .with_headers(headers)
             .with_redirect(RequestRedirect::Manual)

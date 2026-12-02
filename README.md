@@ -164,13 +164,17 @@ empty Durable Objects, so cut over from a CloudDeck queue Worker by draining ins
 migrating:
 
 1. stop creating queues and managed pools on the CloudDeck Worker
-2. let its queues finish, or cancel their pools, until every pool reports exact absence
-3. deploy `cloudlease-queue`, re-register worker profiles, and point callers, workers and
-   the dashboard at it
+2. let its queues finish, or cancel their pools, until every pool reports exact absence;
+   external workers keep using the CloudDeck URL, queue IDs and credentials until then
+3. deploy `cloudlease-queue` and re-register worker profiles
+4. create each queue anew on `cloudlease-queue` (`POST /v1/queues` or
+   `/v1/managed-queues`), which gives it a new queue ID and worker credentials
+5. point callers and the dashboard at the new Worker, and start external workers with the
+   new URL, queue IDs and credentials; old ones are unknown there
 
 Running both Workers side by side is safe meanwhile: neither reads the other's state, and
-the cloudlease sweep deletes only instances labelled with its own `CLOUDLEASE_TAG_PREFIX`
-(`clq`).
+the cloudlease sweep deletes only Vast.ai instances labelled with its own
+`CLOUDLEASE_TAG_PREFIX` (`clq`), so no CloudDeck instance may carry that prefix.
 - A Vast.ai worker profile cannot name `allowed_secrets`, since its host can read them, and
   the queue renders it only through `WorkerProfile::vast_instance_spec` into a
   `VastInstanceSpec` with an `UntrustedBoot`. Modal profiles keep naming Modal-side

@@ -129,6 +129,13 @@ pub fn managed_failure(code: &str, message: &str, retryable: bool) -> ManagedWor
 #[must_use]
 pub fn provider_http_failure(status: u16) -> ManagedWorkerFailure {
     match status {
+        // the adapter's web endpoint answers a request it is still running with a 303 after
+        // 150 seconds, and redirects are not followed, so the outcome is unknown
+        300..=399 => managed_failure(
+            "provider_unavailable",
+            "managed provider operation outcome is uncertain",
+            true,
+        ),
         408 | 425 | 429 | 500..=599 => managed_failure(
             "provider_unavailable",
             "managed provider operation is temporarily unavailable",
@@ -458,6 +465,7 @@ mod tests {
     #[test]
     fn provider_status_classification_separates_retryable_uncertainty() {
         assert!(provider_http_failure(503).retryable);
+        assert!(provider_http_failure(303).retryable);
         assert!(provider_http_failure(429).retryable);
         assert!(!provider_http_failure(409).retryable);
         assert!(!provider_http_failure(401).retryable);

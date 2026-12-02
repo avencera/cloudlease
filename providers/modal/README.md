@@ -37,7 +37,15 @@ Only the first concurrent `ensure_worker` to write the marker creates.
 `prove_absence` requires both the exact object id and the deterministic name
 to be absent or exited, and refuses while a create could still land: until the
 create returns and marks its submission settled, or 15 minutes pass, which
-outlasts the adapter function's 300-second timeout.
+outlasts the adapter function's 300-second timeout. Modal documents no bound on
+when an ambiguous create becomes visible, so the window is a judgment; a
+Sandbox that appears later still ends at the profile's `timeout_seconds`. A
+proof for a launch with no marker writes one, so a later `ensure_worker` for
+that launch answers `409` instead of creating.
+
+A request that runs past 150 seconds gets a `303` from Modal's web endpoint.
+The queue Worker does not follow redirects and treats a `3xx` as an uncertain
+answer that it retries, so the retry recovers the Sandbox by name.
 
 Every worker needs public egress to reach its bootstrap URL, so profiles must
 name the `egress` network policy; `isolated` is refused.

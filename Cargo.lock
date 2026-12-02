@@ -311,6 +311,7 @@ dependencies = [
  "cloudlease-provider",
  "cloudlease-queue",
  "cloudlease-worker",
+ "futures-util",
  "serde",
  "serde_json",
  "sha2",
