@@ -143,15 +143,19 @@ class ModalWorkerController:
             return _ensure_response(existing, created=False)
 
         state_key = _submission_key(spec.launch_id)
-        if self._submissions.get(state_key) is not None:
+        marker = self._submissions.get(state_key)
+        if marker is not None:
+            _refuse_proven_absent(marker)
             raise SubmissionUncertain(
                 "named Modal Sandbox is not visible after an uncertain create"
             )
         started_at = self._now().isoformat()
-        # a concurrent retry that lost the race must not create a second Sandbox
+        # a concurrent retry or absence proof that claimed the launch first must not be
+        # followed by a create
         if not self._submissions.put(
             state_key, {"started_at": started_at}, skip_if_exists=True
         ):
+            _refuse_proven_absent(self._submissions.get(state_key))
             raise SubmissionUncertain(
                 "another create for this launch is still in flight"
             )
@@ -256,8 +260,22 @@ class ModalWorkerController:
     def _refuse_unsettled_submission(self, launch_id: str) -> None:
         # a create still in flight can land after both lookups miss, so absence is
         # unprovable until it reports back or its settle window passes
-        marker = self._submissions.get(_submission_key(launch_id))
-        if not isinstance(marker, dict) or marker.get("settled") is True:
+        state_key = _submission_key(launch_id)
+        marker = self._submissions.get(state_key)
+        if marker is None:
+            # claim the launch so an ensure that has not fenced yet can never create
+            if self._submissions.put(
+                state_key,
+                {"proven_absent_at": self._now().isoformat()},
+                skip_if_exists=True,
+            ):
+                return
+            marker = self._submissions.get(state_key)
+        if (
+            not isinstance(marker, dict)
+            or marker.get("settled") is True
+            or "proven_absent_at" in marker
+        ):
             return
         try:
             started_at = datetime.fromisoformat(str(marker.get("started_at")))
@@ -380,6 +398,11 @@ def _required_text(value: dict[str, Any], field: str) -> str:
     if not isinstance(result, str) or not result:
         raise ProviderConflict(f"{field} is not valid text")
     return result
+
+
+def _refuse_proven_absent(marker: Any) -> None:
+    if isinstance(marker, dict) and "proven_absent_at" in marker:
+        raise ProviderConflict("this launch was already proven absent")
 
 
 def _submission_key(launch_id: str) -> str:

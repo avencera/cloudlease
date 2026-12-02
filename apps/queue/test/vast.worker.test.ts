@@ -312,10 +312,29 @@ describe("managed Vast.ai pools in miniflare", () => {
     const instances = running.workers.map((worker) => Number(worker.lifecycle.provider_resource_id));
     expect(new Set(instances).size).toBe(3);
 
+    // slow deletes show whether housekeeping waits for one before it sends the next
+    const fake = vast as unknown as { handle: (request: Request, url: URL) => Promise<Response> };
+    const handle = fake.handle.bind(vast);
+    let inFlight = 0;
+    let mostInFlight = 0;
+    const slow = vi.spyOn(fake, "handle").mockImplementation(async (request, url) => {
+      if (request.method !== "DELETE") {
+        return handle(request, url);
+      }
+      inFlight += 1;
+      mostInFlight = Math.max(mostInFlight, inFlight);
+      const response = await handle(request, url);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      inFlight -= 1;
+      return response;
+    });
+
     await call("POST", `/v1/managed-pools/${queue.poolId}/cancel`, OPERATOR);
     // the first pass ends every lease, so teardown does not wait for each slot's turn: one
     // slot a pass would need four passes before its first delete
     await reconcileUntil(queue.poolId, () => vast.deletesOf(...instances).length === 3, 2);
+    expect(mostInFlight).toBe(3);
+    slow.mockRestore();
 
     const absent = await reconcileUntil(queue.poolId, (current) => current.exact_absence_proved, 20);
     expect(absent.workers.map((worker) => worker.lifecycle.state)).toEqual(["absent", "absent", "absent"]);

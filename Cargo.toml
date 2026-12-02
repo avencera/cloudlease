@@ -22,6 +22,7 @@ cloudlease-provider = { path = "crates/cloudlease-provider" }
 cloudlease-queue = { path = "crates/cloudlease-queue" }
 cloudlease-worker = { path = "crates/cloudlease-worker" }
 directories = "6"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = { version = "0.3", features = ["wasm_js"] }
 hmac = "0.12"
 quick-xml = { version = "0.41", default-features = false, features = ["serialize"] }

@@ -34,6 +34,7 @@ use cloudlease_worker::{
     store::HoldingStore,
     vast::{WorkersVast, from_env},
 };
+use futures_util::{StreamExt as _, stream};
 use worker::{Env, Result, SqlStorage, console_error};
 
 use super::{
@@ -63,6 +64,9 @@ const OFFER_CANDIDATES: u8 = 5;
 const RETRY_LAUNCH_SECONDS: i64 = 60;
 /// The least bootstrap lifetime a new instance needs to pull its image and start
 const MIN_BOOTSTRAP_REMAINING_SECONDS: i64 = 5 * 60;
+/// How many holdings one housekeeping pass advances at once, so a stopping pool's deletes do
+/// not wait behind each other's provider calls
+const HOUSEKEEPING_CONCURRENCY: usize = 8;
 /// How often a pool repeats the alert that the hourly spend gate refused it
 const HOURLY_CAP_ALERT_SECONDS: i64 = 60 * 60;
 const PERMIT_MARGIN: std::time::Duration = super::PERMIT_MARGIN;
@@ -161,8 +165,15 @@ impl ManagedWorkerPoolDurableObject {
         sql: &SqlStorage,
     ) -> Result<()> {
         let now = runtime::now();
-        for holding in context.store.list::<VastKind>()? {
-            advance_holding(context, sql, holding, now).await?;
+        let holdings = context.store.list::<VastKind>()?;
+        // each holding owns its own generation row and permit, so they advance independently
+        let results: Vec<_> = stream::iter(holdings)
+            .map(|holding| advance_holding(context, sql, holding, now))
+            .buffer_unordered(HOUSEKEEPING_CONCURRENCY)
+            .collect()
+            .await;
+        for result in results {
+            result?;
         }
         Ok(())
     }
@@ -527,7 +538,9 @@ impl ManagedWorkerPoolDurableObject {
                 // the gate grants once per owner and generation, so asking again recovers a
                 // permit whose answer was lost, and abandoning the generation returns it now
                 // instead of leaving it held until its TTL
-                if let Ok(Acquired::Granted(permit)) = context.gate.acquire(&request).await {
+                // a stub that threw is broken, so ask through a new one
+                let gate = CapacityClient::connect(&self.env, GATE, GATE_OBJECT)?;
+                if let Ok(Acquired::Granted(permit)) = gate.acquire(&request).await {
                     record_permit(sql, generation, permit)?;
                 }
                 abandon_unrented(context, sql, row, slot, generation, now).await?;
