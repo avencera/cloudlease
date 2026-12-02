@@ -263,7 +263,9 @@ impl CloudProvider for SimCloud {
                 } else {
                     world.rng.range(0, secs(20))
                 };
+                // each kind has its own endpoint, so an ID sent as the wrong kind deletes nothing
                 if let Some(resource) = world.cloud.resources.get_mut(&id)
+                    && resource.tags.kind == kind
                     && resource.readable_at <= now
                     && resource.gone_at.is_none()
                 {
@@ -291,8 +293,13 @@ impl CloudProvider for SimCloud {
                     return Err(error);
                 }
                 let now = world.now;
+                // an ID read as the wrong kind is not found there, as a real endpoint answers
                 match world.cloud.resources.get(&id) {
-                    Some(resource) if resource.readable_at <= now && resource.is_live(now) => {
+                    Some(resource)
+                        if resource.tags.kind == kind
+                            && resource.readable_at <= now
+                            && resource.is_live(now) =>
+                    {
                         Ok(Presence::Present)
                     }
                     _ => Ok(Presence::Absent),

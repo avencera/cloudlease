@@ -14,6 +14,7 @@
 //! After every step the run checks that:
 //!
 //! - the gate never holds more units than its limit, nor two permits for one generation
+//! - no permit an owner holds is counted for another owner or held by one too
 //! - every billed resource still running is counted by a permit, so a permit is never
 //!   returned, by its owner or by the sweep, while its server can still bill
 //! - no resource outlives the holding that recorded it as released
@@ -22,8 +23,9 @@
 //! - no lease stays leased more than [`MAX_EXPIRY_LAG`] after it expired, whatever the
 //!   provider is doing
 //!
-//! After the active period the cloud turns healthy and clients stop; once the drain ends,
-//! nothing may be left in the cloud, every holding must be released and every permit back.
+//! After the active period the cloud turns healthy and no new machines start, though running
+//! clients still heartbeat and release; once the drain ends, nothing may be left in the cloud,
+//! every holding must be released and every permit back.
 
 mod check;
 mod cloud;

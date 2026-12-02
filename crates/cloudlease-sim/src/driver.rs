@@ -61,21 +61,31 @@ pub struct Summary {
 }
 
 impl Config {
-    /// Applies the `DST_FAULTS` and `DST_SABOTAGE` settings a replay command carries
-    pub fn with_env(self, faults: Option<&str>, sabotage: Option<&str>) -> Result<Self, String> {
-        let faults = match faults {
+    /// Applies the settings a replay command carries, read through `var`: `DST_FAULTS`,
+    /// `DST_SABOTAGE`, and `DST_ACTIVE_SECS` and `DST_DRAIN_SECS` for non-default durations
+    pub fn with_env(self, var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let faults = match var("DST_FAULTS").as_deref() {
             None | Some("") => Faults::default(),
             Some("id-read-lag") => Faults { id_read_lag: true },
             Some(other) => return Err(format!("DST_FAULTS knows only id-read-lag, not {other:?}")),
         };
-        let sabotage = match sabotage {
+        let sabotage = match var("DST_SABOTAGE").as_deref() {
             None | Some("") => None,
             Some("return-permit-on-release") => Some(Sabotage::ReturnPermitOnRelease),
             Some("keep-permits") => Some(Sabotage::KeepPermits),
             Some(other) => return Err(format!("unknown DST_SABOTAGE {other:?}")),
         };
+        let seconds = |name: &str, default: Duration| match var(name) {
+            None => Ok(default),
+            Some(value) => value
+                .parse()
+                .map(Duration::from_secs)
+                .map_err(|_| format!("{name} must be whole seconds, not {value:?}")),
+        };
 
         Ok(Self {
+            active: seconds("DST_ACTIVE_SECS", self.active)?,
+            drain: seconds("DST_DRAIN_SECS", self.drain)?,
             faults,
             sabotage,
             ..self
@@ -85,7 +95,14 @@ impl Config {
     /// The command that replays `seed` under this configuration with every event printed
     #[must_use]
     pub fn replay_command(&self, seed: u64) -> String {
+        let default = Self::default();
         let mut settings = String::new();
+        if self.active != default.active {
+            settings.push_str(&format!("DST_ACTIVE_SECS={} ", self.active.as_secs()));
+        }
+        if self.drain != default.drain {
+            settings.push_str(&format!("DST_DRAIN_SECS={} ", self.drain.as_secs()));
+        }
         if self.faults.id_read_lag {
             settings.push_str("DST_FAULTS=id-read-lag ");
         }
