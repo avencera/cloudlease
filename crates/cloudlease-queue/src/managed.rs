@@ -514,11 +514,12 @@ impl ContainerImage {
 }
 
 /// Network access granted to a managed worker
+///
+/// Every managed worker must reach the queue's bootstrap URL, so public egress is the only
+/// policy; the field stays on the wire so profile digests keep their shape
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NetworkPolicy {
-    /// No public network egress
-    Isolated,
     /// Public network egress is available
     Egress,
 }
@@ -732,13 +733,6 @@ impl WorkerProfile {
     /// Validates profile fields and returns its exact digest
     pub fn validate(&self) -> Result<ProfileDigest, WorkerProfileValidationError> {
         self.provider.validate()?;
-        // Modal accepts both policies, while a Vast.ai instance offers public
-        // egress and nothing else
-        if matches!(self.provider, ManagedProvider::VastAi(_))
-            && self.network != NetworkPolicy::Egress
-        {
-            return Err(WorkerProfileValidationError::InvalidNetworkPolicy);
-        }
         if self.command.is_empty()
             || self.command.len() > MAX_COMMAND_ARGUMENTS
             || self.command.iter().any(|argument| {
@@ -794,7 +788,8 @@ pub struct ManagedPoolRequest {
     pub reuse: ManagedReusePolicy,
     /// The most this pool may spend over its lifetime, in US cents
     ///
-    /// Absent means the deployment's default cap applies
+    /// Absent means the deployment's default cap applies. Only Vast.ai pools are metered, so
+    /// a Modal pool that sets it is refused
     pub spend_cap_cents: Option<NonZeroU64>,
 }
 
@@ -860,6 +855,11 @@ impl ManagedPoolRequest {
                 requested: self.capacity.get(),
                 maximum: profile.capacity_limit.get(),
             });
+        }
+        // a cap the pool cannot enforce must not pose as a limit
+        if self.spend_cap_cents.is_some() && !matches!(profile.provider, ManagedProvider::VastAi(_))
+        {
+            return Err(CapacityError::SpendCapUnsupported);
         }
         Ok(())
     }
@@ -1065,6 +1065,9 @@ pub enum CapacityError {
         /// Profile maximum
         maximum: u16,
     },
+    /// The request sets a spend cap on a provider whose spend the pool does not meter
+    #[error("managed pool spend caps apply only to Vast.ai pools")]
+    SpendCapUnsupported,
 }
 
 /// Invalid managed worker profile or identity
@@ -1105,9 +1108,6 @@ pub enum WorkerProfileValidationError {
     /// Provider-specific launch settings are incomplete or outside their bounds
     #[error("{0} provider profile is invalid")]
     InvalidProviderProfile(&'static str),
-    /// The provider cannot enforce the selected network policy
-    #[error("provider network policy is invalid")]
-    InvalidNetworkPolicy,
 }
 
 fn validate_uuid_v7(value: &str, field: &'static str) -> Result<(), WorkerProfileValidationError> {
@@ -1185,6 +1185,22 @@ mod tests {
                 maximum: 4
             })
         ));
+
+        // the helper profile is Modal, whose spend no pool meters
+        let capped = ManagedPoolRequest {
+            capacity: PoolCapacity::new(4).unwrap(),
+            spend_cap_cents: NonZeroU64::new(500),
+            ..request.clone()
+        };
+        assert!(matches!(
+            capped.validate_for(&profile),
+            Err(CapacityError::SpendCapUnsupported)
+        ));
+        let uncapped = ManagedPoolRequest {
+            spend_cap_cents: None,
+            ..capped
+        };
+        assert!(uncapped.validate_for(&profile).is_ok());
     }
 
     #[test]
@@ -1325,12 +1341,10 @@ mod tests {
         let decoded: WorkerProfile = serde_json::from_str(&wire).unwrap();
         assert_eq!(serde_json::to_string(&decoded).unwrap(), wire);
 
-        let mut isolated = vast_profile();
-        isolated.network = NetworkPolicy::Isolated;
-        assert!(matches!(
-            isolated.validate(),
-            Err(WorkerProfileValidationError::InvalidNetworkPolicy)
-        ));
+        // an isolated worker could never reach its bootstrap URL, so no profile may ask for one
+        let isolated = wire.replace("\"network\":\"egress\"", "\"network\":\"isolated\"");
+        assert_ne!(isolated, wire);
+        assert!(serde_json::from_str::<WorkerProfile>(&isolated).is_err());
     }
 
     #[test]

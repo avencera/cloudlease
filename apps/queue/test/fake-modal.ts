@@ -20,6 +20,9 @@ interface Sandbox {
 export class FakeModal {
   readonly calls: ModalCall[] = [];
   readonly sandboxes = new Map<string, Sandbox>();
+  // statuses the next ensures answer with after creating their sandbox anyway, as when the
+  // answer is lost or the adapter refuses after Modal accepted the create
+  ensureFailures: number[] = [];
 
   operations(): string[] {
     return this.calls.map((call) => call.operation);
@@ -52,6 +55,10 @@ export class FakeModal {
         const existing = [...this.sandboxes.values()].find((sandbox) => sandbox.launchId === claims.launch_id);
         const sandbox = existing ?? { id: `sb-${claims.launch_id}`, launchId: claims.launch_id, state: "active" };
         this.sandboxes.set(sandbox.id, sandbox);
+        const failure = this.ensureFailures.shift();
+        if (failure !== undefined) {
+          return Response.json({ error: "failed" }, { status: failure });
+        }
         return Response.json({ provider_resource_id: sandbox.id, created: existing === undefined });
       }
       case "inspect_worker": {

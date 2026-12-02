@@ -11,12 +11,14 @@ use cloudlease_queue::{
     ProviderWorkerState, ProviderWorkerTarget, TerminateWorkerRequest, TerminateWorkerResponse,
 };
 use serde::{Serialize, de::DeserializeOwned};
-use worker::{Fetch, Headers, Method, Request, RequestInit, wasm_bindgen::JsValue};
+use worker::{
+    Fetch, Headers, Method, Request, RequestInit, RequestRedirect, wasm_bindgen::JsValue,
+};
 
 use super::{
     ManagedWorkerPoolDurableObject, ReconcileError, ReconcileResult,
     decide::{interruption_failure, managed_failure, provider_http_failure},
-    state::{PoolRow, PoolWorkerRow},
+    state::{PoolRow, PoolWorkerRow, stored_draining},
 };
 use crate::{
     authority::{MODAL_PROVIDER_TOKEN_BINDING, MODAL_PROVIDER_URL_BINDING},
@@ -77,8 +79,14 @@ impl ManagedWorkerPoolDurableObject {
                     };
                 }
             }
+            // a create whose answer was lost or refused may still have landed, so find it by
+            // name and terminate it before asking for an absence proof
             ManagedWorkerLifecycle::Launching {
                 provider_resource_id: None,
+            }
+            | ManagedWorkerLifecycle::Failed {
+                provider_resource_id: None,
+                ..
             } if pool.draining => {
                 let observation = self.inspect_modal(pool, row, None).await?;
                 match observation.provider_resource_id {
@@ -109,7 +117,8 @@ impl ManagedWorkerPoolDurableObject {
                     .inspect_modal(pool, row, Some(provider_resource_id.clone()))
                     .await?;
                 record_interruption(pool, row, &observation);
-                if observation.state != ProviderWorkerState::Active
+                if pool.draining
+                    || observation.state != ProviderWorkerState::Active
                     || row
                         .bootstrap_claims
                         .as_ref()
@@ -184,10 +193,6 @@ impl ManagedWorkerPoolDurableObject {
                     provider_resource_id: provider_resource_id.clone(),
                 };
             }
-            ManagedWorkerLifecycle::Failed {
-                provider_resource_id: None,
-                ..
-            } if pool.draining => self.prove_modal_absence(pool, row, None).await?,
             ManagedWorkerLifecycle::Failed { .. } | ManagedWorkerLifecycle::Absent { .. } => {}
         }
         Ok(())
@@ -195,10 +200,15 @@ impl ManagedWorkerPoolDurableObject {
 
     async fn ensure_modal_worker(
         &self,
-        pool: &PoolRow,
+        pool: &mut PoolRow,
         row: &mut PoolWorkerRow,
     ) -> ReconcileResult<()> {
         let (claims, token) = self.prepare_bootstrap(pool, row).await?;
+        if stored_draining(&self.state.storage().sql())? {
+            // the pool was cancelled while this pass waited; the draining pass settles the slot
+            pool.draining = true;
+            return Ok(());
+        }
         let response = self
             .modal_call::<_, EnsureWorkerResponse>(
                 "/v1/ensure_worker",
@@ -278,8 +288,10 @@ impl ManagedWorkerPoolDurableObject {
         headers.set("content-type", "application/json")?;
         headers.set("authorization", &format!("Bearer {}", credentials.token))?;
         let mut init = RequestInit::new();
+        // a redirect must not carry the adapter token elsewhere, so it fails as a 3xx
         init.with_method(Method::Post)
             .with_headers(headers)
+            .with_redirect(RequestRedirect::Manual)
             .with_body(Some(JsValue::from_str(&body)));
         let base_url = credentials.base_url.trim_end_matches('/');
         let request = Request::new_with_init(&format!("{base_url}{path}"), &init)?;

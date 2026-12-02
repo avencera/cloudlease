@@ -7,13 +7,17 @@ import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol
 
 LOGGER = logging.getLogger(__name__)
 
-NetworkPolicy = Literal["isolated", "egress"]
+NetworkPolicy = Literal["egress"]
 ModalRuntime = Literal["sandbox", "vm_sandbox"]
+
+# A create that never reported back is treated as possibly still landing for this long, which
+# outlasts the adapter function's request timeout in deploy.py
+SUBMISSION_SETTLE = timedelta(minutes=15)
 
 
 class Sandbox(Protocol):
@@ -143,11 +147,14 @@ class ModalWorkerController:
             raise SubmissionUncertain(
                 "named Modal Sandbox is not visible after an uncertain create"
             )
-        self._submissions.put(
-            state_key,
-            {"started_at": self._now().isoformat()},
-            skip_if_exists=True,
-        )
+        started_at = self._now().isoformat()
+        # a concurrent retry that lost the race must not create a second Sandbox
+        if not self._submissions.put(
+            state_key, {"started_at": started_at}, skip_if_exists=True
+        ):
+            raise SubmissionUncertain(
+                "another create for this launch is still in flight"
+            )
 
         options: dict[str, Any] = {
             "app": app,
@@ -158,7 +165,8 @@ class ModalWorkerController:
             "region": spec.modal.region,
             "name": name,
             "secrets": secrets,
-            "block_network": spec.network == "isolated",
+            # the worker must reach its bootstrap URL
+            "block_network": False,
         }
         if spec.modal.runtime == "vm_sandbox":
             options["experimental_options"] = {"vm_runtime": True}
@@ -179,6 +187,8 @@ class ModalWorkerController:
             raise SubmissionUncertain(
                 "Modal Sandbox create may have been accepted"
             ) from source
+        # the Sandbox is now visible by name, so absence checks no longer need to wait
+        self._submissions.put(state_key, {"started_at": started_at, "settled": True})
         return _ensure_response(sandbox, created=True)
 
     def inspect_worker(self, request: dict[str, Any]) -> dict[str, Any]:
@@ -210,6 +220,8 @@ class ModalWorkerController:
         target = _required_mapping(request, "target")
         launch_id = _required_text(target, "launch_id")
         resource_id = _optional_resource_id(target)
+        profile = _modal_profile(request)
+        self._refuse_unsettled_submission(launch_id)
         if resource_id is not None:
             try:
                 exact = self._constructors.from_id(resource_id)
@@ -218,7 +230,6 @@ class ModalWorkerController:
             else:
                 if exact.poll() is None:
                     raise ProviderConflict("exact Modal Sandbox is still active")
-        profile = _modal_profile(request)
         named = self._lookup_named(profile.app_name, sandbox_name(launch_id))
         if named is not None and named.poll() is None:
             raise ProviderConflict("named Modal Sandbox is still active")
@@ -241,6 +252,21 @@ class ModalWorkerController:
                 "evidence_digest": digest,
             }
         }
+
+    def _refuse_unsettled_submission(self, launch_id: str) -> None:
+        # a create still in flight can land after both lookups miss, so absence is
+        # unprovable until it reports back or its settle window passes
+        marker = self._submissions.get(_submission_key(launch_id))
+        if not isinstance(marker, dict) or marker.get("settled") is True:
+            return
+        try:
+            started_at = datetime.fromisoformat(str(marker.get("started_at")))
+        except ValueError:
+            started_at = None
+        if started_at is None or self._now() - started_at < SUBMISSION_SETTLE:
+            raise SubmissionUncertain(
+                "a Modal Sandbox create for this launch has not settled"
+            )
 
     def _resolve_target(self, request: dict[str, Any]) -> Sandbox | None:
         target = _required_mapping(request, "target")
@@ -314,10 +340,10 @@ def _reject_service(value: dict[str, Any]) -> None:
 
 def _network_policy(profile: dict[str, Any]) -> NetworkPolicy:
     network = profile.get("network")
-    if network == "isolated":
-        return "isolated"
     if network == "egress":
         return "egress"
+    if network == "isolated":
+        raise ProviderConflict("an isolated worker cannot reach its bootstrap URL")
     if network == "egress_private_ipv6":
         raise ProviderConflict(
             "private IPv6 networking is not supported by the Modal adapter"

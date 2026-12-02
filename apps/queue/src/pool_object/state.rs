@@ -168,12 +168,20 @@ pub fn load_pool(sql: &SqlStorage) -> Result<Option<PoolRow>> {
         .transpose()
 }
 
+/// Whether the stored pool is draining
+///
+/// A cancel can land while a reconcile pass awaits a remote call, so a pass re-reads this
+/// before anything that would start a worker
+pub fn stored_draining(sql: &SqlStorage) -> Result<bool> {
+    Ok(load_pool(sql)?.is_some_and(|stored| stored.draining))
+}
+
 /// Writes the pool, keeping a drain that a request stored while this pass awaited
 ///
 /// A cancel can land while a reconciliation pass waits on a provider; the pass's copy of the
 /// pool is then stale, and saving it as it is would undo the drain.
 pub fn save_pool(sql: &SqlStorage, pool: &mut PoolRow) -> Result<()> {
-    if load_pool(sql)?.is_some_and(|stored| stored.draining) {
+    if stored_draining(sql)? {
         pool.draining = true;
     }
     sql.exec(

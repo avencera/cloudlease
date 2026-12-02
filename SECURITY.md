@@ -91,8 +91,21 @@ object whose content is safe for the provider to copy and inspect.
 
 The queue Worker counts every Vast.ai worker at its profile's `max_hourly_price_cents` from
 before the rent until the instance is proven gone. `HOURLY_SPEND_CAP_CENTS` bounds what all
-of them together may cost per hour, and each pool stops at its `spend_cap_cents` (or
-`QUEUE_RUN_SPEND_CAP_CENTS`). Both caps fail closed when unset, and both alert to ntfy.
+of them together may cost per hour, and each pool stops at its `spend_cap_cents`, else
+`QUEUE_RUN_SPEND_CAP_CENTS`. Unset, they default to 100 cents an hour and 1,000 cents a
+pool. Both alert to ntfy.
+
+A pool stops before its cap: it reserves ten minutes of every live worker's rate for
+teardown, and a stopping pool ends every worker's lease at once so their deletes run
+together. Vast.ai keeps billing each instance until its delete is confirmed, so a provider
+outage that holds deletes up for longer can still run past the cap.
+
+The queue Worker meters only Vast.ai. Modal workers are not counted against either cap, and
+a Modal pool that sets `spend_cap_cents` is refused; bound Modal spend with each profile's
+`timeout_seconds` and Modal's own workspace limits.
+
+Every managed worker needs public egress to reach its bootstrap URL, so `egress` is the only
+network policy a worker profile may name.
 
 ## Reporting a vulnerability
 

@@ -9,6 +9,8 @@ type UrlTarget = { kind: 'url'; baseUrl: string };
 type UpstreamTarget = ServiceTarget | UrlTarget;
 
 const DEFAULT_QUEUE_BASE_URL = 'https://cloudlease-queue.avencera.workers.dev';
+// plain HTTP would send the operator token in the clear, except to a local `wrangler dev`
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
 export class UpstreamFailure extends Error {
   constructor(
@@ -58,11 +60,13 @@ function configuration(event: Event): { target: UpstreamTarget; token: string } 
       'CLOUDLEASE_QUEUE_BASE_URL is not a valid URL.'
     );
   }
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
+  const secure =
+    url.protocol === 'https:' || (url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname));
+  if (!secure || url.username || url.password) {
     throw new UpstreamFailure(
       503,
       'not_configured',
-      'CLOUDLEASE_QUEUE_BASE_URL must be an HTTP URL.'
+      'CLOUDLEASE_QUEUE_BASE_URL must be an HTTPS URL, or HTTP on localhost.'
     );
   }
   return { target: { kind: 'url', baseUrl: url.toString() }, token };
@@ -89,6 +93,8 @@ export async function upstream(
       {
         ...init,
         headers,
+        // a redirect must not carry the operator token to another origin
+        redirect: 'manual',
         signal: controller.signal
       }
     );
