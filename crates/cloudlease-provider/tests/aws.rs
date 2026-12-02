@@ -309,7 +309,7 @@ impl Ec2 for FakeEc2 {
     ) -> LocalFuture<'_, ProviderResult<CreateFleetResponse>> {
         let mut fake = self.0.borrow_mut();
         fake.calls.push(Call::Fleet {
-            pools: request.pools.iter().map(pool_name).collect(),
+            pools: request.pools.as_slice().iter().map(pool_name).collect(),
             token: request.client_token.clone(),
         });
         fake.fleet_requests.push(request.clone());
@@ -324,7 +324,7 @@ impl Ec2 for FakeEc2 {
             fleet_id: Some(format!("fleet-{:08x}", fake.next_id + 1)),
             ..CreateFleetResponse::default()
         };
-        for pool in &request.pools {
+        for pool in request.pools.as_slice() {
             let name = pool_name(pool);
             let refusal = if fake.no_capacity.contains(&name) {
                 Some("InsufficientInstanceCapacity".to_owned())
@@ -587,7 +587,12 @@ fn create_offers_every_pool_in_one_fleet_and_repeats_idempotently() {
     let fake = aws.ec2().0.borrow();
     let request = &fake.fleet_requests[0];
     assert_eq!(
-        request.pools.iter().map(pool_name).collect::<Vec<_>>(),
+        request
+            .pools
+            .as_slice()
+            .iter()
+            .map(pool_name)
+            .collect::<Vec<_>>(),
         [
             "c7a.2xlarge@us-east-1a",
             "c7a.2xlarge@us-east-1b",
@@ -595,12 +600,18 @@ fn create_offers_every_pool_in_one_fleet_and_repeats_idempotently() {
             "c7i.2xlarge@us-east-1b",
         ]
     );
-    assert_eq!(request.pools[1].subnet_id.as_str(), "subnet-0000000b");
+    assert_eq!(
+        request.pools.as_slice()[1].subnet_id.as_str(),
+        "subnet-0000000b"
+    );
     assert_eq!(request.tags, expected_tags);
     assert_eq!(request.user_data.as_str(), "#cloud-config");
     assert_eq!(request.launch_template.id.as_str(), "lt-01234567");
     assert_eq!(request.launch_template.version.get(), 4);
-    assert_eq!(request.pools[3].image, image(Architecture::X86_64));
+    assert_eq!(
+        request.pools.as_slice()[3].image,
+        image(Architecture::X86_64)
+    );
     assert_eq!(request.root_volume.size_gib().get(), 50);
     assert_eq!(
         request.max_price.as_ref().map(SpotMaxPrice::as_str),
@@ -647,6 +658,7 @@ fn launch_reports_the_pool_ec2_chose_after_others_refused() {
     let fake = aws.ec2().0.borrow();
     let images: Vec<_> = fake.fleet_requests[0]
         .pools
+        .as_slice()
         .iter()
         .map(|pool| pool.image.image_id.as_str())
         .collect();
