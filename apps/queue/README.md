@@ -35,6 +35,11 @@ the admin token, the operator token, or a worker credential.
 | `POST /v1/work`, `/v1/work/handshake` | a worker credential |
 | `POST /v1/work/bootstrap` | a managed worker's one-time bootstrap token |
 
+`/v1/work` answers at the protocol version its queue was created with: 3 for every new queue,
+2 for a stored legacy queue. A managed queue that has finished, failed or been cancelled
+refuses an operator requeue with `queue_closed`, since its pool has drained for good and the
+queue admits only that pool's workers.
+
 ## Managed Vast.ai workers
 
 Each launch takes a new holding generation and:
@@ -58,6 +63,10 @@ gone, then the permit returns, the worker's credential is revoked and the slot i
 absent with a digest of the evidence. A pool reports exact absence only once every
 generation is settled.
 
+The meter counts only rental time at each offer's hourly price, so the caps limit instance
+rental; Vast.ai's per-GB upload and download charges are not counted and can take the bill
+past them.
+
 A pool that reaches its spend cap stops: its workers drain and it fails with
 `spend_cap_reached`. A stopping pool, whether at its cap, cancelled or done, ends every
 worker's lease in its first draining pass, so all its instances are deleted together rather
@@ -65,6 +74,14 @@ than one slot at a time, up to eight holdings at once. A cancel that lands while
 already searching offers can still rent that one instance; the next draining pass ends its
 lease and deletes it. Only Vast.ai pools are metered; a Modal pool that sets
 `spend_cap_cents` is refused.
+
+## Managed Modal workers
+
+The adapter fences a launch once it may have submitted a create, so a launch whose
+`ensure_worker` fails is never ensured again. The pool looks the launch up by name instead:
+a Sandbox it finds is kept, and once the adapter proves the launch absent, which it refuses
+for up to 15 minutes while the create could still land, the slot relaunches under a new
+worker identity and bootstrap token.
 
 ## Sweep and alerts
 

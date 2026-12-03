@@ -15,7 +15,7 @@ use super::{
     MAX_SAFE_COUNT, MutationOperation, QueueService, ServiceError, claim_mode_label,
     decode_outcome, mutation_request_digest, parse_claim_mode, queue_state_label,
 };
-use crate::store::{NewUnitEvent, QueueStore, UnitEventKind};
+use crate::store::{NewUnitEvent, QueueStore, QueueWorkerSource, UnitEventKind};
 
 impl<S: QueueStore + ?Sized> QueueService<'_, S> {
     /// Returns the compact operator status used by the queue overview page
@@ -198,6 +198,13 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         // overwriting the failure reasons the operator is triaging
         if matches!(queue.state, QueueState::Cancelling | QueueState::Cancelled)
             || queue.request.deadline_unix_seconds <= self.now
+        {
+            return Err(ServiceError::QueueClosed);
+        }
+        // a managed pool drains for good once its queue is terminal, and the queue admits
+        // only that pool's workers, so reopening it would leave units no worker can claim
+        if queue.state.is_terminal()
+            && matches!(queue.worker_source, QueueWorkerSource::Managed { .. })
         {
             return Err(ServiceError::QueueClosed);
         }

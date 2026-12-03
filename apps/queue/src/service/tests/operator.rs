@@ -10,6 +10,7 @@ use super::{
     lease_identity, mutation, queue_id, set_max_active_leases, set_queue_claim_mode, unit_id,
     units, worker,
 };
+use super::{ManagedPoolId, QueueWorkerSource};
 use std::num::NonZeroU64;
 
 #[test]
@@ -384,6 +385,38 @@ fn unit_summaries_reject_invalid_limits_filters_and_cursors() {
         .is_err()
     );
     assert!(summarize(&mut harness, None, Some(MAX_SAFE_COUNT + 1), 10).is_err());
+}
+
+#[test]
+fn requeue_refuses_a_terminal_managed_queue_whose_pool_has_stopped() {
+    let mut harness = Harness::new(1);
+    let assignment = harness.claim("worker-a", 1).unwrap();
+    harness
+        .execute(fail(
+            &assignment,
+            "worker-a",
+            2,
+            WorkFailureCategory::ApplicationRejected,
+        ))
+        .unwrap();
+    assert_eq!(harness.queue_state(), QueueState::Failed);
+    // the same terminal queue, owned by a managed pool that drained when it failed
+    let mut queue = harness.queue();
+    queue.worker_source = QueueWorkerSource::Managed {
+        pool_id: ManagedPoolId::new(),
+        reuse: cloudlease_queue::ManagedReusePolicy::SingleLease,
+    };
+    harness.store.put_queue(&queue).unwrap();
+
+    let outcome = harness.execute(WorkAction::Requeue(RequeueWorkUnitsRequest {
+        queue_id: queue_id(),
+        mutation_id: mutation(3),
+        unit_ids: vec![unit_id(0)],
+    }));
+
+    assert!(matches!(outcome, Err(ServiceError::QueueClosed)));
+    assert_eq!(harness.unit_state(0), WorkUnitState::Failed);
+    assert_eq!(harness.queue_state(), QueueState::Failed);
 }
 
 #[test]
