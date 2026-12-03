@@ -147,9 +147,13 @@ export async function upstream(
 }
 
 const routeErrorSchema = z.object({ error: z.string(), message: z.string() }).strict();
+// the queue answers only at the version a queue was created with: 2 for legacy queues, 3 for
+// every queue created since
+const protocolVersionSchema = z.union([z.literal(2), z.literal(3)]);
+export type ProtocolVersion = z.infer<typeof protocolVersionSchema>;
 const protocolErrorSchema = z
   .object({
-    version: z.literal(1),
+    version: protocolVersionSchema,
     result: z.literal('error'),
     payload: z.object({ code: z.string(), message: z.string(), retryable: z.boolean() }).strict()
   })
@@ -161,7 +165,7 @@ export function protocolPayload<T>(
   payloadSchema: ZodType<T>
 ): T {
   const envelope = z
-    .object({ version: z.literal(1), result: z.string(), payload: z.unknown() })
+    .object({ version: protocolVersionSchema, result: z.string(), payload: z.unknown() })
     .strict()
     .safeParse(value);
   if (!envelope.success || envelope.data.result !== expectedResult) {
@@ -221,6 +225,36 @@ export function failure(error: unknown): Response {
   );
 }
 
-export function workBody(action: string, payload: Record<string, unknown>): string {
-  return JSON.stringify({ version: 1, action, payload });
+// a legacy queue's stored request omits `protocol`
+const queueDefinitionSchema = z.object({
+  request: z.object({
+    protocol: z.object({ version: protocolVersionSchema }).optional()
+  })
+});
+
+/** Reads the work protocol version the queue was created with from its definition */
+export async function protocolVersion(event: Event, queueId: string): Promise<ProtocolVersion> {
+  const result = await upstream(event, `/v1/queues/${encodeURIComponent(queueId)}/definition`);
+  const definition = queueDefinitionSchema.safeParse(result.value);
+  if (!definition.success) {
+    throw new UpstreamFailure(
+      502,
+      'invalid_response',
+      'The queue service returned a queue definition this dashboard cannot read.'
+    );
+  }
+  return definition.data.request.protocol?.version ?? 2;
+}
+
+/** Sends one work action to `/v1/work` at the queue's protocol version */
+export function work(
+  event: Event,
+  version: ProtocolVersion,
+  action: string,
+  payload: Record<string, unknown>
+): Promise<{ status: number; value: unknown }> {
+  return upstream(event, '/v1/work', {
+    method: 'POST',
+    body: JSON.stringify({ version, action, payload })
+  });
 }

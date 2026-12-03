@@ -1,5 +1,5 @@
 import { unitStateSchema, unitSummaryPageSchema } from '$lib/domain';
-import { failure, protocolPayload, response, upstream, workBody } from '$lib/server/queue-api';
+import { failure, protocolPayload, protocolVersion, response, work } from '$lib/server/queue-api';
 import { z } from 'zod';
 import type { RequestHandler } from './$types';
 
@@ -13,6 +13,7 @@ const querySchema = z
 
 export const GET: RequestHandler = async (event) => {
   try {
+    const version = await protocolVersion(event, event.params.queueId);
     const statesValue = event.url.searchParams.get('states');
     const afterValue = event.url.searchParams.get('after_ordinal');
     const query = querySchema.parse({
@@ -26,10 +27,7 @@ export const GET: RequestHandler = async (event) => {
     };
     if (query.states) payload.states = query.states;
     if (query.after_ordinal !== undefined) payload.after_ordinal = query.after_ordinal;
-    const result = await upstream(event, '/v1/work', {
-      method: 'POST',
-      body: workBody('unit_summaries', payload)
-    });
+    const result = await work(event, version, 'unit_summaries', payload);
     const page = protocolPayload(result.value, 'unit_summaries', unitSummaryPageSchema);
     return response(page, unitSummaryPageSchema);
   } catch (error) {
