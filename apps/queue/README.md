@@ -81,7 +81,8 @@ The adapter fences a launch once it may have submitted a create, so a launch who
 `ensure_worker` fails is never ensured again. The pool looks the launch up by name instead:
 a Sandbox it finds is kept, and once the adapter proves the launch absent, which it refuses
 for up to 15 minutes while the create could still land, the slot relaunches under a new
-worker identity and bootstrap token.
+worker identity and bootstrap token. A Sandbox that lands between the lookup and the proof
+makes the adapter refuse the proof as retryable, so the next pass finds and keeps it.
 
 ## Sweep and alerts
 

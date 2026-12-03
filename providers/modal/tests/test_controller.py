@@ -10,6 +10,7 @@ from cloudlease_modal_provider.controller import (
     ModalConstructors,
     ModalWorkerController,
     ProviderConflict,
+    StillActive,
     SubmissionUncertain,
 )
 from cloudlease_modal_provider.launch import ModalSecretApi, launch_bindings
@@ -301,7 +302,7 @@ def test_a_settled_create_does_not_delay_absence() -> None:
         "settled": True,
     }
 
-    with pytest.raises(ProviderConflict, match="still active"):
+    with pytest.raises(StillActive, match="still active"):
         subject.prove_absence(target_request(created["provider_resource_id"]))
     modal.by_id["sb-1"].return_code = 0
 
@@ -421,7 +422,7 @@ def test_absence_requires_both_exact_id_and_deterministic_name_to_be_absent() ->
     modal = FakeModal()
     modal.by_name = {("workers", NAME): Sandbox("sb-new")}
 
-    with pytest.raises(ProviderConflict, match="named"):
+    with pytest.raises(StillActive, match="named"):
         controller(modal).prove_absence(target_request("sb-old"))
 
 
@@ -429,7 +430,7 @@ def test_active_exact_sandbox_blocks_absence_proof() -> None:
     modal = FakeModal()
     modal.by_id = {"sb-old": Sandbox("sb-old")}
 
-    with pytest.raises(ProviderConflict, match="exact"):
+    with pytest.raises(StillActive, match="exact"):
         controller(modal).prove_absence(target_request("sb-old"))
 
 

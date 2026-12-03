@@ -52,6 +52,10 @@ class SubmissionUncertain(RuntimeError):
     """A create or recovery lookup has no safe final answer."""
 
 
+class StillActive(RuntimeError):
+    """A Sandbox the absence proof covers is still running, so the caller inspects again."""
+
+
 @dataclass(frozen=True, slots=True)
 class ModalConstructors:
     """Pinned Modal SDK calls used by one runtime mode."""
@@ -233,10 +237,12 @@ class ModalWorkerController:
                 pass
             else:
                 if exact.poll() is None:
-                    raise ProviderConflict("exact Modal Sandbox is still active")
+                    raise StillActive("exact Modal Sandbox is still active")
+        # a create that settled after the caller's inspection can surface here, and the
+        # caller must adopt or terminate it rather than give up on the slot
         named = self._lookup_named(profile.app_name, sandbox_name(launch_id))
         if named is not None and named.poll() is None:
-            raise ProviderConflict("named Modal Sandbox is still active")
+            raise StillActive("named Modal Sandbox is still active")
         observed_at = int(self._now().timestamp())
         evidence = {
             "launch_id": launch_id,

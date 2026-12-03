@@ -109,6 +109,26 @@ describe("managed Modal pools through the command-only adapter in miniflare", ()
     expect([...modal.sandboxes.values()].map((sandbox) => sandbox.launchId)).toEqual([launches[1]]);
   });
 
+  it("keeps a sandbox whose create lands between the lookup and the absence proof", async () => {
+    const profile = await modalProfile();
+    const queue = await createManagedQueue(profile, await putProfile(profile));
+    modal.ensureRefusals = [503];
+    const launchId = (await reconcileUntil(queue.poolId, (status) => status.workers[0]?.launch_id !== undefined))
+      .workers[0]?.launch_id;
+    modal.lateCreates.add(String(launchId));
+
+    const kept = await reconcileUntil(
+      queue.poolId,
+      (status) => stateOf(status) === "launching" && typeof status.workers[0]?.lifecycle.provider_resource_id === "string",
+    );
+    expect(kept.draining).toBe(false);
+    expect(kept.workers[0]?.launch_id).toBe(launchId);
+    expect(kept.workers[0]?.lifecycle.provider_resource_id).toBe(`sb-${launchId}`);
+    // the refused proof sends the slot back to a lookup, which finds the late sandbox
+    expect(modal.operations()).toEqual(["ensure_worker", "inspect_worker", "prove_absence", "inspect_worker"]);
+    expect([...modal.sandboxes.values()].map((sandbox) => sandbox.state)).toEqual(["active"]);
+  });
+
   it("finds and terminates a sandbox whose create was refused after Modal accepted it", async () => {
     const profile = await modalProfile();
     const queue = await createManagedQueue(profile, await putProfile(profile));

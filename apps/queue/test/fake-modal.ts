@@ -26,6 +26,9 @@ export class FakeModal {
   // statuses the next ensures answer with without creating, as when the create fails before
   // Modal accepts it and the adapter has fenced the launch
   ensureRefusals: number[] = [];
+  // launches whose refused create lands only once their absence proof is asked for, as when
+  // the create settles after the pool's inspection missed it
+  readonly lateCreates = new Set<string>();
 
   operations(): string[] {
     return this.calls.map((call) => call.operation);
@@ -87,9 +90,13 @@ export class FakeModal {
       }
       case "prove_absence": {
         const target = body.target as Target;
+        if (this.lateCreates.delete(target.launch_id)) {
+          const id = `sb-${target.launch_id}`;
+          this.sandboxes.set(id, { id, launchId: target.launch_id, state: "active" });
+        }
         const sandbox = this.find(target);
         if (sandbox !== undefined && sandbox.state !== "absent") {
-          return Response.json({ error: "still_present" }, { status: 409 });
+          return Response.json({ error: "still_present" }, { status: 503 });
         }
         return Response.json({
           proof: {
