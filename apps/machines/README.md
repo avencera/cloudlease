@@ -524,9 +524,10 @@ job may run it again, and runs as root before the client's files:
 
 - `"scratch": true` runs `cloudlease-scratch /scratch`
   (`crates/cloudlease-machines/boot/scratch.sh`): on AWS it stripes every local NVMe
-  instance-store disk into one RAID 0 array, formats it ext4 and mounts it at `/scratch`; on a
-  type without instance store, or another provider, `/scratch` is a directory on the root
-  disk. It is mode `1777` either way. Instance store survives a reboot, so a second run
+  instance-store disk into one RAID 0 array (installing `mdadm` first if the image lacks it,
+  with the same wait for apt's locks as the toolchain), formats it ext4 and mounts it at
+  `/scratch`, and stops the boot if it cannot list the disks. On a type without instance
+  store, or another provider, `/scratch` is a directory on the root disk. It is mode `1777` either way. Instance store survives a reboot, so a second run
   mounts the scratch the first made instead of formatting it again.
 - `"toolchain": "build-tools"` runs `cloudlease-toolchain build-tools`
   (`crates/cloudlease-machines/boot/toolchain.sh`), which installs `build-essential`,
