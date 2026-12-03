@@ -233,7 +233,7 @@ pub fn run(seed: u64, config: &Config) -> Result<Summary, Failure> {
     let result = driver.run_loop(START + ms(config.active) + ms(config.drain));
     let world = driver.sim.borrow();
     result
-        .and_then(|()| check::drained(&world))
+        .and_then(|()| check::drained(&world, driver.executor.acquiring()))
         .map_err(|message| Failure {
             seed,
             replay: config.replay_command(seed),
@@ -293,7 +293,8 @@ impl Driver {
                 let running: Vec<&str> = self.executor.running().collect();
                 if !running.is_empty() || world.ops_in_flight() > 0 {
                     // a sweep or alarm pass can be mid-flight at the deadline; it is
-                    // harmless as long as the drained checks hold
+                    // harmless as long as the drained checks hold, which fail on anything
+                    // that may still take a permit or create a resource
                     drop(world);
                     self.sim.borrow_mut().log(format!(
                         "deadline with tasks running: {}",
@@ -466,7 +467,7 @@ impl Driver {
         self.summary.machines += 1;
         let units = PermitUnits::new(u16::try_from(self.random(1, 2)).expect("one or two"))
             .expect("positive units");
-        self.executor.spawn(
+        self.executor.spawn_acquiring(
             format!("create {owner}/{generation}"),
             self.app(owner).create_machine(generation, units),
         );

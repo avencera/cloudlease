@@ -118,6 +118,23 @@ fn a_permit_returned_before_deletion_is_caught() {
 }
 
 #[test]
+fn a_drain_that_ends_mid_admission_fails() {
+    // seed 1's first machine is still creating its user data at 143 seconds, so a run that
+    // stops there must fail on the create in flight before anything else
+    let config = Config {
+        active: Duration::from_secs(143),
+        drain: Duration::ZERO,
+        ..Config::default()
+    };
+    let failure = run(1, &config).expect_err("a create is still in flight");
+    assert_eq!(
+        failure.message,
+        "still acquiring when the drain ended, so a permit or resource may follow: \
+         create run1/1, create UserData run1/1"
+    );
+}
+
+#[test]
 fn a_replay_restores_a_shortened_run() {
     // no drain leaves resources and permits behind, so the drained checks fail
     let config = Config {

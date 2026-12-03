@@ -54,7 +54,8 @@ pub struct Stats {
     pub sweep_deletes: u64,
     /// Suspect permits the sweep released
     pub sweep_released: u64,
-    /// Gate calls that acted but lost their answer
+    /// Gate acquires and releases that acted but lost their answer; a lost snapshot never
+    /// acted, so it is a failed call
     pub lost_gate_answers: u64,
     /// Owner objects reset mid-flight
     pub crashes: u64,
@@ -63,9 +64,19 @@ pub struct Stats {
 /// What a call does to the world when it completes, returning its typed result
 type Apply = Box<dyn FnOnce(&mut World) -> Box<dyn Any>>;
 
+/// Whether a call or task can still bring a permit or a resource into being
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Effect {
+    /// It may take a gate permit or create a cloud resource
+    Acquires,
+    /// It only reads, renews, releases or deletes
+    Other,
+}
+
 /// One call in flight, applied to the world when it completes
 struct Op {
     label: String,
+    effect: Effect,
     apply: Apply,
 }
 
@@ -133,6 +144,7 @@ impl World {
         &mut self,
         delay: u64,
         label: String,
+        effect: Effect,
         apply: impl FnOnce(&mut Self) -> T + 'static,
     ) -> u64 {
         let id = self.next_op;
@@ -141,6 +153,7 @@ impl World {
             (self.now + delay, id),
             Op {
                 label,
+                effect,
                 apply: Box::new(move |world| Box::new(apply(world))),
             },
         );
@@ -155,6 +168,15 @@ impl World {
 
     pub(crate) fn ops_in_flight(&self) -> usize {
         self.ops.len()
+    }
+
+    /// Returns the labels of calls in flight that may still take a permit or create a
+    /// resource, including those whose caller an object reset dropped
+    pub(crate) fn acquiring_ops(&self) -> impl Iterator<Item = &str> {
+        self.ops
+            .values()
+            .filter(|op| op.effect == Effect::Acquires)
+            .map(|op| op.label.as_str())
     }
 
     /// Completes the earliest call, which must be due at the current time
@@ -186,9 +208,29 @@ pub(crate) fn call<T: 'static>(
     label: String,
     apply: impl FnOnce(&mut World) -> T + 'static,
 ) -> Call<T> {
+    call_with(sim, delay, label, Effect::Other, apply)
+}
+
+/// Starts a call that may take a gate permit or create a cloud resource
+pub(crate) fn acquiring_call<T: 'static>(
+    sim: &Sim,
+    delay: u64,
+    label: String,
+    apply: impl FnOnce(&mut World) -> T + 'static,
+) -> Call<T> {
+    call_with(sim, delay, label, Effect::Acquires, apply)
+}
+
+fn call_with<T: 'static>(
+    sim: &Sim,
+    delay: u64,
+    label: String,
+    effect: Effect,
+    apply: impl FnOnce(&mut World) -> T + 'static,
+) -> Call<T> {
     let mut world = sim.borrow_mut();
     world.log(format!("send {label} (+{delay}ms)"));
-    let id = world.schedule(delay, label, apply);
+    let id = world.schedule(delay, label, effect, apply);
 
     Call {
         sim: Rc::clone(sim),

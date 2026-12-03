@@ -15,7 +15,6 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use cloudlease_core::{
-    holding::TAG_SEARCH_SETTLE,
     ids::{Generation, OwnerId, ResourceId},
     sweep::{Inventory, Observed, Unlisted},
     tags::{ManagedTags, OwnerTags, ResourceKind},
@@ -28,16 +27,18 @@ use cloudlease_provider::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::world::{Health, Sim, World, call, ms, secs};
+use crate::world::{Health, Sim, World, acquiring_call, call, ms, secs};
 
 /// The longest a create takes to act after it is sent, the provider client's request timeout
 pub(crate) const CREATE_TIMEOUT: u64 = secs(30);
 
 /// The longest a new resource stays out of tag searches and inventories
 ///
-/// Kept so a create's latest action plus this lag stays inside [`TAG_SEARCH_SETTLE`], the
-/// window cloudlease waits before it trusts an empty tag search.
-pub(crate) const MAX_LIST_LAG: u64 = ms(TAG_SEARCH_SETTLE) - CREATE_TIMEOUT - secs(5);
+/// A property of the providers modeled, set apart from
+/// [`TAG_SEARCH_SETTLE`](cloudlease_core::holding::TAG_SEARCH_SETTLE) so that a
+/// settle window too short to cover a create's latest action plus this lag can fail a run
+/// instead of shrinking the lag with it.
+pub(crate) const MAX_LIST_LAG: u64 = secs(85);
 
 /// The resource kinds of the simulated app, shaped like Latitude.sh's server and user data
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -211,7 +212,7 @@ impl CloudProvider for SimCloud {
         let delay = self.sim.borrow_mut().provider_latency();
         let label = format!("create {:?} {}/{}", spec.0, owner.owner, owner.generation);
 
-        call(&self.sim, delay, label, move |world| {
+        acquiring_call(&self.sim, delay, label, move |world| {
             // stock outages refuse a billed create before it acts, whatever the health
             if tags.kind.is_billed() && world.rng.chance(30) {
                 world.stats.out_of_stock += 1;

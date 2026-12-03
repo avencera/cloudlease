@@ -144,26 +144,28 @@ fn alarms(world: &World) -> Result<(), String> {
             if state.alarm_running {
                 continue;
             }
-            match holding.state() {
+            // the deadline comes from the stored lease or retry, not from Holding::wake, so a
+            // wrong wake fails here; a holding due while a pass was busy, or whose pass failed
+            // or was reset, is due again within the retry delay
+            let (what, due) = match holding.state() {
                 HoldingState::Leased { lease, .. } => {
-                    // a lease that expired while a pass was busy, or whose pass failed or was
-                    // reset, is due again within the retry delay
-                    let latest =
-                        lease.next_deadline().as_millis().max(now) + ms(FAILED_ALARM_RETRY);
-                    if state.alarm.is_none_or(|alarm| alarm > latest) {
-                        return Err(format!(
-                            "{owner}/{generation} expires at {} but the alarm is {}",
-                            elapsed(lease.next_deadline().as_millis()),
-                            alarm_text(state.alarm)
-                        ));
-                    }
+                    ("expires", lease.next_deadline().as_millis().max(now))
                 }
-                HoldingState::Releasing { .. } if state.alarm.is_none() => {
-                    return Err(format!(
-                        "{owner}/{generation} is releasing with no alarm set"
-                    ));
-                }
-                _ => {}
+                HoldingState::Releasing {
+                    retry: Some(retry), ..
+                } => ("retries its release", retry.at.as_millis().max(now)),
+                HoldingState::Releasing { retry: None, .. } => ("is releasing", now),
+                HoldingState::Released { .. } => continue,
+            };
+            if state
+                .alarm
+                .is_none_or(|alarm| alarm > due + ms(FAILED_ALARM_RETRY))
+            {
+                return Err(format!(
+                    "{owner}/{generation} {what} at {} but the alarm is {}",
+                    elapsed(due),
+                    alarm_text(state.alarm)
+                ));
             }
         }
         if state.alarm_running || state.alarm.is_some() {
@@ -206,9 +208,19 @@ pub(crate) fn expired_first(world: &World, owner: &OwnerId, started: u64) -> Res
     Ok(())
 }
 
-/// Checks a world after the drain: nothing left in the cloud, every holding released, and
-/// every permit back
-pub(crate) fn drained(world: &World) -> Result<(), String> {
+/// Checks a world after the drain: nothing in flight that may still take a permit or create
+/// a resource, nothing left in the cloud, every holding released, and every permit back
+pub(crate) fn drained<'a>(
+    world: &'a World,
+    acquiring_tasks: impl Iterator<Item = &'a str>,
+) -> Result<(), String> {
+    let acquiring: Vec<&str> = acquiring_tasks.chain(world.acquiring_ops()).collect();
+    if !acquiring.is_empty() {
+        return Err(format!(
+            "still acquiring when the drain ended, so a permit or resource may follow: {}",
+            acquiring.join(", ")
+        ));
+    }
     let live: Vec<String> = world
         .cloud
         .live(world.now)
