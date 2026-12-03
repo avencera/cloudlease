@@ -80,19 +80,30 @@ impl ManagedWorkerPoolDurableObject {
                 }
             }
             // a create whose answer was lost or refused may still have landed, so find it by
-            // name and terminate it before asking for an absence proof
+            // name before asking for an absence proof. A failed ensure is settled this way even
+            // while the pool runs: the adapter fences a launch whose create it may have
+            // submitted, so the same launch could never create again, and once this one is
+            // proven absent the slot relaunches under a new identity
             ManagedWorkerLifecycle::Launching {
                 provider_resource_id: None,
             }
             | ManagedWorkerLifecycle::Failed {
                 provider_resource_id: None,
                 ..
-            } if pool.draining => {
+            } if pool.draining
+                || matches!(row.worker.lifecycle, ManagedWorkerLifecycle::Failed { .. }) =>
+            {
                 let observation = self.inspect_modal(pool, row, None).await?;
                 match observation.provider_resource_id {
-                    Some(provider_resource_id) => {
+                    Some(provider_resource_id) if pool.draining => {
                         row.worker.lifecycle = ManagedWorkerLifecycle::Terminating {
                             provider_resource_id,
+                        };
+                    }
+                    // the create landed, under this launch's claims, so the slot keeps it
+                    Some(provider_resource_id) => {
+                        row.worker.lifecycle = ManagedWorkerLifecycle::Launching {
+                            provider_resource_id: Some(provider_resource_id),
                         };
                     }
                     None if observation.state == ProviderWorkerState::Absent => {
