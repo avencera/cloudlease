@@ -72,8 +72,10 @@ v2/v3 compatibility).
 | `CLOUDLEASE_MODAL_APP_NAME` | `cloudlease-managed-workers` |
 | `CLOUDLEASE_MODAL_ADAPTER_TOKEN_SECRET` | `cloudlease-modal-adapter-token` (Modal secret holding `CLOUDLEASE_MODAL_PROVIDER_TOKEN`) |
 
+The app object is `APP`, and `modal deploy -m` looks for one named `app`, so name it:
+
 ```sh
-uv run modal deploy -m cloudlease_modal_provider.deploy
+uv run modal deploy -m cloudlease_modal_provider.deploy::APP
 ```
 
 ## Development
