@@ -1,6 +1,6 @@
 [package]
 name = "cloudlease-cli"
-description = "The cloudlease operator command line for queues, workers, units, pools and profiles"
+description = "The cloudlease command line: operating queues, workers, units, pools and profiles, staging and pulling runs, scratch disks on machines and the guarded machines Worker deploy"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,14 +12,29 @@ name = "cloudlease"
 path = "src/main.rs"
 
 [dependencies]
+aws-config = { version = "1.13", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest", "credentials-process", "sso"] }
+aws-sdk-s3 = { version = "1.160", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest"] }
+aws-sdk-sts = { version = "1.128", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest"] }
+base64.workspace = true
+# streaming only: the mmap feature stays off so no hash ever maps a file
+blake3 = { version = "1.8", default-features = false, features = ["std", "rayon"] }
 clap.workspace = true
 cloudlease-queue.workspace = true
 directories.workspace = true
+jsonc-parser = "0.34"
+# only for O_NOFOLLOW, which std opens with through OpenOptionsExt::custom_flags
+libc = "0.2"
+# http/1.1 only (no http2 feature), so every byte range of a pull rides its own connection
 reqwest = { workspace = true, features = ["blocking"] }
+# rsa re-exports the sha2 0.11 it signs with; the Workers keep the workspace sha2 0.10
+rsa = { version = "0.10", features = ["pkcs1v15"] }
 serde.workspace = true
+# never preserve_order: features unify across the workspace and would reorder the Workers' JSON
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "time", "net"] }
 toml.workspace = true
 url.workspace = true
 uuid.workspace = true
@@ -28,7 +43,9 @@ uuid.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
+http-body-util = "0.1.5"
+hyper = { version = "1.12", features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
 
 [lints]
 workspace = true

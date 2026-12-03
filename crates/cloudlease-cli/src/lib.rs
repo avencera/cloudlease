@@ -1,13 +1,33 @@
-//! cloudlease's operator command line client.
+//! The `cloudlease` command line as a library
 //!
-//! The binary keeps transport and command policy in this crate. Requests use
-//! the typed core protocol. Result export also reads the raw response bytes so
-//! it can write each retained JSON value without changing its digest.
+//! It has two families of subcommands behind one binary:
+//!
+//! - the queue operator commands (`cleanup`, `queue`, `worker`, `unit`, `pool` and `profile`),
+//!   which talk to the queue service through a configured profile and exit with an
+//!   [`ExitClass`]. The binary keeps transport and command policy in this crate. Requests use
+//!   the typed core protocol. Result export also reads the raw response bytes so it can write
+//!   each retained JSON value without changing its digest
+//! - the operations commands (`stage`, `pull`, `scratch` and `deploy`) in [`ops`], which stage
+//!   and pull runs, mount machine scratch and deploy the machines Worker, and exit 0 or 1 as
+//!   the scripts they replaced did
 
 #![forbid(unsafe_code)]
 
+pub mod deploy;
+pub mod env;
+pub mod hash;
+pub mod ops;
+pub mod output;
+pub mod pull;
+pub mod runtime;
+pub mod scratch;
+pub mod stage;
+pub mod types;
+
 mod provider_cleanup;
 mod settings;
+
+use ops::OpsCommand;
 
 use provider_cleanup::run_cleanup;
 pub use provider_cleanup::{
@@ -27,7 +47,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use clap::{Args as ClapArgs, Parser, Subcommand, error::ErrorKind};
+use clap::{Args as ClapArgs, CommandFactory as _, Parser, Subcommand, error::ErrorKind};
 use cloudlease_queue::{
     CancelQueueRequest, MAX_WORKER_LOG_LINES, ManagedPoolId, MaximumActiveLeases, MutationId,
     QueueClaimControlRequest, QueueClaimMode, QueueControlsRequest, QueueDefinition, QueueRequest,
@@ -68,6 +88,9 @@ const MAX_QUEUE_CREATION_DOCUMENT_BYTES: u64 = 8 * 1024 * 1024;
 pub enum ExitClass {
     /// The operation completed successfully
     Success = 0,
+    /// An operations command (`stage`, `pull`, `scratch` or `deploy`) failed, a usage error
+    /// included, or `stage has` found its name not staged in full
+    Failure = 1,
     /// The command or local configuration is invalid
     Usage = 2,
     /// The server rejected the supplied operator credential
@@ -94,7 +117,11 @@ impl ExitClass {
 
 /// Top-level cloudlease CLI options.
 #[derive(Clone, Debug, Parser)]
-#[command(name = "cloudlease", version, about = "Operate cloudlease queues")]
+#[command(
+    name = "cloudlease",
+    version,
+    about = "Operate cloudlease queues, stage and pull runs, and deploy the machines Worker"
+)]
 pub struct CliArgs {
     /// TOML configuration file
     #[arg(long, global = true, value_name = "PATH")]
@@ -145,6 +172,9 @@ pub enum Command {
         #[command(subcommand)]
         command: ProfileCommand,
     },
+    /// Stage, pull, mount scratch or deploy, with their own exit codes
+    #[command(flatten)]
+    Ops(OpsCommand),
 }
 
 /// Arguments for a resumable provider cleanup campaign.
@@ -499,20 +529,38 @@ impl CliError {
 }
 
 /// Runs parsed CLI arguments and writes only sanitized output.
+///
+/// An operations command writes to the process's own stdout and stderr, as it may from several
+/// threads, so `stdout` and `stderr` carry only the queue operator commands' output
 pub fn run(args: CliArgs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> ExitClass {
-    let json_output = args.json;
-    if let Command::Cleanup(cleanup) = &args.command {
+    let CliArgs {
+        config,
+        profile,
+        json: json_output,
+        command,
+    } = args;
+    if let Command::Ops(command) = command {
+        let operator_flag = [
+            (config.is_some(), "--config"),
+            (profile.is_some(), "--profile"),
+            (json_output, "--json"),
+        ]
+        .into_iter()
+        .find_map(|(given, flag)| given.then_some(flag));
+        return ops::run(command, operator_flag, &env::Env::from_process());
+    }
+    if let Command::Cleanup(cleanup) = &command {
         return run_cleanup_command(cleanup, stdout, stderr, json_output);
     }
     let create_uses_admin_profile = matches!(
-        &args.command,
+        &command,
         Command::Queue {
             command: QueueCommand::Create(CreateQueueArgs { label: None, .. })
         }
     );
     let profile = match load_profile(
-        args.config.as_deref(),
-        args.profile.as_deref(),
+        config.as_deref(),
+        profile.as_deref(),
         create_uses_admin_profile,
     ) {
         Ok(profile) => profile,
@@ -530,12 +578,12 @@ pub fn run(args: CliArgs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> Exi
     };
     if let Command::Worker {
         command: WorkerCommand::Logs(logs),
-    } = &args.command
+    } = &command
         && logs.follow
     {
         return follow_worker_logs(&client, logs, stdout, stderr, json_output);
     }
-    match dispatch(&client, &args.command) {
+    match dispatch(&client, &command) {
         Ok(outcome) => {
             let verification_failed = outcome.verification_failed;
             if let Err(error) = write_output(stdout, json_output, &outcome.value, &client.token) {
@@ -628,12 +676,16 @@ fn run_cleanup_command(
 }
 
 /// Parses command-line arguments and runs the client.
+///
+/// A usage error exits [`ExitClass::Usage`], or [`ExitClass::Failure`] when it is in an
+/// operations command, whose every failure exits 1
 pub fn run_from<I, T>(arguments: I, stdout: &mut dyn Write, stderr: &mut dyn Write) -> ExitClass
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    let args = match CliArgs::try_parse_from(arguments) {
+    let arguments: Vec<OsString> = arguments.into_iter().map(Into::into).collect();
+    let args = match CliArgs::try_parse_from(&arguments) {
         Ok(args) => args,
         Err(error)
             if matches!(
@@ -646,10 +698,25 @@ where
         }
         Err(error) => {
             let _ = write!(stderr, "{error}");
-            return ExitClass::Usage;
+            return if names_ops_command(&arguments) {
+                ExitClass::Failure
+            } else {
+                ExitClass::Usage
+            };
         }
     };
     run(args, stdout, stderr)
+}
+
+// whether arguments that failed to parse still name an operations command, found by parsing
+// again with errors ignored so a bad argument inside it does not hide which one it is
+fn names_ops_command(arguments: &[OsString]) -> bool {
+    CliArgs::command()
+        .ignore_errors(true)
+        .try_get_matches_from(arguments)
+        .ok()
+        .and_then(|matches| matches.subcommand_name().map(OpsCommand::has_subcommand))
+        .unwrap_or(false)
 }
 
 struct Outcome {
@@ -660,6 +727,7 @@ struct Outcome {
 fn dispatch(client: &ApiClient, command: &Command) -> Result<Outcome, CliError> {
     match command {
         Command::Cleanup(_) => Err(CliError::internal("cleanup command was not dispatched")),
+        Command::Ops(_) => Err(CliError::internal("operations command was not dispatched")),
         Command::Queue { command } => dispatch_queue(client, command),
         Command::Worker { command } => dispatch_worker(client, command),
         Command::Unit { command } => dispatch_unit(client, command),
@@ -2987,6 +3055,64 @@ mod tests {
     }
 
     #[test]
+    fn usage_errors_exit_by_command_family() {
+        let cases: [(&[&str], ExitClass); 7] = [
+            (&["cloudlease"], ExitClass::Usage),
+            (&["cloudlease", "nope"], ExitClass::Usage),
+            (
+                &["cloudlease", "queue", "status", "--nope"],
+                ExitClass::Usage,
+            ),
+            (&["cloudlease", "stage"], ExitClass::Failure),
+            (
+                &["cloudlease", "deploy", "verify", "dir"],
+                ExitClass::Failure,
+            ),
+            (
+                &["cloudlease", "--json", "pull", "--nope"],
+                ExitClass::Failure,
+            ),
+            (&["cloudlease", "scratch", "a", "b"], ExitClass::Failure),
+        ];
+        for (arguments, expected) in cases {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let exit = run_from(arguments.iter().copied(), &mut stdout, &mut stderr);
+            assert_eq!(exit, expected, "{arguments:?}");
+            assert_eq!(
+                expected.code(),
+                if expected == ExitClass::Failure { 1 } else { 2 }
+            );
+            assert!(stdout.is_empty(), "{arguments:?}");
+            assert!(!stderr.is_empty(), "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn operations_commands_refuse_the_queue_flags() {
+        for flags in [
+            &["--json"][..],
+            &["--profile", "default"][..],
+            &["--config", "config.toml"][..],
+        ] {
+            let mut arguments = vec!["cloudlease"];
+            arguments.extend_from_slice(flags);
+            // a missing deploy directory would fail too, so the flag must be what is refused:
+            // the queue flags come first, before anything touches the disk
+            arguments.extend(["deploy", "check", "/nonexistent"]);
+            let args = CliArgs::try_parse_from(&arguments).expect("flags parse globally");
+            assert!(matches!(args.command, Command::Ops(_)), "{arguments:?}");
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                run(args, &mut stdout, &mut stderr),
+                ExitClass::Failure,
+                "{arguments:?}"
+            );
+        }
+    }
+
+    #[test]
     fn requested_command_surface_parses() {
         let queue = "00000000-0000-7000-8000-000000000000";
         let commands = [
@@ -3019,6 +3145,17 @@ mod tests {
             vec!["cloudeck", "pool", "cancel", queue, "--yes"],
             vec!["cloudeck", "profile", "list"],
             vec!["cloudeck", "profile", "show", "modal-cpu"],
+            vec!["cloudlease", "stage", "put", "out.bin", "runs/out.bin"],
+            vec!["cloudlease", "stage", "has", "runs/out.bin"],
+            vec!["cloudlease", "stage", "seal"],
+            vec!["cloudlease", "stage", "watch"],
+            vec!["cloudlease", "stage", "mint", "run-1", "-"],
+            vec!["cloudlease", "pull", "run-1", "out"],
+            vec!["cloudlease", "pull", "sign", "run-1"],
+            vec!["cloudlease", "scratch"],
+            vec!["cloudlease", "deploy", "check", "dir"],
+            vec!["cloudlease", "deploy", "deploy", "dir", "--message", "why"],
+            vec!["cloudlease", "deploy", "verify", "dir", "version"],
         ];
 
         for command in commands {
