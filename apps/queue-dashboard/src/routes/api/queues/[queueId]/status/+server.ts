@@ -4,22 +4,24 @@ import {
   queueControlsSchema,
   upstreamOperatorStatusSchema
 } from '$lib/domain';
-import { failure, protocolPayload, response, upstream, workBody } from '$lib/server/queue-api';
+import {
+  failure,
+  protocolPayload,
+  protocolVersion,
+  response,
+  upstream,
+  work
+} from '$lib/server/queue-api';
 import type { RequestHandler } from './$types';
 
 export const GET: RequestHandler = async (event) => {
   try {
+    const version = await protocolVersion(event, event.params.queueId);
     const queueId = encodeURIComponent(event.params.queueId);
     const [statusResult, controlsResult, claimControlResult] = await Promise.all([
       upstream(event, `/v1/status?queue_id=${queueId}`),
-      upstream(event, '/v1/work', {
-        method: 'POST',
-        body: workBody('queue_controls', { queue_id: event.params.queueId })
-      }),
-      upstream(event, '/v1/work', {
-        method: 'POST',
-        body: workBody('queue_claim_control', { queue_id: event.params.queueId })
-      })
+      work(event, version, 'queue_controls', { queue_id: event.params.queueId }),
+      work(event, version, 'queue_claim_control', { queue_id: event.params.queueId })
     ]);
     const status = upstreamOperatorStatusSchema.parse(statusResult.value);
     const controls = protocolPayload(controlsResult.value, 'queue_controls', queueControlsSchema);

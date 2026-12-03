@@ -1,5 +1,6 @@
 import { describe, expect, test, vi } from 'vitest';
-import { upstream } from './queue-api';
+import { z } from 'zod';
+import { protocolPayload, protocolVersion, upstream, work } from './queue-api';
 
 const token = 'o'.repeat(32);
 
@@ -86,5 +87,55 @@ describe('queue upstream transport', () => {
       '/v1/queues'
     );
     expect(publicFetch.mock.calls[0]![0].url).toBe('http://127.0.0.1:8787/v1/queues');
+  });
+});
+
+describe('work protocol version', () => {
+  function queueService(protocol: unknown) {
+    const requests: Request[] = [];
+    const fetch = vi.fn<(request: Request) => Promise<Response>>(async (request) => {
+      requests.push(request);
+      if (new URL(request.url).pathname.endsWith('/definition')) {
+        return Response.json({
+          request: protocol === undefined ? { queue_id: 'q' } : { queue_id: 'q', protocol },
+          request_digest: 'd'
+        });
+      }
+      const body = (await request.clone().json()) as { version: number };
+      return Response.json({
+        version: body.version,
+        result: 'queue_controls',
+        payload: { max_active_leases: 4 }
+      });
+    });
+    return { requests, event: { fetch, platform: platform({ CLOUDLEASE_QUEUE: { fetch } }) } };
+  }
+
+  test.each([
+    [{ version: 3, artifact_access: { mode: 'disabled' } }, 3],
+    [undefined, 2]
+  ])('sends work at the version the queue was created with', async (protocol, expected) => {
+    const { requests, event } = queueService(protocol);
+    const version = await protocolVersion(event as never, 'queue a/b');
+    expect(version).toBe(expected);
+    expect(new URL(requests[0]!.url).pathname).toBe('/v1/queues/queue%20a%2Fb/definition');
+
+    const result = await work(event as never, version, 'queue_controls', { queue_id: 'q' });
+    expect(await requests[1]!.json()).toEqual({
+      version: expected,
+      action: 'queue_controls',
+      payload: { queue_id: 'q' }
+    });
+    expect(
+      protocolPayload(result.value, 'queue_controls', z.object({ max_active_leases: z.number() }))
+    ).toEqual({ max_active_leases: 4 });
+  });
+
+  test('refuses a definition with an unknown protocol version', async () => {
+    const { event } = queueService({ version: 1 });
+    await expect(protocolVersion(event as never, 'q')).rejects.toMatchObject({
+      status: 502,
+      code: 'invalid_response'
+    });
   });
 });
