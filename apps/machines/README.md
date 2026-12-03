@@ -210,10 +210,14 @@ limit for an instant fleet and 300 for the other fleet types, so the Worker keep
 
 The committed config in `wrangler.jsonc` keeps its AWS classes in four class vars (see
 Configuration). `MACHINES_CLASSES_AWS` holds `aws-4c` through `aws-192c` (4, 8, 16, 32, 48,
-64 and 96 vCPUs, and 128 to 192), x86_64 or Graviton, with at least 2 GiB per vCPU, SSD
-instance store or none, and a 50 GiB gp3 root. `MACHINES_CLASSES_AWS_NVME` holds
+64 and 96 vCPUs, and 128 to 192), x86_64 or Graviton, with at least 2 GiB per vCPU, and SSD
+instance store or none. `MACHINES_CLASSES_AWS_NVME` holds
 `aws-8c-nvme` through `aws-192c-nvme` with at least 400, 800, 1,600, 2,400, 3,500 and 5,000
-GB of local NVMe SSD (the 64 vCPU class takes 48 to 64 vCPUs), and a 40 GiB root.
+GB of local NVMe SSD (the 64 vCPU class takes 48 to 64 vCPUs). Every committed AWS class has
+a 200 GiB gp3 root at its baseline, room for a Rust toolchain, the cargo registry and a
+target dir, for $0.03 an hour with the address, and may live 12 hours. A test keeps every
+root at 150 GiB or more, and checks that each x86 compute class of 16 to 96 vCPUs offers
+`c8a`, `c7a`, `c7i` and `m7a` pools, so one family short of Spot capacity never stalls it.
 `MACHINES_CLASSES_AWS_X86` and `MACHINES_CLASSES_AWS_X86_NVME` hold the same classes on
 x86_64 only, named with `-x86`, for jobs that run x86 binaries.
 `MACHINES_CLASSES_AWS_X86_NVME` also holds `aws-96c-nvme-100g-x86`, 96 vCPUs with at least
