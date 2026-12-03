@@ -168,9 +168,16 @@ migrating:
    external workers keep using the CloudDeck URL, queue IDs and credentials until then
 3. deploy `cloudlease-queue` and re-register worker profiles
 4. create each queue anew on `cloudlease-queue` (`POST /v1/queues` or
-   `/v1/managed-queues`), which gives it a new queue ID and worker credentials
+   `/v1/managed-queues`), which gives it a new queue ID and worker credentials. New queues
+   take work protocol v3 only, so callers, workers and worker images must speak v3 first;
+   a v2-only worker answers `unsupported_version` there
 5. point callers and the dashboard at the new Worker, and start external workers with the
    new URL, queue IDs and credentials; old ones are unknown there
+
+A v3 queue whose artifact access is not `disabled` needs an `ARTIFACT_ISSUER` service
+binding, which the committed `wrangler.jsonc` does not have: without it every artifact
+request answers `issuer_unavailable`, so create such queues only on a deployment that binds
+one.
 
 Running both Workers side by side is safe meanwhile: neither reads the other's state, and
 the cloudlease sweep deletes only Vast.ai instances labelled with its own
