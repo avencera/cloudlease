@@ -564,18 +564,20 @@ INSTALLER"#,
             std::fs::write(&path, format!("#!/bin/sh\n{log}\n{body}\n")).unwrap();
             Command::new("chmod").arg("+x").arg(&path).status().unwrap();
         };
-        let run = |helper: &str, argument: &str| {
-            Command::new("sh")
+        let run_on = |path: &str, helper: &str, argument: &str| {
+            Command::new("/bin/sh")
                 .arg("-c")
                 .arg(helper)
                 .arg("helper")
                 .arg(argument)
-                .env("PATH", format!("{}:/usr/bin:/bin", fakes.display()))
+                .env("PATH", path)
                 .env("CARGO_HOME", dir.join("cargo"))
                 .env("RUSTUP_HOME", dir.join("rustup"))
                 .output()
                 .unwrap()
         };
+        let system_path = format!("{}:/usr/bin:/bin", fakes.display());
+        let run = |helper: &str, argument: &str| run_on(&system_path, helper, argument);
 
         // rustup's installer never arrives
         fake("apt-get", "exit 0");
@@ -617,6 +619,71 @@ INSTALLER"#,
         let mkfs = log.find("mkfs.ext4 ").unwrap_or_else(|| panic!("{log}"));
         assert!(
             log[mkfs..].contains("/dev/nvme1n1\nmount -o noatime /dev/nvme1n1"),
+            "{log}"
+        );
+
+        // a failed disk listing stops the helper rather than settling for the root volume
+        fake("lsblk", "exit 1");
+        std::fs::remove_file(&calls).unwrap();
+        let output = run(SCRATCH_SCRIPT, &scratch.display().to_string());
+        assert!(!output.status.success());
+        let log = std::fs::read_to_string(&calls).unwrap();
+        assert!(!log.contains("mount "), "{log}");
+
+        // two disks without mdadm: apt's package lists are locked at first, so the update is
+        // retried, then mdadm is installed and stripes both disks
+        fake(
+            "lsblk",
+            "echo '/dev/nvme1n1 Amazon EC2 NVMe Instance Storage'\n\
+             echo '/dev/nvme2n1 Amazon EC2 NVMe Instance Storage'",
+        );
+        let locked = dir.join("locked-once");
+        let mdadm = fakes.join("mdadm");
+        fake(
+            "apt-get",
+            &format!(
+                "case \"$*\" in\n\
+                 *update) [ -e '{locked}' ] || {{ touch '{locked}'; exit 100; }} ;;\n\
+                 *'install -y mdadm') printf '#!/bin/sh\\necho \"mdadm $*\" >>%s\\n' \
+                 \"'{calls}'\" >'{mdadm}' && chmod +x '{mdadm}' ;;\n\
+                 *) exit 1 ;;\n\
+                 esac",
+                locked = locked.display(),
+                calls = calls.display(),
+                mdadm = mdadm.display(),
+            ),
+        );
+        fake("sleep", "exit 0");
+        // only the fakes and the plain tools the helper uses, so a host's own mdadm is never
+        // found and never touches a real disk
+        let tools = dir.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        for tool in ["awk", "grep", "mkdir", "chmod", "touch", "df", "tail", "tr"] {
+            let found = ["/usr/bin", "/bin"]
+                .iter()
+                .map(|bin| std::path::Path::new(bin).join(tool))
+                .find(|path| path.exists())
+                .unwrap_or_else(|| panic!("no {tool}"));
+            std::os::unix::fs::symlink(found, tools.join(tool)).unwrap();
+        }
+        std::fs::remove_file(&calls).unwrap();
+        let isolated = format!("{}:{}", fakes.display(), tools.display());
+        let output = run_on(&isolated, SCRATCH_SCRIPT, &scratch.display().to_string());
+        let log = std::fs::read_to_string(&calls).unwrap();
+        assert!(output.status.success(), "{log}");
+        assert_eq!(log.matches("update").count(), 2, "{log}");
+        assert!(
+            log.contains(
+                "mdadm --create /dev/md/scratch --run --level=0 --raid-devices=2 \
+                 /dev/nvme1n1 /dev/nvme2n1"
+            ),
+            "{log}"
+        );
+        assert!(
+            log.contains(&format!(
+                "mount -o noatime /dev/md/scratch {}",
+                scratch.display()
+            )),
             "{log}"
         );
         std::fs::remove_dir_all(&dir).unwrap();

@@ -17,8 +17,9 @@ if mountpoint -q "$mount_point"; then
 fi
 
 # EC2 reports instance-store disks with this model and EBS volumes as Amazon Elastic Block
-# Store, so the root volume is never picked up
-disks=$(lsblk -dnpo NAME,MODEL | awk '/Amazon EC2 NVMe Instance Storage/ { print $1 }')
+# Store, so the root volume is never picked up; lsblk runs alone so its failure stops us
+devices=$(lsblk -dnpo NAME,MODEL)
+disks=$(printf '%s\n' "$devices" | awk '/Amazon EC2 NVMe Instance Storage/ { print $1 }')
 count=$(printf '%s\n' "$disks" | grep -c . || true)
 
 mkdir -p "$mount_point"
@@ -41,8 +42,19 @@ if [ "$count" -eq 1 ]; then
 	device=$disks
 else
 	if ! command -v mdadm >/dev/null 2>&1; then
-		apt-get update -q
-		DEBIAN_FRONTEND=noninteractive apt-get install -y -q mdadm
+		export DEBIAN_FRONTEND=noninteractive
+		# apt's locks may be held at first boot, as in cloudlease-toolchain
+		apt="apt-get -q -o DPkg::Lock::Timeout=300 -o Acquire::Retries=3"
+		tries=0
+		until $apt update; do
+			tries=$((tries + 1))
+			if [ "$tries" -ge 30 ]; then
+				echo "scratch: apt-get update failed" >&2
+				exit 1
+			fi
+			sleep 10
+		done
+		$apt install -y mdadm
 	fi
 	device=/dev/md/scratch
 	# shellcheck disable=SC2086 # one word per disk
