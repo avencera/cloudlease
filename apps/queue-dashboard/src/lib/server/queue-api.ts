@@ -249,8 +249,8 @@ export async function protocolVersion(event: Event, queueId: string): Promise<Pr
 /**
  * Reads the queue's protocol version before a mutation
  *
- * A lookup that may succeed on retry answers with an unknown outcome, so the page keeps the
- * pending mutation id instead of replacing it
+ * Only a queue the service reports missing settles the mutation; any other lookup failure
+ * answers with an unknown outcome, so the page keeps the pending mutation id
  */
 export async function mutationProtocolVersion(
   event: Event,
@@ -261,10 +261,12 @@ export async function mutationProtocolVersion(
   } catch (error) {
     // an earlier send of this mutation may have landed with its answer lost, and only a
     // retry under the same id is safe until the mutation itself answers
-    if (error instanceof UpstreamFailure && error.retryable) {
-      throw new UpstreamFailure(error.status, error.code, error.message, true, true);
-    }
-    throw error;
+    if (error instanceof UpstreamFailure && error.status === 404) throw error;
+    const detail =
+      error instanceof UpstreamFailure
+        ? error
+        : new UpstreamFailure(500, 'internal', 'The dashboard could not complete the request.');
+    throw new UpstreamFailure(detail.status, detail.code, detail.message, true, true);
   }
 }
 
