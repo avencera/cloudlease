@@ -42,13 +42,5 @@ test-dashboard:
     pnpm --dir apps/queue-dashboard test:unit
     pnpm --dir apps/queue-dashboard build
 
-# stage and pull a run through fake S3 and CloudFront with the infra/aws-staging scripts
-test-staging:
-    infra/aws-staging/test.sh
-
-# check the machines deploy guard against a fake Wrangler
-test-deploy:
-    apps/machines/deploy-test.sh
-
 # everything CI runs
-check: fmt clippy test test-worker test-staging test-modal test-dashboard test-deploy
+check: fmt clippy test test-worker test-modal test-dashboard

@@ -50,8 +50,9 @@ The download lands in a private directory of its own, so nothing else on the mac
 swap the file between the check and the install.
 
 Keep the digest literal in the job or boot data rather than fetching `SHA256SUMS` alongside
-the binary, so a replaced release asset cannot swap what runs. `infra/aws-machines/README.md`
-("Large scratch") shows the same steps as boot commands.
+the binary, so a replaced release asset cannot swap what runs. A machine's boot mounts scratch
+with its own embedded helper before this binary is installed (`infra/aws-machines/README.md`,
+"Large scratch").
 
 ## Queue operator commands
 

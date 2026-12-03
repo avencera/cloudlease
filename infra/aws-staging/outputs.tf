@@ -1,5 +1,5 @@
 output "mint_env" {
-  description = "Environment mint.sh reads to make a run's staging credentials"
+  description = "Environment cloudlease stage mint reads to make a run's staging credentials"
   value = {
     STAGE_BUCKET       = aws_s3_bucket.staging.id
     STAGE_REGION       = var.aws_region
@@ -9,7 +9,7 @@ output "mint_env" {
 }
 
 output "pull_env" {
-  description = "Environment pull.sh reads, besides STAGE_PRIVATE_KEY, the signer's private key file"
+  description = "Environment cloudlease pull reads, besides STAGE_PRIVATE_KEY, the signer's private key file"
   value = {
     STAGE_DOMAIN      = aws_cloudfront_distribution.staging.domain_name
     STAGE_KEY_PAIR_ID = aws_cloudfront_public_key.signer.id

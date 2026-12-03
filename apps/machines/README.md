@@ -609,26 +609,27 @@ keeps it. Not yet run on a live machine.
 ## Deploy
 
 Deploy from a directory holding the Worker's `wrangler.jsonc` and `build/`, through
-`deploy.sh`:
+`cloudlease deploy` (`cargo install --locked --path crates/cloudlease-cli` installs it):
 
 ```sh
-apps/machines/deploy.sh check ~/p4d-deploy    # before editing secrets or rolling back there
-apps/machines/deploy.sh deploy ~/p4d-deploy --message "why"   # --message and --tag only
-apps/machines/deploy.sh verify ~/p4d-deploy <version-id>
+cloudlease deploy check ~/p4d-deploy    # before editing secrets or rolling back there
+cloudlease deploy deploy ~/p4d-deploy --message "why"   # --message and --tag only
+cloudlease deploy verify ~/p4d-deploy <version-id>
 ```
 
 Wrangler reads `wrangler.json` before `wrangler.jsonc` and follows a redirect in
 `.wrangler/deploy/config.json`, so a stray file silently replaces the config: on 2026-12-01
 `npx json5 -c wrangler.jsonc` wrote a `wrangler.json` beside it, and three deploys shipped a
-stale class list and `max_run_hours`. `deploy.sh` refuses a directory holding any of those
+stale class list and `max_run_hours`. `cloudlease deploy` refuses a directory holding any of those
 files, passes `wrangler.jsonc` with `--config`, then reads the new version back with
-`wrangler versions view --json` and fails, naming each var, unless the version serves exactly
-the file's vars and compatibility date. It passes Wrangler only `--message` and `--tag`, since
-other deploy flags (`--name`, `--env`, `--config`, `--var`, `--keep-vars`, a script path)
-change what is deployed or where; set those in the file instead. For the same reason it
-refuses to run while `CLOUDFLARE_ENV` or `WRANGLER_CI_OVERRIDE_NAME` is set, which Wrangler
-reads as `--env` and `--name`, in the shell or in a `.env` or `.env.local` in the directory it
-runs from, which Wrangler loads too. The file may use `//` and
+`wrangler versions view --json` and fails, naming each var, unless Wrangler answers with that
+version's ID and the version serves exactly the file's vars and compatibility date. It passes
+Wrangler only `--message` and `--tag`, since other deploy flags (`--name`, `--env`,
+`--config`, `--var`, `--keep-vars`, a script path) change what is deployed or where; set
+those in the file instead. For the same reason it refuses to run while `CLOUDFLARE_ENV` or
+`WRANGLER_CI_OVERRIDE_NAME` is set, which Wrangler reads as `--env` and `--name`, in the
+shell or in a `.env` or `.env.local` in the directory it runs from, which Wrangler loads too.
+The file may use `//` and
 `/* */` comments and trailing commas. `WRANGLER` overrides the command (`npx wrangler`).
 `wrangler deploy` sets every var the file names, so deploy from a file already holding the
 caps a run needs.
@@ -639,5 +640,5 @@ caps a run needs.
 DigitalOcean, phoenixNAP, Latitude.sh and EC2 APIs and a fake ntfy topic; each test's name
 says what it covers. `test/optional-providers.bare.test.ts` runs the same Worker without
 phoenixNAP, Latitude.sh or AWS credentials, and `test/broken-digitalocean.nodo.test.ts` runs it
-with AWS credentials and an empty DigitalOcean token. `deploy-test.sh` (`just test-deploy`)
-runs `deploy.sh` against a fake Wrangler.
+with AWS credentials and an empty DigitalOcean token. `crates/cloudlease-cli/tests/deploy.rs`
+(part of `just test`) runs `cloudlease deploy` against a fake Wrangler.

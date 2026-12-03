@@ -16,7 +16,7 @@ the free flat-rate plan caps transfer at 100 GB a month.
 
 It needs `infra/aws-machines` applied first, and changes nothing there: no IAM user, role,
 boundary or launch template, and the machines Worker's key gains nothing. Machines stage with
-temporary credentials that `mint.sh` makes for one run at a time.
+temporary credentials that `cloudlease stage mint` makes for one run at a time.
 
 ## What it creates
 
@@ -48,7 +48,7 @@ temporary credentials that `mint.sh` makes for one run at a time.
 | this distribution (`AWS:SourceArn`) | `GetObject` | objects under `staging/` |
 | anyone without TLS | nothing (explicit deny) | the bucket |
 
-Machines hold no standing AWS credentials. Before a run, `mint.sh` (on the Mac mini, as its
+Machines hold no standing AWS credentials. Before a run, `cloudlease stage mint` (on the Mac mini, as its
 default profile) calls `GetFederationToken` with a session policy that is the first two rows
 above, for 12 hours by default (at most 36). The credentials are the default profile's
 permissions cut down to that policy, and they reach the pool's machines in homebased's
@@ -71,17 +71,18 @@ already staged and carry on, and deletes so a restaged file can drop parts it no
 The lifecycle rule removes everything else.
 
 A machine of the run can still overwrite that run's objects, so nothing in the bucket is
-trusted on its own: `stage.sh seal` prints the BLAKE3 hash of the run's `BLAKE3SUMS`, the
-job reports it through its own channel (its homebased output, say), and `pull.sh` checks the
+trusted on its own: `cloudlease stage seal` prints the BLAKE3 hash of the run's `BLAKE3SUMS`,
+the job reports it through its own channel (its homebased output, say), and `cloudlease pull`
+checks the
 manifest against it when `STAGE_SUMS_BLAKE3` is set and every file against the manifest
 always.
 
 ## Limits
 
-- **Object size.** CloudFront caches GET responses up to 50 GB. `stage.sh put` splits a file
-  over 24 GiB into `<name>.part-0000`, `-0001`, … read straight from the file (no extra
-  disk), so no object comes near that and a failed pull resumes part by part; `pull.sh` joins
-  and checks them. Staging shards as they finish keeps every object small anyway.
+- **Object size.** CloudFront caches GET responses up to 50 GB. `cloudlease stage put`
+  splits a file over 24 GiB into `<name>.part-0000`, `-0001`, … read straight from the file
+  (no extra disk), so no object comes near that and a failed pull resumes part by part;
+  `cloudlease pull` joins and checks them. Staging shards as they finish keeps every object small anyway.
 - **Same region.** The bucket must be in the machines' region; a cross-region upload is paid
   transfer and would not pass through the gateway endpoint.
 - **1 TB a month.** Past it CloudFront bills about $0.085 per GB. The allowance is shared by
@@ -125,19 +126,23 @@ new public key is created and trusted before the old one is removed.
 
 ## Credentials for a run
 
-On the Mac mini, with the default profile and `mint_env`'s four variables exported:
+Install the CLI on the Mac mini from a checkout (`cargo install --locked --path
+crates/cloudlease-cli` puts `cloudlease` in `~/.cargo/bin`). Then, with the default profile and
+`mint_env`'s four variables exported:
 
 ```sh
-infra/aws-staging/mint.sh "$RUN" ~/.config/cloudlease/stage-"$RUN".env   # mode 600
+cloudlease stage mint "$RUN" ~/.config/cloudlease/stage-"$RUN".env   # mode 600
 ```
 
 or from `code`, so the credentials go straight into a file there:
 
 ```sh
-(umask 077; ssh main "cd ~/code/cloudlease && STAGE_BUCKET=… STAGE_REGION=us-east-1 \
-  STAGE_PREFIX=staging/ STAGE_VPC_ENDPOINT=vpce-… infra/aws-staging/mint.sh $RUN -" \
+(umask 077; ssh main "STAGE_BUCKET=… STAGE_REGION=us-east-1 STAGE_PREFIX=staging/ \
+  STAGE_VPC_ENDPOINT=vpce-… ~/.cargo/bin/cloudlease stage mint $RUN -" \
   >~/.config/cloudlease/stage-"$RUN".env)
 ```
+
+`STAGE_HOURS` sets how long the credentials last: 12 hours by default, 1 to 36.
 
 The file holds `STAGE_BUCKET`, `STAGE_REGION`, `STAGE_PREFIX`, `STAGE_RUN` and the temporary
 `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. Give it to the pool:
@@ -146,22 +151,13 @@ the run; the credentials expire on their own.
 
 ## Hashing with BLAKE3
 
-Every checksum is BLAKE3, computed by `b3sum`: object metadata, the `BLAKE3SUMS` manifest,
-`ASSEMBLE` and the hash `seal` prints. On the machine, `stage.sh` lets `b3sum` map a file on
-disk and hash it on every core, so a pack of hundreds of GB hashes at about disk speed rather
-than on the one core `sha256sum` uses. Only a split file's parts, streamed from their offsets,
-hash on one core. `pull.sh` always streams (`b3sum --no-mmap`, one core per hash): it runs
-`STAGE_JOBS` hashes at once on a shared host, and mapping several 24 GiB parts together once
-pushed a 59 GiB host into swap. One core per hash still outruns the download.
-
-`stage.sh put` and `seal` and `pull.sh` need it; `stage.sh has`, `stage.sh watch` and
-`pull.sh sign` do not. Without it they stop before touching the bucket and say how to get it.
-Ubuntu 22.04 and later package it in universe, which Canonical's EC2 images enable:
-
-```sh
-sudo apt-get install -y b3sum   # Ubuntu 22.04 or later
-cargo install b3sum --locked    # anywhere with a Rust toolchain
-```
+Every checksum is BLAKE3, computed inside `cloudlease`: object metadata, the `BLAKE3SUMS`
+manifest, `ASSEMBLE` and the hash `seal` prints. No hash ever maps a file; every one streams
+through a fixed buffer. On the machine, `stage put` hashes each 16 MiB buffer on every core,
+so a pack of hundreds of GB hashes at about disk speed rather than on the one core `sha256sum`
+uses. `pull` hashes on one core per object: it runs `STAGE_JOBS` hashes at once on a shared
+host, and mapping several 24 GiB parts together once pushed a 59 GiB host into swap. One
+core per hash still outruns the download.
 
 The formats, for any other client that stages or pulls a run (`spark-fetch pull-stage` reads
 the same ones):
@@ -177,40 +173,40 @@ the same ones):
 
 ## Staging from a machine
 
-`stage.sh` needs AWS CLI v2, which Canonical's Ubuntu images do not include
-(`snap install aws-cli --classic` installs it), and `b3sum` (above). Ship `stage.sh` with the job and run a loop
-like this, with the env file's variables in the environment:
+`cloudlease` needs nothing else on the machine: it talks to S3 and the instance metadata
+itself. Install a pinned release with its sha256 checked, as the [CLI's
+README](../../crates/cloudlease-cli/README.md#on-a-machine) shows, and run a loop like this,
+with the env file's variables in the environment:
 
 ```sh
 #!/usr/bin/env bash
 set -euo pipefail   # any failed build or upload stops the job before rm or seal
 
-stage.sh watch /run/cloudlease-interrupted &   # flags EC2's two-minute Spot notice
+cloudlease stage watch /run/cloudlease-interrupted &   # flags EC2's two-minute Spot notice
 for shard in $(shards_to_build); do
-  stage.sh has "$shard" && continue            # staged before an interruption
+  cloudlease stage has "$shard" && continue            # staged before an interruption
   if [[ -e /run/cloudlease-interrupted ]]; then
     echo "Spot notice: waiting for EC2 to take the machine" >&2
-    sleep infinity                             # an exit is final: homebased reruns only
-  fi                                           # a job whose machine was lost
+    sleep infinity                                     # an exit is final: homebased reruns
+  fi                                                   # only a job whose machine was lost
   build "$shard" >"/scratch/out/$shard"
-  stage.sh put "/scratch/out/$shard" "$shard"
-  rm "/scratch/out/$shard"                     # only once its upload succeeded
+  cloudlease stage put "/scratch/out/$shard" "$shard"
+  rm "/scratch/out/$shard"                             # only once its upload succeeded
 done
-for shard in $(shards_to_build); do stage.sh has "$shard"; done   # every shard, or fail
-stage.sh seal                                  # prints the BLAKE3 hash to report
+for shard in $(shards_to_build); do cloudlease stage has "$shard"; done   # every shard, or fail
+cloudlease stage seal                                  # prints the BLAKE3 hash to report
 ```
 
 - `put` uploads a finished file (multipart, 32 parts in parallel; `STAGE_CONCURRENCY` changes
   it) with its BLAKE3 hash in the object's metadata, and skips one already staged unchanged, so a
-  replacement machine can rerun the same loop. A symlink stages its target. A file over 24 GiB goes up as parts, each
-  read with `dd` by exact byte range. A restaged file first drops the parts (or the whole
+  replacement machine can rerun the same loop. A symlink stages its target. A file over 24 GiB
+  goes up as parts, each read from the file by exact byte range. A restaged file first drops the parts (or the whole
   object) it no longer has, so a machine stopped partway never leaves a name that `has`
   accepts and `seal` rejects.
 - `has` answers whether a name is staged in full: the object, or every part of one file.
 - `seal` lists the run, checks every split file's parts are all there and from one file,
-  refuses a name that is also another's directory (`x` beside `x/y`, which `pull.sh` could
-  never land), writes `BLAKE3SUMS` (and `ASSEMBLE` for split files) last, and prints the manifest's
-  BLAKE3 hash. Seal only once every shard is staged; `pull.sh` takes a run without
+  writes `BLAKE3SUMS` (and `ASSEMBLE` for split files) last, and prints the manifest's
+  BLAKE3 hash. Seal only once every shard is staged; `pull` takes a run without
   `BLAKE3SUMS` as not finished.
 - `watch` polls the instance metadata (IMDSv2) for `spot/instance-action` every 5 seconds and
   creates its flag file once EC2 posts the notice. In the two minutes left, let the upload in
@@ -219,8 +215,9 @@ stage.sh seal                                  # prints the BLAKE3 hash to repor
   exits, even with an error, as finished. The replacement skips every shard already staged.
 
 Names are `/`-separated segments of letters, digits, `.`, `_` and `-`; `BLAKE3SUMS`, `ASSEMBLE`,
-names ending in `.part-NNNN`, and `.pull` and names under it (where `pull.sh` keeps its
-state) are reserved. A run's objects live under
+names ending in `.part-NNNN` and names under `.pull` in any case (where `pull` keeps partial
+downloads) are reserved. `seal` refuses a run where a name is also another's directory or two
+names differ only in case, since `pull` could not land both. A run's objects live under
 `staging/<run>/<name>`.
 
 ## Pulling to `code`
@@ -228,36 +225,41 @@ state) are reserved. A run's objects live under
 ```sh
 export STAGE_DOMAIN=d111111abcdef8.cloudfront.net STAGE_KEY_PAIR_ID=K2JCJMDEHXQW5F
 export STAGE_PRIVATE_KEY=~/.config/cloudlease/staging-signer.key
-export STAGE_SUMS_BLAKE3=<what stage.sh seal printed>
+export STAGE_SUMS_BLAKE3=<what stage seal printed>
 
-infra/aws-staging/pull.sh "$RUN" /data/pmc-pack
+cloudlease pull "$RUN" /data/pmc-pack
 ```
 
 It signs one custom policy covering `https://<domain>/staging/<run>/*` for 6 hours
 (`STAGE_URL_HOURS`) with SHA-256 (CloudFront's signature algorithm), fetches `BLAKE3SUMS`, refuses names that would leave the
-output directory or nest inside one another, downloads 8 objects at a time (`STAGE_JOBS`)
+output directory, nest inside one another or differ only in case, and caps each manifest at
+64 MiB and 500,000 lines. It downloads 8 objects at a time (`STAGE_JOBS`)
 into `<out-dir>/.pull`, resuming partial ones, moves each into place only once its BLAKE3
-hash matches, then joins split files and checks them whole. It needs `b3sum` (above) as well
-as `curl` and `openssl`. It follows no symlink inside the
+hash matches, then joins split files and checks them whole. It follows no symlink inside the
 output directory. A rerun checks every file already in the output against the manifest and
 replaces any that does not match once its new copy checks out, so a failed or interrupted
-pull is finished by running it again.
+pull is finished by running it again. One pull at a time holds `<out-dir>/.pull/.lock`;
+another pull into the same directory fails at once.
 
-Each object, including each 24 GiB part of a split file, downloads as one `curl` stream, so a
-few large parts bound the pull's speed: the 155 GiB pmc-9m release (2026-12-01) took 49m42s,
-about 90 MB/s with 16 jobs.
+CloudFront caps what one connection carries, so each object larger than one range downloads
+as `STAGE_RANGE_JOBS` (4) byte ranges of `STAGE_RANGE_BYTES` (67108864, 64 MiB) at once, each
+on its own connection and written at its offset; `STAGE_RANGE_BYTES` is at least 1024, and an
+object is cut into at most 65,536 ranges, wider ones if need be. A sidecar in `.pull` records
+the finished ranges with the run, name and hash they belong to, so a rerun fetches only the
+rest. `STAGE_RANGE_JOBS=1` downloads each object as one stream, starting over any object a
+ranged pull left half done. An object the origin stops serving in ranges, or serves at another
+size, starts over once from the beginning.
 
-`pull.sh sign <run>` prints the signed query string alone, to append to
+`cloudlease pull sign <run>` prints the signed query string alone, to append to
 `https://<domain>/staging/<run>/<name>?` for `curl` or a browser.
 
 ## Tests
 
-`infra/aws-staging/test.sh` (`just test-staging`) mints a run's credentials against a fake STS
-and checks their session policy, stages the run with `stage.sh` into a fake S3, pulls it with
-`pull.sh` from a local HTTP server, and checks the round trip, the BLAKE3 metadata, manifest
-and `ASSEMBLE`, the split and join, restaging, reruns over damaged files, refusal of tampered
-objects, a wrong manifest, a wrongly joined file, a symlinked file, colliding names and an unsealed run, that
-the scripts refuse to hash without `b3sum`, and that the URL signature verifies with the public
-key. It runs with SIGPIPE at its default, so a range read that closes its pipe early fails
-as it would on a machine. It needs `b3sum` and touches no AWS account. What only
-a live apply can confirm is listed under the deploy runbook's staging test.
+`crates/cloudlease-cli/tests/staging.rs` (part of `just test`) mints a run's credentials
+against a fake STS and checks their session policy, stages the run into a fake S3, pulls it
+from a local HTTP server, and checks the round trip, the BLAKE3 metadata, manifest and
+`ASSEMBLE`, the split and join, restaging, ranged and resumed downloads, reruns over damaged
+files, refusal of tampered objects, a wrong manifest, a wrongly joined file, a symlinked file,
+colliding names and an unsealed run, and that the URL signature verifies with the public key.
+It touches no AWS account. What only a live apply can confirm is listed under the deploy
+runbook's staging test.

@@ -192,6 +192,12 @@ without instance store it makes `/scratch` a directory on the root volume instea
 installs it as `/usr/local/sbin/cloudlease-scratch` and runs it before the client's files and
 commands, so a client no longer ships the script itself.
 
+`cloudlease scratch [<mount>]` does the same from a job on a machine that already has the
+`cloudlease` binary, such as one whose boot did not ask for scratch. A job installs that
+binary from a pinned release, checking its sha256 before anything runs it
+(`crates/cloudlease-cli/README.md`, "On a machine"), and uses it for `cloudlease stage` too
+(`infra/aws-staging/README.md`).
+
 The largest types need the Spot vCPU quota for them: one `c8a.48xlarge` is 192 vCPUs and one
 `c6id.32xlarge` is 128, against a quota of 256 in us-east-1 on 2026-11-24: two 128 vCPU
 machines just fit, but two 192 vCPU machines, or one of each, do not.

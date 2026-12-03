@@ -71,11 +71,11 @@ resource "aws_s3_bucket_lifecycle_configuration" "staging" {
 }
 
 # Routes the machines' S3 traffic over the VPC instead of their public addresses, and is what
-# mint.sh's session policies name: a run's credentials work only on requests through it, so
-# from an instance in the machines VPC. EC2 to same-region S3 is free either way. The endpoint
-# policy stays AWS's default full access, since a machine already reaches every bucket over
-# its internet route and a narrower one would only break reads such as the us-east-1
-# open-data buckets
+# cloudlease stage mint's session policies name: a run's credentials work only on requests
+# through it, so from an instance in the machines VPC. EC2 to same-region S3 is free either
+# way. The endpoint policy stays AWS's default full access, since a machine already reaches
+# every bucket over its internet route and a narrower one would only break reads such as the
+# us-east-1 open-data buckets
 resource "aws_vpc_endpoint" "s3" {
   vpc_id            = var.vpc_id
   service_name      = "com.amazonaws.${var.aws_region}.s3"
@@ -85,9 +85,9 @@ resource "aws_vpc_endpoint" "s3" {
   tags = merge(local.common_tags, { Name = "cloudlease-staging-s3" })
 }
 
-# Machines stage with temporary credentials mint.sh makes per run, whose session policy holds
-# their scope (one run's prefix, through the endpoint above only), so this policy grants
-# nothing to them and nothing to any other principal but the distribution
+# Machines stage with temporary credentials cloudlease stage mint makes per run, whose session
+# policy holds their scope (one run's prefix, through the endpoint above only), so this policy
+# grants nothing to them and nothing to any other principal but the distribution
 data "aws_iam_policy_document" "staging" {
   statement {
     sid       = "DistributionReadsStaging"

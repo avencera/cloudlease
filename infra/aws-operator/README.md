@@ -43,8 +43,8 @@ same-account resource policy (an S3 bucket policy, say) that names the user woul
 past a boundary's implicit deny.
 
 `infra/aws-staging` needs no change here: machines stage outputs with temporary credentials
-that its `mint.sh` makes per run from the operator's own profile, limited to one run's prefix
-and to the machines VPC's S3 endpoint, so neither the machines user nor any role gains S3, and
+that `cloudlease stage mint` makes per run from the operator's own profile, limited to one
+run's prefix and to the machines VPC's S3 endpoint, so neither the machines user nor any role gains S3, and
 nothing needs `iam:PassRole`.
 
 KMS is allowed only through EC2 (`kms:ViaService` of `ec2.<region>.amazonaws.com`), on this
