@@ -49,6 +49,24 @@ describe('requeue route', () => {
     expect(retry).toHaveBeenCalledTimes(1);
   });
 
+  test('keeps the outcome unknown when the definition body breaks after its headers', async () => {
+    const fetch = vi.fn<(request: Request) => Promise<Response>>(
+      async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.error(new TypeError('connection reset'));
+            }
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+    );
+    const broken = await requeue(fetch);
+    expect(broken.status).toBe(502);
+    expect(await broken.json()).toMatchObject({ retryable: true, outcome_unknown: true });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   test('settles the mutation when the queue does not exist', async () => {
     const fetch = vi.fn<(request: Request) => Promise<Response>>(async () =>
       Response.json({ error: 'not_found', message: 'queue not found' }, { status: 404 })
