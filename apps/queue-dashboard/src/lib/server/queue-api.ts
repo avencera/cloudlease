@@ -246,6 +246,28 @@ export async function protocolVersion(event: Event, queueId: string): Promise<Pr
   return definition.data.request.protocol?.version ?? 2;
 }
 
+/**
+ * Reads the queue's protocol version before a mutation
+ *
+ * A lookup that may succeed on retry answers with an unknown outcome, so the page keeps the
+ * pending mutation id instead of replacing it
+ */
+export async function mutationProtocolVersion(
+  event: Event,
+  queueId: string
+): Promise<ProtocolVersion> {
+  try {
+    return await protocolVersion(event, queueId);
+  } catch (error) {
+    // an earlier send of this mutation may have landed with its answer lost, and only a
+    // retry under the same id is safe until the mutation itself answers
+    if (error instanceof UpstreamFailure && error.retryable) {
+      throw new UpstreamFailure(error.status, error.code, error.message, true, true);
+    }
+    throw error;
+  }
+}
+
 /** Sends one work action to `/v1/work` at the queue's protocol version */
 export function work(
   event: Event,
