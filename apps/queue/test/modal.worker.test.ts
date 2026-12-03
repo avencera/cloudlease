@@ -88,6 +88,27 @@ describe("managed Modal pools through the command-only adapter in miniflare", ()
     expect([...modal.sandboxes.values()].map((sandbox) => sandbox.state)).toEqual(["absent"]);
   });
 
+  it("relaunches under a new launch a slot whose create failed before Modal accepted it", async () => {
+    const profile = await modalProfile();
+    const queue = await createManagedQueue(profile, await putProfile(profile));
+    modal.ensureRefusals = [503];
+
+    const relaunched = await reconcileUntil(
+      queue.poolId,
+      (status) => stateOf(status) === "launching" && typeof status.workers[0]?.lifecycle.provider_resource_id === "string",
+    );
+    expect(relaunched.draining).toBe(false);
+    const launches = modal.calls
+      .filter((call) => call.operation === "ensure_worker")
+      .map((call) => (call.body.bootstrap_claims as { launch_id: string }).launch_id);
+    expect(launches).toHaveLength(2);
+    expect(launches[1]).not.toBe(launches[0]);
+    // the fenced launch was looked up by name and proven absent rather than ensured again
+    expect(modal.operations().slice(0, 4)).toEqual(["ensure_worker", "inspect_worker", "prove_absence", "ensure_worker"]);
+    expect(modal.calls[2]?.body.target).toMatchObject({ launch_id: launches[0], provider_resource_id: null });
+    expect([...modal.sandboxes.values()].map((sandbox) => sandbox.launchId)).toEqual([launches[1]]);
+  });
+
   it("finds and terminates a sandbox whose create was refused after Modal accepted it", async () => {
     const profile = await modalProfile();
     const queue = await createManagedQueue(profile, await putProfile(profile));

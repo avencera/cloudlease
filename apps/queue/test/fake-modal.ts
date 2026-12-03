@@ -23,6 +23,9 @@ export class FakeModal {
   // statuses the next ensures answer with after creating their sandbox anyway, as when the
   // answer is lost or the adapter refuses after Modal accepted the create
   ensureFailures: number[] = [];
+  // statuses the next ensures answer with without creating, as when the create fails before
+  // Modal accepts it and the adapter has fenced the launch
+  ensureRefusals: number[] = [];
 
   operations(): string[] {
     return this.calls.map((call) => call.operation);
@@ -52,6 +55,10 @@ export class FakeModal {
     switch (operation) {
       case "ensure_worker": {
         const claims = body.bootstrap_claims as { launch_id: string };
+        const refusal = this.ensureRefusals.shift();
+        if (refusal !== undefined) {
+          return Response.json({ error: "uncertain" }, { status: refusal });
+        }
         const existing = [...this.sandboxes.values()].find((sandbox) => sandbox.launchId === claims.launch_id);
         const sandbox = existing ?? { id: `sb-${claims.launch_id}`, launchId: claims.launch_id, state: "active" };
         this.sandboxes.set(sandbox.id, sandbox);
