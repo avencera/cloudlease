@@ -342,10 +342,51 @@ pub struct BootFile {
     pub content: String,
 }
 
+/// The toolchain `prepare` installs before the client's files and commands
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Toolchain {
+    /// Ubuntu's `build-essential`, `pkg-config`, `clang`, `lld`, `cmake`, `git`, `curl`,
+    /// `libssl-dev` and `unzip`
+    BuildTools,
+    /// The build tools, and stable Rust's minimal profile through rustup for root, linked into
+    /// `/usr/local/bin`
+    Rust,
+}
+
+/// What cloudlease prepares on a trusted machine before the client's files and commands
+///
+/// Each step is a helper cloudlease ships and tests, so every client gets the same machine
+/// without copying the scripts into its own boot data. A failed step stops the boot, so a
+/// machine never joins half prepared; its lease then ends at the boot grace.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Prepare {
+    /// Mount build scratch at `/scratch`: every local NVMe instance-store disk of an AWS type
+    /// striped into one ext4 array, or a directory on the root volume elsewhere
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scratch: bool,
+    /// Install a build toolchain
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolchain: Option<Toolchain>,
+}
+
+impl Prepare {
+    /// Reports whether nothing is prepared
+    #[must_use]
+    pub const fn is_nothing(&self) -> bool {
+        !self.scratch && self.toolchain.is_none()
+    }
+}
+
 /// Files to write and commands to run on a trusted machine, as a client sent them
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BootPayload {
+    /// What cloudlease prepares first; left out of stored records when empty, so a Worker
+    /// rolled back to a build without it still reads them
+    #[serde(default, skip_serializing_if = "Prepare::is_nothing")]
+    pub prepare: Prepare,
     /// Files to write, in order
     pub files: Vec<BootFile>,
     /// Commands to run in order as root, each an argv
@@ -724,14 +765,15 @@ fn plain_field(name: &str, value: String) -> ProviderResult<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BootFile, BootPayload, BootstrapEnv, ImageLogin, ImageRef, TrustedBoot, TrustedBootError,
-        UntrustedBoot,
+        BootFile, BootPayload, BootstrapEnv, ImageLogin, ImageRef, Prepare, TrustedBoot,
+        TrustedBootError, UntrustedBoot,
     };
 
     const DIGEST: &str = "c64c1ba0d6d3e1ee1d5b4bf4f2a0b0b5a5d3c5e43c1e6b0f2b3d5b6a7c8d3b5e";
 
     fn payload() -> BootPayload {
         BootPayload {
+            prepare: Prepare::default(),
             files: vec![BootFile {
                 path: "/etc/homebased/config.toml".to_owned(),
                 mode: "0600".to_owned(),

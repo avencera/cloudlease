@@ -11,7 +11,10 @@
 //! 2. on AWS, writes `/etc/cloudlease/machine.json` (mode 0644): the instance type, zone and
 //!    architecture EC2 chose from the class's pools, read from the instance metadata service,
 //!    so the client's jobs can record what they ran on
-//! 3. writes each client file, then runs each client command, stopping at the first failure
+//! 3. when the client asks for `prepare`, installs and runs cloudlease's own helpers: the
+//!    scratch mount at [`SCRATCH_DIR`] and the build toolchain, so a pool's jobs need not
+//!    install them each time
+//! 4. writes each client file, then runs each client command, stopping at the first failure
 //!
 //! Everything goes to `/var/log/cloudlease-boot.log`. File contents travel base64-encoded and
 //! every path and argument is single-quoted, so nothing the client sends is parsed by the
@@ -23,7 +26,9 @@ use std::fmt::Write as _;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cloudlease_core::time::UnixMillis;
 use cloudlease_provider::digitalocean::BootScript;
-pub use cloudlease_provider::trust::{BootFile, BootPayload, TrustedBoot, TrustedBootError};
+pub use cloudlease_provider::trust::{
+    BootFile, BootPayload, Prepare, Toolchain, TrustedBoot, TrustedBootError,
+};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -37,6 +42,21 @@ pub const MACHINE_FILE: &str = "/etc/cloudlease/machine.json";
 
 /// Where the boot script logs
 pub const BOOT_LOG: &str = "/var/log/cloudlease-boot.log";
+
+/// Where `prepare.scratch` mounts build scratch
+pub const SCRATCH_DIR: &str = "/scratch";
+
+/// Where `prepare.scratch` installs its helper, which a job may run again
+pub const SCRATCH_HELPER: &str = "/usr/local/sbin/cloudlease-scratch";
+
+/// Where `prepare.toolchain` installs its helper
+pub const TOOLCHAIN_HELPER: &str = "/usr/local/sbin/cloudlease-toolchain";
+
+const SCRATCH_SCRIPT: &str = include_str!("../boot/scratch.sh");
+const TOOLCHAIN_SCRIPT: &str = include_str!("../boot/toolchain.sh");
+
+// ends each helper's quoted heredoc, so the shell copies the helper byte for byte
+const HELPER_END: &str = "CLOUDLEASE_HELPER_END";
 
 /// Why rendered user data was refused
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
@@ -123,6 +143,8 @@ pub fn render_user_data(
         MachineReport::Aws => script.push_str(AWS_MACHINE_REPORT),
     }
 
+    render_prepare(&mut script, boot.payload().prepare);
+
     for file in &boot.payload().files {
         let _ = writeln!(
             script,
@@ -144,6 +166,58 @@ pub fn render_user_data(
     script.push_str("echo 'cloudlease boot: done'\n");
 
     BootScript::parse(script).map_err(|_| BootError::UserDataTooLarge)
+}
+
+// the time of day in the boot log, so a smoke test can read how much of the boot grace each
+// step took
+const STAMP: &str = "$(date -u +%H:%M:%S)";
+
+// the argument the toolchain helper takes
+const fn toolchain_argument(toolchain: Toolchain) -> &'static str {
+    match toolchain {
+        Toolchain::BuildTools => "build-tools",
+        Toolchain::Rust => "rust",
+    }
+}
+
+/// Installs and runs the helpers `prepare` asks for
+fn render_prepare(script: &mut String, prepare: Prepare) {
+    let mut install = |path: &str, body: &str| {
+        let _ = write!(
+            script,
+            "mkdir -p /usr/local/sbin\n\
+             cat >{path} <<'{HELPER_END}'\n\
+             {body}{HELPER_END}\n\
+             chmod 0755 {path}\n",
+            path = quote(path),
+        );
+    };
+    if prepare.scratch {
+        install(SCRATCH_HELPER, SCRATCH_SCRIPT);
+    }
+    if prepare.toolchain.is_some() {
+        install(TOOLCHAIN_HELPER, TOOLCHAIN_SCRIPT);
+    }
+
+    if prepare.scratch {
+        let _ = write!(
+            script,
+            "echo \"cloudlease boot: prepare scratch at {STAMP}\"\n{} {}\n",
+            quote(SCRATCH_HELPER),
+            quote(SCRATCH_DIR),
+        );
+    }
+    if let Some(toolchain) = prepare.toolchain {
+        let _ = write!(
+            script,
+            "echo \"cloudlease boot: prepare toolchain {name} at {STAMP}\"\n{helper} {name}\n",
+            helper = quote(TOOLCHAIN_HELPER),
+            name = toolchain_argument(toolchain),
+        );
+    }
+    if !prepare.is_nothing() {
+        let _ = writeln!(script, "echo \"cloudlease boot: prepared at {STAMP}\"");
+    }
 }
 
 /// Checks that boot data renders within the user data limit for any lease, and returns the
@@ -188,13 +262,15 @@ mod tests {
     use cloudlease_core::time::UnixMillis;
 
     use super::{
-        BootError, BootFile, BootPayload, LeaseFile, MachineReport, TrustedBoot, check_fits, quote,
+        BootError, BootFile, BootPayload, HELPER_END, LeaseFile, MachineReport, Prepare,
+        SCRATCH_SCRIPT, TOOLCHAIN_SCRIPT, Toolchain, TrustedBoot, check_fits, quote,
         render_user_data,
     };
     use crate::time::Timestamp;
 
     fn payload() -> BootPayload {
         BootPayload {
+            prepare: Prepare::default(),
             files: vec![BootFile {
                 path: "/etc/homebased/config.toml".to_owned(),
                 mode: "0600".to_owned(),
@@ -233,6 +309,7 @@ mod tests {
 
         // within the 32 KiB JSON limit, but every quote becomes four bytes once quoted
         let quotes = BootPayload {
+            prepare: Prepare::default(),
             files: Vec::new(),
             run: vec![vec!["'".repeat(3_900); 8]],
         };
@@ -311,6 +388,288 @@ esac"#,
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert!(stdout.contains("no instance metadata") && stdout.ends_with("next\n"));
         assert!(!dir.join("machine.json").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn prepare_is_optional_strict_and_left_out_of_records_that_do_not_use_it() {
+        // a record without prepare serializes as before, so an older build still reads it
+        let plain = serde_json::to_value(payload()).unwrap();
+        assert!(plain.get("prepare").is_none());
+        let parsed: BootPayload = serde_json::from_value(plain).unwrap();
+        assert_eq!(parsed.prepare, Prepare::default());
+
+        let asked: BootPayload = serde_json::from_value(serde_json::json!({
+            "prepare": {"scratch": true, "toolchain": "rust"}, "files": [], "run": []
+        }))
+        .unwrap();
+        assert_eq!(
+            asked.prepare,
+            Prepare {
+                scratch: true,
+                toolchain: Some(Toolchain::Rust)
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&asked).unwrap()["prepare"],
+            serde_json::json!({"scratch": true, "toolchain": "rust"})
+        );
+        for refused in [
+            serde_json::json!({"toolchain": "go"}),
+            serde_json::json!({"scratch": "yes"}),
+            serde_json::json!({"packages": ["clang"]}),
+        ] {
+            let body = serde_json::json!({"prepare": refused, "files": [], "run": []});
+            assert!(serde_json::from_value::<BootPayload>(body).is_err());
+        }
+
+        // both helpers leave more than 9 KiB of EC2's 16 KiB of user data to the client
+        let alone = TrustedBoot::new(BootPayload {
+            files: Vec::new(),
+            run: Vec::new(),
+            ..asked
+        })
+        .unwrap();
+        let rendered = check_fits(&alone, "https://machines.example.test", MachineReport::Aws)
+            .unwrap()
+            .as_str()
+            .len();
+        assert!(rendered < 7 * 1024, "{rendered} bytes");
+
+        // each helper travels in a quoted heredoc, which its own text must not end early
+        for helper in [SCRATCH_SCRIPT, TOOLCHAIN_SCRIPT] {
+            assert!(helper.starts_with("#!/bin/sh\n") && helper.ends_with('\n'));
+            assert!(!helper.lines().any(|line| line == HELPER_END));
+        }
+    }
+
+    /// Runs the rendered user data under `sh` with the system paths moved into a temporary
+    /// directory and apt, rustup's installer and the disk tools faked
+    #[test]
+    fn prepare_installs_scratch_and_rust_before_the_clients_commands_run() {
+        let dir = std::env::temp_dir().join(format!("cloudlease-prepare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fakes = dir.join("fakes");
+        std::fs::create_dir_all(&fakes).unwrap();
+        let fake = |name: &str, body: &str| {
+            let path = fakes.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+        };
+        let apt_log = dir.join("apt.log");
+        fake("apt-get", &format!("echo \"$*\" >>'{}'", apt_log.display()));
+        // no instance store and nothing mounted, so scratch is a directory
+        fake("lsblk", "exit 0");
+        fake("mountpoint", "exit 1");
+        // rustup's installer, downloaded to the file after -o
+        fake(
+            "curl",
+            r#"while [ "$1" != -o ]; do shift; done
+cat >"$2" <<'INSTALLER'
+mkdir -p "$CARGO_HOME/bin" "$RUSTUP_HOME"
+for tool in cargo rustc rustup; do
+	printf '#!/bin/sh\necho "%s 1.99.0"\n' "$tool" >"$CARGO_HOME/bin/$tool"
+	chmod +x "$CARGO_HOME/bin/$tool"
+done
+INSTALLER"#,
+        );
+
+        let local_bin = dir.join("local-bin");
+        let seen = dir.join("seen");
+        let boot = TrustedBoot::new(BootPayload {
+            prepare: Prepare {
+                scratch: true,
+                toolchain: Some(Toolchain::Rust),
+            },
+            files: Vec::new(),
+            // the client's command finds cargo through the link prepare made
+            run: vec![vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                format!("'{}/cargo' >'{}'", local_bin.display(), seen.display()),
+            ]],
+        })
+        .unwrap();
+        let script = render_user_data(&lease(), &boot, MachineReport::None).unwrap();
+        let moved = |path: &str| dir.join(path).display().to_string();
+        let relocate = |text: &str| {
+            text.replace("/usr/local/sbin", &moved("sbin"))
+                .replace("/usr/local/bin", &moved("local-bin"))
+                .replace("/var/log/cloudlease-boot.log", &moved("boot.log"))
+                .replace("/etc/cloudlease", &moved("etc"))
+                .replace("'/scratch'", &format!("'{}'", moved("scratch")))
+        };
+        let script = relocate(script.as_str());
+        std::fs::create_dir_all(&local_bin).unwrap();
+
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .env("PATH", format!("{}:/usr/bin:/bin", fakes.display()))
+            .env("CARGO_HOME", dir.join("cargo"))
+            .env("RUSTUP_HOME", dir.join("rustup"))
+            .output()
+            .unwrap();
+        let log = std::fs::read_to_string(dir.join("boot.log")).unwrap();
+        assert!(output.status.success(), "{log}");
+
+        // the helpers are installed byte for byte, and stay for a job to run again
+        assert_eq!(
+            std::fs::read_to_string(dir.join("sbin/cloudlease-scratch")).unwrap(),
+            relocate(SCRATCH_SCRIPT)
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("sbin/cloudlease-toolchain")).unwrap(),
+            relocate(TOOLCHAIN_SCRIPT)
+        );
+        let apt = std::fs::read_to_string(&apt_log).unwrap();
+        assert!(apt.contains("update"), "{apt}");
+        assert!(
+            apt.contains("install -y --no-install-recommends build-essential pkg-config clang"),
+            "{apt}"
+        );
+        assert!(
+            std::fs::symlink_metadata(local_bin.join("cargo"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&seen).unwrap(), "cargo 1.99.0\n");
+        assert!(dir.join("scratch").is_dir());
+
+        let at = |needle: &str| {
+            log.find(needle)
+                .unwrap_or_else(|| panic!("{needle}: {log}"))
+        };
+        assert!(at("prepare scratch") < at("prepare toolchain rust"));
+        assert!(at("toolchain: rustc 1.99.0") < at("cloudlease boot: prepared at "));
+        assert!(at("cloudlease boot: prepared at ") < at("command 1"));
+        // the shell filled in each step's time
+        assert!(!log.contains("$(date"), "{log}");
+        assert!(at("command 1") < at("cloudlease boot: done"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Runs each helper alone under `sh` with its system tools faked
+    #[test]
+    fn helpers_fail_on_a_lost_download_and_keep_scratch_across_a_reboot() {
+        let dir = std::env::temp_dir().join(format!("cloudlease-helpers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fakes = dir.join("fakes");
+        std::fs::create_dir_all(&fakes).unwrap();
+        let calls = dir.join("calls.log");
+        let fake = |name: &str, body: &str| {
+            let path = fakes.join(name);
+            let log = format!("echo \"{name} $*\" >>'{}'", calls.display());
+            std::fs::write(&path, format!("#!/bin/sh\n{log}\n{body}\n")).unwrap();
+            Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+        };
+        let run = |helper: &str, argument: &str| {
+            Command::new("sh")
+                .arg("-c")
+                .arg(helper)
+                .arg("helper")
+                .arg(argument)
+                .env("PATH", format!("{}:/usr/bin:/bin", fakes.display()))
+                .env("CARGO_HOME", dir.join("cargo"))
+                .env("RUSTUP_HOME", dir.join("rustup"))
+                .output()
+                .unwrap()
+        };
+
+        // rustup's installer never arrives
+        fake("apt-get", "exit 0");
+        fake("curl", "exit 22");
+        let output = run(TOOLCHAIN_SCRIPT, "rust");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "{stdout}");
+        assert!(!stdout.contains("ready"), "{stdout}");
+
+        // one instance-store disk that a first boot already formatted, after a reboot
+        fake(
+            "lsblk",
+            "echo '/dev/nvme0n1 Amazon Elastic Block Store'\n\
+             echo '/dev/nvme1n1 Amazon EC2 NVMe Instance Storage'",
+        );
+        fake("mountpoint", "exit 1");
+        fake("blkid", "[ \"$*\" = '-L scratch' ] && echo /dev/nvme1n1");
+        fake("mkfs.ext4", "exit 0");
+        fake("mount", "exit 0");
+        let scratch = dir.join("scratch");
+        let output = run(SCRATCH_SCRIPT, &scratch.display().to_string());
+        assert!(output.status.success());
+        let log = std::fs::read_to_string(&calls).unwrap();
+        assert!(!log.contains("mkfs.ext4"), "{log}");
+        assert!(
+            log.contains(&format!(
+                "mount -o noatime /dev/nvme1n1 {}",
+                scratch.display()
+            )),
+            "{log}"
+        );
+
+        // a fresh disk is formatted, then mounted
+        fake("blkid", "exit 2");
+        std::fs::remove_file(&calls).unwrap();
+        let output = run(SCRATCH_SCRIPT, &scratch.display().to_string());
+        assert!(output.status.success());
+        let log = std::fs::read_to_string(&calls).unwrap();
+        let mkfs = log.find("mkfs.ext4 ").unwrap_or_else(|| panic!("{log}"));
+        assert!(
+            log[mkfs..].contains("/dev/nvme1n1\nmount -o noatime /dev/nvme1n1"),
+            "{log}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_prepare_step_stops_the_boot_before_the_clients_commands() {
+        let boot = TrustedBoot::new(BootPayload {
+            prepare: Prepare {
+                scratch: false,
+                toolchain: Some(Toolchain::BuildTools),
+            },
+            ..payload()
+        })
+        .unwrap();
+        let script = render_user_data(&lease(), &boot, MachineReport::None).unwrap();
+        let script = script.as_str();
+        // build tools alone install no scratch helper and no Rust
+        assert!(!script.contains("cloudlease-scratch"));
+        assert!(script.contains("'/usr/local/sbin/cloudlease-toolchain' build-tools\n"));
+        let prepare_at = script.find("prepare toolchain build-tools").unwrap();
+        assert!(prepare_at < script.find("'/etc/homebased/config.toml'").unwrap());
+
+        let dir = std::env::temp_dir().join(format!("cloudlease-prepfail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("fakes")).unwrap();
+        let apt = dir.join("fakes/apt-get");
+        std::fs::write(
+            &apt,
+            "#!/bin/sh\ncase \"$*\" in *install*) exit 100 ;; esac\n",
+        )
+        .unwrap();
+        Command::new("chmod").arg("+x").arg(&apt).status().unwrap();
+        let moved = |path: &str| dir.join(path).display().to_string();
+        let script = script
+            .replace("/usr/local/sbin", &moved("sbin"))
+            .replace("/var/log/cloudlease-boot.log", &moved("boot.log"))
+            .replace("/etc/cloudlease", &moved("etc"))
+            .replace("/etc/homebased", &moved("homebased"));
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", dir.join("fakes").display()),
+            )
+            .output()
+            .unwrap();
+
+        assert!(!output.status.success());
+        assert!(!dir.join("homebased/config.toml").exists());
+        let log = std::fs::read_to_string(dir.join("boot.log")).unwrap();
+        assert!(!log.contains("command 1") && !log.contains("done"), "{log}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

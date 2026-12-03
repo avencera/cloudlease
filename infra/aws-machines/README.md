@@ -151,7 +151,7 @@ must still pass every condition above, and a one-time request closes with its in
 ## Large scratch
 
 A build that writes hundreds of GB of scratch has two choices of disk, and a class may offer
-types of either kind, since `scratch.sh` handles both:
+types of either kind, since the scratch helper handles both:
 
 - **Local NVMe instance store** (a class's `local_storage: {min_total_gb}`): EC2 attaches every NVMe instance-store disk of the type at launch without any block
   device mapping, so the launch, the policies and the Worker are unchanged and the EBS root
@@ -175,18 +175,13 @@ baseline) until someone deletes it. The same key could run instances, which cost
 this adds little to that risk; look for `available` volumes tagged by cloudlease after
 revoking a leaked key.
 
-`scratch.sh` mounts the scratch disk from a machine's boot commands, as root: it stripes every
-instance-store disk into RAID 0 (`mdadm`, installed if missing; one disk is used as is),
-formats it ext4 without discard and mounts it at `/scratch` with `noatime`. On a type without
-instance store it makes `/scratch` a directory on the root volume instead. A client ships it as
-a boot file and runs it first:
-
-```json
-{
-  "files": [{ "path": "/usr/local/sbin/cloudlease-scratch", "mode": "0755", "content": "<scratch.sh>" }],
-  "run": [["/usr/local/sbin/cloudlease-scratch", "/scratch"], ["..."]]
-}
-```
+`crates/cloudlease-machines/boot/scratch.sh` mounts the scratch disk as root when a machine's
+boot asks for it with `"prepare": {"scratch": true}` (`apps/machines/README.md`, "Boot"): it
+stripes every instance-store disk into RAID 0 (`mdadm`, installed if missing; one disk is used
+as is), formats it ext4 without discard and mounts it at `/scratch` with `noatime`. On a type
+without instance store it makes `/scratch` a directory on the root volume instead. The Worker
+installs it as `/usr/local/sbin/cloudlease-scratch` and runs it before the client's files and
+commands, so a client no longer ships the script itself.
 
 The largest types need the Spot vCPU quota for them: one `c8a.48xlarge` is 192 vCPUs and one
 `c6id.32xlarge` is 128, against a quota of 256 in us-east-1 on 2026-11-24: two 128 vCPU
