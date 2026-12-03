@@ -1,9 +1,11 @@
 #!/bin/sh
-# Mounts build scratch at /scratch (or $1) on an AWS machine, as root, from its boot commands.
+# Mounts build scratch at /scratch (or $1), as root, when a machine's boot data asks for
+# prepare.scratch; cloudlease installs it as /usr/local/sbin/cloudlease-scratch.
 #
-# Every local NVMe instance-store disk is striped into one RAID 0 array (a single disk is used
-# as is) and formatted ext4. A type without instance store, such as c8a or c7a, gets a plain
-# directory on its root volume instead, so one boot works for every type a class offers.
+# Every local NVMe instance-store disk of an AWS type is striped into one RAID 0 array (a
+# single disk is used as is) and formatted ext4. A type without instance store, such as c8a or
+# c7a, and any other provider's machine get a plain directory on the root volume instead, so
+# one boot works for every type a class offers.
 # Instance store is erased when the instance stops or terminates, which a one-time Spot
 # machine only does at its end, so nothing on it outlives the lease.
 set -eu
@@ -24,6 +26,14 @@ mkdir -p "$mount_point"
 if [ "$count" -eq 0 ]; then
 	chmod 1777 "$mount_point"
 	echo "scratch: no instance store, using the root volume at $mount_point"
+	exit 0
+fi
+
+# instance store survives a reboot, so a second run mounts the scratch it made before instead
+# of formatting it again; udev reassembles an array, though perhaps under another md name
+if existing=$(blkid -L scratch 2>/dev/null) && [ -n "$existing" ]; then
+	mount -o noatime "$existing" "$mount_point"
+	echo "scratch: mounted the existing scratch $existing at $mount_point"
 	exit 0
 fi
 

@@ -732,7 +732,7 @@ mod tests {
         confirm, end_lease, lease_view, presence_wake, run_spend, run_state,
     };
     use crate::{
-        boot::BootPayload,
+        boot::{BootPayload, Prepare},
         config::Heartbeat,
         ids::{AppName, ClassName, Hostname, MachineId, RequestId, RunId, RunName},
         money::{Billing, MicroUsd},
@@ -784,6 +784,7 @@ mod tests {
             request_id: RequestId::parse(slot).unwrap(),
             hostname: Hostname::parse("afv-1").unwrap(),
             boot: BootPayload {
+                prepare: Prepare::default(),
                 files: Vec::new(),
                 run: vec![vec!["true".to_owned()]],
             },

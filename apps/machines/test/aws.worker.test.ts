@@ -335,6 +335,34 @@ describe("AWS Spot machines in miniflare", () => {
     expect(await permits()).toEqual([]);
   });
 
+  it("prepares scratch and Rust before the client's commands when the boot asks", async () => {
+    const run = await spotRun();
+    const base = machineBody("hb-spot-prep");
+    const body = { ...base, boot: { ...base.boot, prepare: { scratch: true, toolchain: "rust" } } };
+    const response = await call("POST", `/v1/runs/${run.run_id}/machines`, CLIENT, body);
+    expect(response.status).toBe(201);
+
+    const userData = instanceOf("hb-spot-prep").userData;
+    const at = (needle: string) => {
+      const index = userData.indexOf(needle);
+      expect(index, needle).toBeGreaterThan(-1);
+      return index;
+    };
+    // the helpers come from cloudlease, after the machine report and before the client's files
+    expect(at("/etc/cloudlease/machine.json")).toBeLessThan(at("cat >'/usr/local/sbin/cloudlease-scratch'"));
+    expect(at("'/usr/local/sbin/cloudlease-scratch' '/scratch'")).toBeLessThan(
+      at("'/usr/local/sbin/cloudlease-toolchain' rust"),
+    );
+    expect(at("'/usr/local/sbin/cloudlease-toolchain' rust")).toBeLessThan(at("'/etc/homebased/agent.toml'"));
+    expect(userData).toContain("https://sh.rustup.rs");
+
+    // a toolchain cloudlease does not ship is refused before anything launches
+    const unknown = { ...base, request_id: crypto.randomUUID(), hostname: "hb-spot-prep-2" };
+    const refused = { ...unknown, boot: { ...base.boot, prepare: { toolchain: "go" } } };
+    await expectError(await call("POST", `/v1/runs/${run.run_id}/machines`, CLIENT, refused), 400, "invalid_request");
+    expect(ec2.launches()).toHaveLength(1);
+  });
+
   it("reports aws on health", async () => {
     const response = await call("GET", "/v1/health", null);
     expect(response.status).toBe(200);

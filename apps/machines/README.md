@@ -33,7 +33,8 @@ Bodies:
   `request_id` is a UUID, `deadline_at` RFC 3339 and at most `max_run_hours` away.
   `spend_cap_cents` is a whole number of US cents from 1 up to `run_spend_cap_usd`, which
   applies when it is absent; a retry must repeat it, or leave it out again.
-- machine create: `{request_id, hostname, boot: {files: [{path, mode, content}], run: [[argv]]}}`.
+- machine create: `{request_id, hostname, boot: {prepare?: {scratch?, toolchain?}, files:
+  [{path, mode, content}], run: [[argv]]}}`. `prepare` is optional (see [Boot](#boot)).
   `boot` is at most 32 KiB as JSON, 16 files and 8 commands, and must render to at most
   64 KiB of user data (on Latitude.sh, once wrapped in base64 cloud-config, so about 48 KiB of
   script; on AWS, 16 KiB, EC2's limit); anything else is `400 invalid_boot` before a machine
@@ -288,9 +289,9 @@ with that error. A lost answer is never replayed: the lease's cleanup finds any 
 its tags.
 
 For build scratch, a class either offers types with local NVMe instance store (`c6id`, `m6id`,
-`i4i`) and keeps a small root, or provisions a large, fast gp3 root on types without it (`c8a`);
-`infra/aws-machines/scratch.sh` mounts whichever the machine has at `/scratch` from its boot
-commands (`infra/aws-machines/README.md`, "Large scratch").
+`i4i`), or provisions a large, fast gp3 root on types without it (`c8a`); a machine whose boot
+asks for `prepare.scratch` mounts whichever it has at `/scratch` (see [Boot](#boot) and
+`infra/aws-machines/README.md`, "Large scratch").
 
 The launch template's security group should allow no inbound traffic: a machine reaches its
 coordinator outbound. The Worker never changes a security group or a launch template. The
@@ -508,7 +509,39 @@ root volume limits of
 The machine's user data is a POSIX `sh` script, which DigitalOcean runs at first boot and
 phoenixNAP, Latitude.sh and EC2 pass to cloud-init. It logs to `/var/log/cloudlease-boot.log`, writes
 `/etc/cloudlease/lease.json` (`lease_id`, `token`, `api_base`, `hard_deadline_at`,
-and `heartbeat_ttl_secs`) with mode `0600`, writes the client's files under a `077` umask, and runs its commands in order.
+and `heartbeat_ttl_secs`) with mode `0600`, runs the `prepare` steps the client asked for,
+writes the client's files under a `077` umask, and runs its commands in order. It stops at
+the first failure, so a machine whose preparation failed never starts the client's agent, and
+its lease ends at the boot grace.
+
+`prepare` names helpers cloudlease ships, so every client gets the same machine without
+copying scripts into its own boot data. Each is installed under `/usr/local/sbin`, where a
+job may run it again, and runs as root before the client's files:
+
+- `"scratch": true` runs `cloudlease-scratch /scratch`
+  (`crates/cloudlease-machines/boot/scratch.sh`): on AWS it stripes every local NVMe
+  instance-store disk into one RAID 0 array, formats it ext4 and mounts it at `/scratch`; on a
+  type without instance store, or another provider, `/scratch` is a directory on the root
+  disk. It is mode `1777` either way. Instance store survives a reboot, so a second run
+  mounts the scratch the first made instead of formatting it again.
+- `"toolchain": "build-tools"` runs `cloudlease-toolchain build-tools`
+  (`crates/cloudlease-machines/boot/toolchain.sh`), which installs `build-essential`,
+  `pkg-config`, `clang`, `lld`, `cmake`, `git`, `curl`, `ca-certificates`, `libssl-dev` and
+  `unzip` from Ubuntu, waiting up to 5 minutes for the dpkg lock cloud-init or apt's daily
+  timer may hold.
+- `"toolchain": "rust"` installs the build tools, then stable Rust's minimal profile with
+  rustup into `/root/.rustup` and `/root/.cargo` (homebased runs jobs as root with
+  `HOME=/root`), and links `cargo`, `rustc`, `rustup` and the other proxies into
+  `/usr/local/bin`. A job's `rust-toolchain.toml` still installs its own pin on first use.
+
+Preparation runs inside the boot grace, before the machine's first renew, and the boot log
+times each step (`prepare scratch at`, `prepare toolchain rust at`, `prepared at`, UTC). The build tools
+take about a minute and Rust about half a minute more on a fresh Ubuntu machine (estimated,
+not yet measured on each provider), well inside AWS's and DigitalOcean's 8 minutes; on
+phoenixNAP it adds to a boot that already takes about 13 of its 20 minutes. A boot that asks
+for nothing renders exactly as before, and a stored request without `prepare` serializes
+without it, so a Worker rolled back to a build without `prepare` still reads it. Both helpers
+add about 4.5 KiB of user data, leaving more than 9 KiB of EC2's 16 KiB to the client.
 
 An AWS machine also writes `/etc/cloudlease/machine.json` (mode `0644`) from instance
 metadata, since its class names requirements and EC2 picks the pool: `provider` (`aws`),
