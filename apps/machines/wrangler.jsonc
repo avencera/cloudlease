@@ -1,5 +1,5 @@
 {
-  // the machines Worker; deploy it with apps/machines/deploy.sh, as
+  // the machines Worker; deploy it with cloudlease deploy, as
   // ~/code/private-workbench/ops/cloudlease/machines-deploy.md describes.
   // A build refuses a config in another build's form (an AWS class naming its own zones or
   // launch template, or a class_vars var left unset): health answers 503 and creating a run

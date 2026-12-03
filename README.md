@@ -210,17 +210,15 @@ the cloudlease sweep deletes only Vast.ai instances labelled with its own
 ## Development
 
 Requirements: stable Rust with the `wasm32-unknown-unknown` target, `worker-build` 0.8.5
-(`cargo install worker-build --version 0.8.5 --locked`), Node 22 and pnpm, and `b3sum` for
-`just test-staging` (`sudo apt-get install b3sum` or `cargo install b3sum --locked`).
+(`cargo install worker-build --version 0.8.5 --locked`), Node 22 and pnpm.
 
 The Modal adapter also needs [uv](https://docs.astral.sh/uv/).
 
 ```sh
 just fmt             # check formatting (just fmt-write applies it)
 just clippy          # native and wasm32, warnings as errors
-just test            # Rust unit and integration tests
+just test            # Rust unit and integration tests, the cloudlease CLI's included
 just test-worker     # builds tests/worker, apps/machines and apps/queue and runs their miniflare suites
-just test-staging    # stages and pulls a run through fakes with the infra/aws-staging scripts
 just test-modal      # the Modal adapter's pytest, ruff, ruff format and mypy
 just test-dashboard  # the dashboard's svelte-check, lint, unit tests and build
 just check           # all of the above, as CI runs it
