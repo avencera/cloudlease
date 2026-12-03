@@ -1,5 +1,11 @@
 import { requeueOutcomeSchema } from '$lib/domain';
-import { failure, protocolPayload, protocolVersion, response, work } from '$lib/server/queue-api';
+import {
+  failure,
+  mutationProtocolVersion,
+  protocolPayload,
+  response,
+  work
+} from '$lib/server/queue-api';
 import { z } from 'zod';
 import type { RequestHandler } from './$types';
 
@@ -12,7 +18,7 @@ const bodySchema = z
 
 export const POST: RequestHandler = async (event) => {
   try {
-    const version = await protocolVersion(event, event.params.queueId);
+    const version = await mutationProtocolVersion(event, event.params.queueId);
     const body = bodySchema.parse(await event.request.json());
     const result = await work(event, version, 'requeue', {
       queue_id: event.params.queueId,
