@@ -252,8 +252,9 @@ generation, that no permit an owner holds is counted for or held by another owne
 running billed server is counted by a permit, that no resource
 outlives a holding released as gone, that every owner with work pending has an alarm in
 time and ends expired leases before its first provider call, and that no lease stays
-leased more than 15 minutes past its expiry. After the drain nothing may be left in the
-cloud, and every holding must be released and every permit returned.
+leased more than 15 minutes past its expiry. After the drain nothing may still be taking a
+permit or creating a resource, nothing may be left in the cloud, and every holding must be
+released and every permit returned.
 
 ```sh
 just test   # includes 64 fixed seeds, about three seconds

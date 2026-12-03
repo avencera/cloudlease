@@ -18,7 +18,7 @@ use cloudlease_core::{
 };
 use cloudlease_provider::sweep::PermitGate;
 
-use crate::world::{Sim, World, call, secs};
+use crate::world::{Sim, World, acquiring_call, call, secs};
 
 /// The longest permit lifetime the gate accepts
 pub(crate) const MAX_TTL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -123,7 +123,6 @@ impl World {
             return Delivery::Fail;
         }
         if self.rng.chance(20) {
-            self.stats.lost_gate_answers += 1;
             return Delivery::Lost;
         }
 
@@ -142,7 +141,7 @@ impl SimGate {
         let delay = self.sim.borrow_mut().object_latency();
         let label = format!("acquire {}/{}", request.owner_id, request.generation);
 
-        call(&self.sim, delay, label, move |world| {
+        acquiring_call(&self.sim, delay, label, move |world| {
             let delivery = world.delivery();
             if matches!(delivery, Delivery::Fail) {
                 return Err(CallError("gate unreachable"));
@@ -151,7 +150,10 @@ impl SimGate {
             let acquired = world.gate.acquire(&request, now);
             world.log(format!("gate: {acquired:?}"));
             match delivery {
-                Delivery::Lost => Err(CallError("gate answer lost")),
+                Delivery::Lost => {
+                    world.stats.lost_gate_answers += 1;
+                    Err(CallError("gate answer lost"))
+                }
                 _ => Ok(acquired),
             }
         })
@@ -173,7 +175,10 @@ impl SimGate {
             let released = world.gate.release(&request);
             world.log(format!("gate: released {}: {released}", request.permit_id));
             match delivery {
-                Delivery::Lost => Err(CallError("gate answer lost")),
+                Delivery::Lost => {
+                    world.stats.lost_gate_answers += 1;
+                    Err(CallError("gate answer lost"))
+                }
                 _ => Ok(()),
             }
         })

@@ -10,8 +10,11 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+use crate::world::Effect;
+
 struct Task {
     label: String,
+    effect: Effect,
     future: Pin<Box<dyn Future<Output = ()>>>,
 }
 
@@ -22,8 +25,22 @@ pub(crate) struct Executor {
 
 impl Executor {
     pub(crate) fn spawn(&mut self, label: String, future: impl Future<Output = ()> + 'static) {
+        self.push(label, Effect::Other, future);
+    }
+
+    /// Spawns a task that may take a gate permit or create a cloud resource
+    pub(crate) fn spawn_acquiring(
+        &mut self,
+        label: String,
+        future: impl Future<Output = ()> + 'static,
+    ) {
+        self.push(label, Effect::Acquires, future);
+    }
+
+    fn push(&mut self, label: String, effect: Effect, future: impl Future<Output = ()> + 'static) {
         self.tasks.push(Task {
             label,
+            effect,
             future: Box::pin(future),
         });
     }
@@ -60,5 +77,13 @@ impl Executor {
 
     pub(crate) fn running(&self) -> impl Iterator<Item = &str> {
         self.tasks.iter().map(|task| task.label.as_str())
+    }
+
+    /// Returns the labels of running tasks that may still take a permit or create a resource
+    pub(crate) fn acquiring(&self) -> impl Iterator<Item = &str> {
+        self.tasks
+            .iter()
+            .filter(|task| task.effect == Effect::Acquires)
+            .map(|task| task.label.as_str())
     }
 }
