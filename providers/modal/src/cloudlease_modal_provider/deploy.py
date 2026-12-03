@@ -17,6 +17,7 @@ from cloudlease_modal_provider.controller import (
     ModalConstructors,
     ModalWorkerController,
     ProviderConflict,
+    StillActive,
     SubmissionUncertain,
 )
 from cloudlease_modal_provider.launch import ModalSecretApi, launch_bindings
@@ -150,7 +151,7 @@ def api() -> FastAPI:
         value = await body(request, authorization)
         try:
             return await asyncio.to_thread(_prove_absence, value)
-        except SubmissionUncertain as error:
+        except (SubmissionUncertain, StillActive) as error:
             raise HTTPException(status_code=503, detail=str(error)) from error
         except ProviderConflict as error:
             LOGGER.warning("Modal absence proof rejected: %s", error)

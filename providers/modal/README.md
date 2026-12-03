@@ -25,7 +25,8 @@ have been accepted but the named Sandbox is not visible, or when another
 create for the same launch is still in flight; it fences the launch, so the
 adapter never resubmits a create for that launch id. `prove_absence` answers
 `503` while a create for the launch has not reported back, for up to 15
-minutes after it started.
+minutes after it started, and while the exact or named Sandbox is still
+running, so the caller inspects again and adopts or terminates it.
 
 ## Identity and recovery
 

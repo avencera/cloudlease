@@ -170,7 +170,7 @@ migrating:
 4. create each queue anew on `cloudlease-queue` (`POST /v1/queues` or
    `/v1/managed-queues`), which gives it a new queue ID and worker credentials. New queues
    take work protocol v3 only, so callers, workers and worker images must speak v3 first;
-   a v2-only worker answers `unsupported_version` there
+   the queue Worker answers a v2-only worker with `unsupported_version`
 5. point callers and the dashboard at the new Worker, and start external workers with the
    new URL, queue IDs and credentials; old ones are unknown there
 
