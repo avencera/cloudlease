@@ -1,6 +1,8 @@
+import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import {
   ADMIN,
+  BASE,
   call,
   CAPABILITIES,
   capabilityDigest,
@@ -13,6 +15,7 @@ import {
   json,
   lease,
   OPERATOR,
+  type ProtocolBody,
   queueFixture,
   register,
   sha256Hex,
@@ -314,6 +317,51 @@ describe("cloudlease queue protocol in miniflare", () => {
     await expectRouteError(await call("GET", "/v1/queue-overviews", queue.token), 401, "unauthorized");
     // an active queue cannot leave the catalog
     await expectRouteError(await call("DELETE", `/v1/queues/${queue.queueId}`, OPERATOR), 409, "queue_active");
+  });
+
+  it("refuses an unsized body past each public route's limit while streaming it", async () => {
+    // a streamed body carries no content-length, so only the streaming bound can refuse it
+    const streamed = (path: string, bytes: number, fill = "x") => {
+      const chunk = new TextEncoder().encode(fill.repeat(64 * 1024));
+      let sent = 0;
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (sent >= bytes) {
+            controller.close();
+            return;
+          }
+          const next = chunk.subarray(0, Math.min(chunk.length, bytes - sent));
+          sent += next.length;
+          controller.enqueue(next);
+        },
+      });
+      return SELF.fetch(`${BASE}${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+        duplex: "half",
+      } as RequestInit);
+    };
+    const protocolCode = async (response: Response) => {
+      const text = await response.text();
+      return { status: response.status, code: (JSON.parse(text) as ProtocolBody).payload.code };
+    };
+    const tooLarge = 3 * 1024 * 1024;
+
+    expect(await protocolCode(await streamed("/v1/work", tooLarge))).toEqual({
+      status: 413,
+      code: "request_too_large",
+    });
+    expect(await protocolCode(await streamed("/v1/work/handshake", tooLarge))).toEqual({
+      status: 413,
+      code: "request_too_large",
+    });
+    await expectRouteError(await streamed("/v1/work/bootstrap", tooLarge), 413, "request_too_large");
+    // a small streamed body is still read whole and parsed
+    expect(await protocolCode(await streamed("/v1/work", 100))).toEqual({
+      status: 400,
+      code: "invalid_request",
+    });
   });
 });
 

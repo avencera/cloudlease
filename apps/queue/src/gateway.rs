@@ -14,6 +14,7 @@ use cloudlease_queue::{
     WorkProtocolError, WorkProtocolRequest, WorkProtocolResponse, WorkProtocolVersion, WorkQueueId,
     WorkResult, WorkerCredential, WorkerProfile, WorkerProfileId,
 };
+use futures_util::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use worker::js_sys::{Array, Promise, futures::JsFuture};
 use worker::{
@@ -1223,63 +1224,78 @@ fn managed_pool_route(request: &Request) -> Option<ManagedPoolRoute> {
     }
 }
 
+/// Why a request body was not read
+enum BodyError {
+    /// The body passed its route's byte limit, as declared or as streamed
+    TooLarge,
+    /// The body could not be read or is not UTF-8
+    Invalid,
+}
+
+/// Reads a UTF-8 request body of at most `maximum` bytes
+///
+/// A body without a `Content-Length` is streamed and dropped as soon as it passes the limit,
+/// so a caller, before any authorization, can make the Worker hold no more than one route's
+/// bound rather than the whole request.
+async fn read_bounded(
+    request: &mut Request,
+    maximum: usize,
+) -> std::result::Result<String, BodyError> {
+    if exceeds_body_limit(declared_length(request), maximum) {
+        return Err(BodyError::TooLarge);
+    }
+    // `stream` refuses a request with no body, which reads as empty
+    if request.inner().body().is_none() {
+        return Ok(String::new());
+    }
+    let mut stream = request.stream().map_err(|_| BodyError::Invalid)?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| BodyError::Invalid)?;
+        if exceeds_body_limit(Some(bytes.len().saturating_add(chunk.len())), maximum) {
+            return Err(BodyError::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).map_err(|_| BodyError::Invalid)
+}
+
 /// Reads a bounded request body, answering oversized bodies as a route failure
 async fn read_body(
     request: &mut Request,
     limit: RequestBodyLimit,
 ) -> std::result::Result<String, Result<Response>> {
-    if exceeds_body_limit(declared_length(request), limit.maximum()) {
-        return Err(route_error(
-            413,
-            "request_too_large",
-            "request body is too large",
-        ));
-    }
-    let body = request
-        .text()
+    read_bounded(request, limit.maximum())
         .await
-        .map_err(|_| route_error(400, "invalid_request", "request body is not UTF-8"))?;
-    if exceeds_body_limit(Some(body.len()), limit.maximum()) {
-        return Err(route_error(
-            413,
-            "request_too_large",
-            "request body is too large",
-        ));
-    }
-    Ok(body)
+        .map_err(|error| match error {
+            BodyError::TooLarge => {
+                route_error(413, "request_too_large", "request body is too large")
+            }
+            BodyError::Invalid => route_error(400, "invalid_request", "request body is not UTF-8"),
+        })
 }
 
 /// Reads a bounded request body, answering with the protocol error envelope
 async fn read_protocol_body(
     request: &mut Request,
 ) -> std::result::Result<String, Result<Response>> {
-    if declared_length(request).is_some_and(|length| length > MAX_REQUEST_BYTES) {
-        return Err(protocol_error(413, WorkErrorCode::RequestTooLarge, false));
-    }
-    let body = request
-        .text()
+    read_bounded(request, MAX_REQUEST_BYTES)
         .await
-        .map_err(|_| protocol_error(400, WorkErrorCode::InvalidRequest, false))?;
-    if body.len() > MAX_REQUEST_BYTES {
-        return Err(protocol_error(413, WorkErrorCode::RequestTooLarge, false));
-    }
-    Ok(body)
+        .map_err(|error| match error {
+            BodyError::TooLarge => protocol_error(413, WorkErrorCode::RequestTooLarge, false),
+            BodyError::Invalid => protocol_error(400, WorkErrorCode::InvalidRequest, false),
+        })
 }
 
 async fn read_handshake_body(
     request: &mut Request,
 ) -> std::result::Result<String, Result<Response>> {
-    if declared_length(request).is_some_and(|length| length > MAX_HANDSHAKE_BYTES) {
-        return Err(handshake_error(413, WorkErrorCode::RequestTooLarge, false));
-    }
-    let body = request
-        .text()
+    read_bounded(request, MAX_HANDSHAKE_BYTES)
         .await
-        .map_err(|_| handshake_error(400, WorkErrorCode::InvalidRequest, false))?;
-    if body.len() > MAX_HANDSHAKE_BYTES {
-        return Err(handshake_error(413, WorkErrorCode::RequestTooLarge, false));
-    }
-    Ok(body)
+        .map_err(|error| match error {
+            BodyError::TooLarge => handshake_error(413, WorkErrorCode::RequestTooLarge, false),
+            BodyError::Invalid => handshake_error(400, WorkErrorCode::InvalidRequest, false),
+        })
 }
 
 fn declared_length(request: &Request) -> Option<usize> {
