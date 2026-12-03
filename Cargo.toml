@@ -57,3 +57,9 @@ lto = true
 
 [profile.dev]
 debug = "line-tables-only"
+
+# the cloudlease CLI hashes and moves terabytes, so it trades the Workers' size tuning for speed
+[profile.dist]
+inherits = "release"
+opt-level = 3
+lto = true

@@ -22,7 +22,7 @@ jobs:
             target: aarch64-unknown-linux-musl
     runs-on: ${{ matrix.runner }}
     env:
-      # aws-lc-sys and blake3 compile C with cc, which would otherwise look for <triple>-gcc
+      # aws-lc-sys, ring and blake3 compile C with cc, which would otherwise look for <triple>-gcc
       CC_x86_64_unknown_linux_musl: musl-gcc
       CC_aarch64_unknown_linux_musl: musl-gcc
     steps:
