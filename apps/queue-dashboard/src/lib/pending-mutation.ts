@@ -1,4 +1,9 @@
-import { claimModeSchema, maximumActiveLeasesSchema, type ClaimMode } from '$lib/domain';
+import {
+  claimModeSchema,
+  maximumActiveLeasesSchema,
+  type ClaimMode,
+  type MutationOutcome
+} from '$lib/domain';
 import { z } from 'zod';
 
 const mutationIdSchema = z.uuid();
@@ -93,5 +98,36 @@ export function pendingMutationBody(pending: PendingMutation): Record<string, un
       };
     case 'set_claim_mode':
       return { mutation_id: pending.mutation_id, claim_mode: pending.claim_mode };
+  }
+}
+
+/**
+ * Whether an earlier attempt of a mutation may already have reached the queue
+ *
+ * - `first`: the page just created the mutation id, so nothing was sent under it yet
+ * - `retry`: the id was stored before, so an earlier send may have landed
+ */
+export type MutationAttempt = 'first' | 'retry';
+
+/** What the page knows about a mutation after one of its attempts failed */
+export type FailedMutationState = 'settled' | 'unknown';
+
+/**
+ * Decides whether a failed attempt settles its mutation
+ *
+ * An attempt that sent nothing leaves the mutation exactly as the earlier attempts left it:
+ * settled when there were none, still unknown after a retry.
+ */
+export function failedMutationState(
+  attempt: MutationAttempt,
+  outcome: MutationOutcome
+): FailedMutationState {
+  switch (outcome) {
+    case 'settled':
+      return 'settled';
+    case 'unknown':
+      return 'unknown';
+    case 'not_sent':
+      return attempt === 'first' ? 'settled' : 'unknown';
   }
 }

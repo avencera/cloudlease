@@ -1,4 +1,9 @@
-import type { CatalogEntry, QueueOverviewStatus, QueueState } from '$lib/domain';
+import type {
+  CatalogEntry,
+  QueueOverviewStatus,
+  QueueState,
+  RequeueClosedReason
+} from '$lib/domain';
 
 // a terminal queue cannot issue a lease, whatever the claim mode is
 const TERMINAL_QUEUE_STATES = new Set<QueueState>([
@@ -16,6 +21,18 @@ export function isTerminalQueueState(state: QueueState): boolean {
 // claim-mode and lease-limit changes
 export function acceptsClaimModeChange(state: QueueState): boolean {
   return state === 'active' || state === 'failed';
+}
+
+/** Explains to an operator why a queue no longer accepts a requeue */
+export function requeueClosedMessage(reason: RequeueClosedReason): string {
+  switch (reason) {
+    case 'cancelled':
+      return 'A cancelled queue cannot be requeued.';
+    case 'deadline_passed':
+      return 'The queue deadline has passed, so requeued units would only fail again.';
+    case 'managed_pool_drained':
+      return 'Its managed pool has stopped for good, so no worker could claim requeued units.';
+  }
 }
 
 export type QueueRow = {

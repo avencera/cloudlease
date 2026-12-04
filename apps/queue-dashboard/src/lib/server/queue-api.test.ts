@@ -1,6 +1,12 @@
 import { describe, expect, test, vi } from 'vitest';
 import { z } from 'zod';
-import { protocolPayload, protocolVersion, upstream, work } from './queue-api';
+import {
+  ProtocolVersionCache,
+  protocolPayload,
+  protocolVersion,
+  upstream,
+  work
+} from './queue-api';
 
 const token = 'o'.repeat(32);
 
@@ -91,15 +97,12 @@ describe('queue upstream transport', () => {
 });
 
 describe('work protocol version', () => {
-  function queueService(protocol: unknown) {
+  function queueService(answer: unknown) {
     const requests: Request[] = [];
     const fetch = vi.fn<(request: Request) => Promise<Response>>(async (request) => {
       requests.push(request);
-      if (new URL(request.url).pathname.endsWith('/definition')) {
-        return Response.json({
-          request: protocol === undefined ? { queue_id: 'q' } : { queue_id: 'q', protocol },
-          request_digest: 'd'
-        });
+      if (new URL(request.url).pathname.endsWith('/protocol-version')) {
+        return Response.json(answer);
       }
       const body = (await request.clone().json()) as { version: number };
       return Response.json({
@@ -111,14 +114,15 @@ describe('work protocol version', () => {
     return { requests, event: { fetch, platform: platform({ CLOUDLEASE_QUEUE: { fetch } }) } };
   }
 
-  test.each([
-    [{ version: 3, artifact_access: { mode: 'disabled' } }, 3],
-    [undefined, 2]
-  ])('sends work at the version the queue was created with', async (protocol, expected) => {
-    const { requests, event } = queueService(protocol);
-    const version = await protocolVersion(event as never, 'queue a/b');
+  test.each([2, 3] as const)('reads v%i once per queue and sends work at it', async (expected) => {
+    const cache = new ProtocolVersionCache();
+    const { requests, event } = queueService({ queue_id: 'queue a/b', version: expected });
+    const version = await protocolVersion(event as never, 'queue a/b', cache);
     expect(version).toBe(expected);
-    expect(new URL(requests[0]!.url).pathname).toBe('/v1/queues/queue%20a%2Fb/definition');
+    expect(new URL(requests[0]!.url).pathname).toBe('/v1/queues/queue%20a%2Fb/protocol-version');
+    // every later poll of the same queue reuses the answer
+    expect(await protocolVersion(event as never, 'queue a/b', cache)).toBe(expected);
+    expect(requests).toHaveLength(1);
 
     const result = await work(event as never, version, 'queue_controls', { queue_id: 'q' });
     expect(await requests[1]!.json()).toEqual({
@@ -131,11 +135,27 @@ describe('work protocol version', () => {
     ).toEqual({ max_active_leases: 4 });
   });
 
-  test('refuses a definition with an unknown protocol version', async () => {
-    const { event } = queueService({ version: 1 });
-    await expect(protocolVersion(event as never, 'q')).rejects.toMatchObject({
+  test.each([
+    { queue_id: 'q', version: 1 },
+    { queue_id: 'another', version: 3 },
+    { queue_id: 'q', version: 3, request: {} }
+  ])('refuses and does not cache an unreadable answer %j', async (answer) => {
+    const cache = new ProtocolVersionCache();
+    const { requests, event } = queueService(answer);
+    await expect(protocolVersion(event as never, 'q', cache)).rejects.toMatchObject({
       status: 502,
       code: 'invalid_response'
     });
+    expect(cache.get('q')).toBeUndefined();
+    await expect(protocolVersion(event as never, 'q', cache)).rejects.toThrow();
+    expect(requests).toHaveLength(2);
+  });
+
+  test('keeps the cache bounded by dropping the oldest queue', () => {
+    const cache = new ProtocolVersionCache();
+    for (let index = 0; index <= 1_024; index += 1) cache.set(`queue-${index}`, 3);
+    expect(cache.get('queue-0')).toBeUndefined();
+    expect(cache.get('queue-1')).toBe(3);
+    expect(cache.get('queue-1024')).toBe(3);
   });
 });
