@@ -30,7 +30,7 @@ mod app;
 
 use std::time::Duration;
 
-use cloudlease_machines::config::MAX_RUN_LIFETIME;
+use cloudlease_machines::object::MAX_PERMIT_TTL;
 use cloudlease_provider::sweep::ConfirmPolicy;
 use cloudlease_worker::{
     aws::AwsBindings, capacity::CapacityConfig, digitalocean::DigitalOceanBindings,
@@ -108,7 +108,7 @@ pub const GATE_CONFIG: CapacityConfig = CapacityConfig {
     default_limit: 100,
     max_limit: u16::MAX,
     // a permit lives as long as its lease can, plus a margin for deletion
-    max_ttl: MAX_RUN_LIFETIME.saturating_add(Duration::from_secs(60 * 60)),
+    max_ttl: MAX_PERMIT_TTL,
 };
 
 /// The tag sweep
@@ -133,17 +133,3 @@ pub const SPEND_RUN_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many run objects the spend report asks at once, the Workers limit on simultaneous
 /// open connections, so a call waiting for a connection never runs down its own timeout
 pub const SPEND_FANOUT: usize = 6;
-
-/// How long a pending create may wait on the gate before a retry of the same request takes
-/// it over
-pub const PENDING_RESUME: Duration = Duration::from_secs(30);
-
-/// How long a pending create whose client never retried keeps its generation before the run
-/// object drops it
-pub const PENDING_EXPIRY: Duration = Duration::from_secs(10 * 60);
-
-/// How long a permit outlives its lease's hard deadline before the gate calls it suspect
-pub const PERMIT_MARGIN: Duration = Duration::from_secs(30 * 60);
-
-/// How soon the run object retries returning a permit the gate did not take back
-pub const PERMIT_RETRY: Duration = Duration::from_secs(60);
