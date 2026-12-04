@@ -48,8 +48,8 @@ pub fn operator_token(env: &Env) -> Result<Option<TokenHash>, ApiError> {
         .transpose()
 }
 
-/// Reads and checks `MACHINES_CONFIG` and the class vars it names, each a JSON object or a
-/// string holding one, against the configured `HOURLY_SPEND_CAP_CENTS`
+/// Reads and checks `MACHINES_CONFIG` and the class vars it names, each bound as a JSON
+/// object (a string var reads as unset), against the configured `HOURLY_SPEND_CAP_CENTS`
 pub fn config(env: &Env) -> Result<MachinesConfig, ApiError> {
     let json =
         json_var(env, CONFIG_VAR).ok_or_else(|| internal(format!("{CONFIG_VAR} is not set")))?;
