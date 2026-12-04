@@ -667,9 +667,11 @@ The Worker talks only to `smoke/fake-provider.mjs`, a DigitalOcean and ntfy fake
 HTTPS from the driver's own process on a throwaway certificate that workerd trusts through
 `NODE_EXTRA_CA_CERTS`. The driver writes its own wrangler config, with this one's bindings,
 migrations and cron but a one-class config and tokens of its own, so no real provider or
-secret is involved and nothing is spent: wrangler inherits only `PATH`, `HOME`, the temp
-and locale variables, with `CLOUDFLARE_INCLUDE_PROCESS_ENV=false`, so a provider credential
-in the shell never reaches the Worker. A run takes about 80 seconds.
+secret is involved and nothing is spent: wrangler inherits only `PATH`, `HOME`, `TMPDIR`,
+`TMP`, `TEMP`, `LANG`, `TERM` and `XDG_CONFIG_HOME`, with `CLOUDFLARE_INCLUDE_PROCESS_ENV=false`,
+so a provider credential in the shell never reaches the Worker. Leases renew within 5
+minutes and boot within 10, both longer than the run, so the first renew moves a lease's
+heartbeat deadline earlier than its create's, which shows the renew was stored. A run takes about 80 seconds.
 
 It listens on port 8797 (`CLOUDLEASE_SMOKE_PORT`) and refuses to start if anything answers
 there. `CLOUDLEASE_SMOKE_HARD_DEADLINE_SECS` lengthens the second run on a slow machine, and
