@@ -10,7 +10,7 @@ use cloudlease_queue::{
     ArtifactAccessGrant, ArtifactAccessOperation, ArtifactAccessResolution,
     ArtifactAccessRetryReason, ArtifactAccessRetryable, ArtifactAccessUrl, ArtifactIssuerId,
     ArtifactLocation, BootstrapSigningKey, ManagedQueueInitializationRequest, OperatorStatus,
-    QueueDefinition, QueueIdentity, QueueInitializationResponse, QueueState,
+    QueueDefinition, QueueIdentity, QueueInitializationResponse, QueueProtocolVersion, QueueState,
     ResolveArtifactAccessRequest, WorkAction, WorkErrorCode, WorkHandshakeRequest,
     WorkHandshakeResponse, WorkHandshakeResult, WorkProtocolRequest, WorkProtocolResponse,
     WorkProtocolVersion, WorkResult, WorkerCredential,
@@ -76,6 +76,8 @@ impl DurableObject for QueueDurableObject {
             "/overview" => self.overview(&mut request, authority, now).await,
             "/identity" => self.identity(authority),
             "/definition" => self.definition(authority),
+            "/protocol-version" => self.protocol_version(authority),
+            "/requeue-eligibility" => self.requeue_eligibility(authority, now),
             "/work" => self.work(&mut request, authority, now).await,
             "/handshake" => self.handshake(&mut request, authority, now).await,
             "/managed-worker/register" => {
@@ -139,6 +141,57 @@ impl QueueDurableObject {
             queue_id: queue.queue_id,
             request_digest: queue.request_digest,
         })
+    }
+
+    /// Returns the work protocol version the queue was created with
+    ///
+    /// This is the compact answer for callers that only need to address
+    /// `/v1/work`, instead of the full definition of up to 1 MiB.
+    fn protocol_version(&self, authority: GatewayAuthority) -> Result<Response> {
+        if !matches!(
+            authority,
+            GatewayAuthority::Admin | GatewayAuthority::Operator
+        ) {
+            return route_error(
+                401,
+                "unauthorized",
+                "queue protocol version needs operator authority",
+            );
+        }
+        let store = match self.open_existing() {
+            Ok(store) => store,
+            Err(error) => return route_failure(&error),
+        };
+        match store.queue() {
+            Ok(Some(queue)) => Response::from_json(&QueueProtocolVersion {
+                queue_id: queue.queue_id,
+                version: queue.protocol.version,
+            }),
+            Ok(None) => route_error(404, "queue_not_found", "queue does not exist"),
+            Err(error) => route_failure(&ServiceError::Store(error)),
+        }
+    }
+
+    /// Returns whether a requeue would pass the queue-level checks right now
+    fn requeue_eligibility(&self, authority: GatewayAuthority, now: i64) -> Result<Response> {
+        if !matches!(
+            authority,
+            GatewayAuthority::Admin | GatewayAuthority::Operator
+        ) {
+            return route_error(
+                401,
+                "unauthorized",
+                "queue requeue eligibility needs operator authority",
+            );
+        }
+        let mut store = match self.open_existing() {
+            Ok(store) => store,
+            Err(error) => return route_failure(&error),
+        };
+        match QueueService::new(&mut store, now).queue_requeue_eligibility() {
+            Ok(eligibility) => Response::from_json(&eligibility),
+            Err(error) => route_failure(&error),
+        }
     }
 
     /// Returns the exact non-secret queue request for offline evidence checks

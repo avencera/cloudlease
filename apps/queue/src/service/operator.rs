@@ -4,18 +4,48 @@ use cloudlease_queue::protocol::SetQueueClaimModeRequest;
 use cloudlease_queue::{
     CancelQueueRequest, CompletedUnitResult, MAX_UNIT_RESULT_PAGE_BYTES, MaxActiveLeasesSetOutcome,
     MaximumActiveLeases, MutationReceipt, QueueClaimControl, QueueClaimMode,
-    QueueClaimModeSetOutcome, QueueControls, QueueOverviewStatus, QueueState, QueueSummary,
-    RequeueOutcome, RequeueWorkUnitsRequest, SetMaxActiveLeasesRequest, UnitInspectionRequest,
-    UnitResultPage, UnitResultsRequest, UnitSummariesRequest, UnitSummaryPage, WorkProgress,
-    WorkRate, WorkResult, WorkUnitFailure, WorkUnitInspection, WorkUnitState, WorkUnitSummary,
-    WorkUnitSummaryStatus, WorkerState, WorkerSummary,
+    QueueClaimModeSetOutcome, QueueControls, QueueOverviewStatus, QueueRequeueEligibility,
+    QueueState, QueueSummary, RequeueClosedReason, RequeueEligibility, RequeueOutcome,
+    RequeueWorkUnitsRequest, SetMaxActiveLeasesRequest, UnitInspectionRequest, UnitResultPage,
+    UnitResultsRequest, UnitSummariesRequest, UnitSummaryPage, WorkProgress, WorkRate, WorkResult,
+    WorkUnitFailure, WorkUnitInspection, WorkUnitState, WorkUnitSummary, WorkUnitSummaryStatus,
+    WorkerState, WorkerSummary,
 };
 
 use super::{
     MAX_SAFE_COUNT, MutationOperation, QueueService, ServiceError, claim_mode_label,
     decode_outcome, mutation_request_digest, parse_claim_mode, queue_state_label,
 };
-use crate::store::{NewUnitEvent, QueueStore, QueueWorkerSource, UnitEventKind};
+use crate::store::{NewUnitEvent, QueueRow, QueueStore, QueueWorkerSource, UnitEventKind};
+
+/// Decides whether a requeue may reopen work in one queue at `now`
+///
+/// The requeue mutation and the eligibility route both answer from here, so the
+/// dashboard offers requeue exactly when the mutation would accept it.
+fn requeue_eligibility(queue: &QueueRow, now: i64) -> RequeueEligibility {
+    // a cancelled queue never reopens
+    if matches!(queue.state, QueueState::Cancelling | QueueState::Cancelled) {
+        return RequeueEligibility::Closed {
+            reason: RequeueClosedReason::Cancelled,
+        };
+    }
+    // reactivating a queue whose deadline has passed only lets the next alarm fail
+    // every requeued unit again, overwriting the failure reasons the operator is triaging
+    if queue.request.deadline_unix_seconds <= now {
+        return RequeueEligibility::Closed {
+            reason: RequeueClosedReason::DeadlinePassed,
+        };
+    }
+    // a managed pool drains for good once its queue is terminal, and the queue admits
+    // only that pool's workers, so reopening it would leave units no worker can claim
+    if queue.state.is_terminal() && matches!(queue.worker_source, QueueWorkerSource::Managed { .. })
+    {
+        return RequeueEligibility::Closed {
+            reason: RequeueClosedReason::ManagedPoolDrained,
+        };
+    }
+    RequeueEligibility::Open
+}
 
 impl<S: QueueStore + ?Sized> QueueService<'_, S> {
     /// Returns the compact operator status used by the queue overview page
@@ -193,19 +223,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
                 requeued_units: decode_outcome(&outcome, "stored requeue outcome is not a count")?,
             }));
         }
-        // a cancelled queue never reopens, and reactivating one whose deadline
-        // has passed only lets the next alarm fail every requeued unit again,
-        // overwriting the failure reasons the operator is triaging
-        if matches!(queue.state, QueueState::Cancelling | QueueState::Cancelled)
-            || queue.request.deadline_unix_seconds <= self.now
-        {
-            return Err(ServiceError::QueueClosed);
-        }
-        // a managed pool drains for good once its queue is terminal, and the queue admits
-        // only that pool's workers, so reopening it would leave units no worker can claim
-        if queue.state.is_terminal()
-            && matches!(queue.worker_source, QueueWorkerSource::Managed { .. })
-        {
+        if let RequeueEligibility::Closed { .. } = requeue_eligibility(&queue, self.now) {
             return Err(ServiceError::QueueClosed);
         }
 
@@ -253,6 +271,17 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
             mutation_id: request.mutation_id.clone(),
             requeued_units: requeued,
         }))
+    }
+
+    /// Returns whether a requeue would pass the queue-level checks right now
+    pub fn queue_requeue_eligibility(&self) -> Result<QueueRequeueEligibility, ServiceError> {
+        let queue = self.require_queue()?;
+        let requeue = requeue_eligibility(&queue, self.now);
+
+        Ok(QueueRequeueEligibility {
+            queue_id: queue.queue_id,
+            requeue,
+        })
     }
 
     /// Returns aggregate progress, using only fresh lease rates for the estimate

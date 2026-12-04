@@ -11,6 +11,7 @@ use super::{
     units, worker,
 };
 use super::{ManagedPoolId, QueueWorkerSource};
+use cloudlease_queue::{CancelQueueRequest, RequeueClosedReason, RequeueEligibility};
 use std::num::NonZeroU64;
 
 #[test]
@@ -26,6 +27,8 @@ fn requeue_returns_terminal_failures_and_reopens_the_queue() {
         ))
         .unwrap();
     assert_eq!(harness.queue_state(), QueueState::Failed);
+    // a failed external queue can still reopen, so the dashboard offers requeue
+    assert_eq!(harness.requeue_eligibility(), RequeueEligibility::Open);
 
     let requeue = WorkAction::Requeue(RequeueWorkUnitsRequest {
         queue_id: queue_id(),
@@ -407,6 +410,12 @@ fn requeue_refuses_a_terminal_managed_queue_whose_pool_has_stopped() {
         reuse: cloudlease_queue::ManagedReusePolicy::SingleLease,
     };
     harness.store.put_queue(&queue).unwrap();
+    assert_eq!(
+        harness.requeue_eligibility(),
+        RequeueEligibility::Closed {
+            reason: RequeueClosedReason::ManagedPoolDrained
+        }
+    );
 
     let outcome = harness.execute(WorkAction::Requeue(RequeueWorkUnitsRequest {
         queue_id: queue_id(),
@@ -417,6 +426,41 @@ fn requeue_refuses_a_terminal_managed_queue_whose_pool_has_stopped() {
     assert!(matches!(outcome, Err(ServiceError::QueueClosed)));
     assert_eq!(harness.unit_state(0), WorkUnitState::Failed);
     assert_eq!(harness.queue_state(), QueueState::Failed);
+}
+
+#[test]
+fn requeue_refuses_a_cancelled_queue_and_says_so_before_it_is_tried() {
+    let mut harness = Harness::new(2);
+    let assignment = harness.claim("worker-a", 1).unwrap();
+    harness
+        .execute(fail(
+            &assignment,
+            "worker-a",
+            2,
+            WorkFailureCategory::ApplicationRejected,
+        ))
+        .unwrap();
+    harness
+        .execute(WorkAction::Cancel(CancelQueueRequest {
+            queue_id: queue_id(),
+            mutation_id: mutation(3),
+        }))
+        .unwrap();
+    assert_eq!(
+        harness.requeue_eligibility(),
+        RequeueEligibility::Closed {
+            reason: RequeueClosedReason::Cancelled
+        }
+    );
+
+    let outcome = harness.execute(WorkAction::Requeue(RequeueWorkUnitsRequest {
+        queue_id: queue_id(),
+        mutation_id: mutation(4),
+        unit_ids: vec![unit_id(0)],
+    }));
+
+    assert!(matches!(outcome, Err(ServiceError::QueueClosed)));
+    assert_eq!(harness.unit_state(0), WorkUnitState::Failed);
 }
 
 #[test]
@@ -431,6 +475,12 @@ fn requeue_refuses_a_queue_whose_deadline_has_passed() {
             WorkFailureCategory::ApplicationRejected,
         ))
         .unwrap();
+    assert_eq!(
+        harness.at(NOW + 3_601).requeue_eligibility(),
+        RequeueEligibility::Closed {
+            reason: RequeueClosedReason::DeadlinePassed
+        }
+    );
 
     let outcome = harness
         .at(NOW + 3_601)
