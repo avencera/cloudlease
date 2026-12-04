@@ -642,3 +642,35 @@ says what it covers. `test/optional-providers.bare.test.ts` runs the same Worker
 phoenixNAP, Latitude.sh or AWS credentials, and `test/broken-digitalocean.nodo.test.ts` runs it
 with AWS credentials and an empty DigitalOcean token. `crates/cloudlease-cli/tests/deploy.rs`
 (part of `just test`) runs `cloudlease deploy` against a fake Wrangler.
+
+### Restart smoke test
+
+The miniflare suites never restart the runtime, so they cannot show that a lease survives
+one. `just machines-restart-smoke` (part of `just check`, so CI runs it) builds this Worker
+and runs `smoke/restart-smoke.mjs`, which drives a real `wrangler dev` on a fresh
+`--persist-to` directory:
+
+1. It opens two runs, one machine each, renews the first lease and plants an orphan droplet
+   tagged as the first run's but with a generation it never gave out. The second run ends
+   75 seconds after it opens, which is that lease's hard deadline.
+2. It kills wrangler's whole process group with `SIGKILL`, as a crash would, and starts
+   wrangler again on the same directory.
+3. From the stored state alone, the first lease is still `running` with the same hard
+   deadline and renews; a retry of its create answers the same lease; the sweep deletes the
+   orphan and keeps the live droplet; with no request touching it, the second run's alarm
+   deletes its machine at its hard deadline and the lease ends as `hard_deadline` by
+   `cloudlease`; the first lease releases, its droplet goes and a later renew answers `410`.
+   The provider got exactly one create per machine.
+
+The Worker talks only to `smoke/fake-provider.mjs`, a DigitalOcean and ntfy fake served over
+HTTPS from the driver's own process on a throwaway certificate that workerd trusts through
+`NODE_EXTRA_CA_CERTS`. The driver writes its own wrangler config, with this one's bindings,
+migrations and cron but a one-class config and tokens of its own, so no real provider or
+secret is involved and nothing is spent. A run takes about 80 seconds.
+
+It listens on port 8797 (`CLOUDLEASE_SMOKE_PORT`) and refuses to start if anything answers
+there. `CLOUDLEASE_SMOKE_HARD_DEADLINE_SECS` lengthens the second run on a slow machine, and
+`CLOUDLEASE_SMOKE_KEEP=1` keeps the state directory and wrangler log of a failed run. A
+failure names the step, such as
+`[phase two, after the restart] reading run_…-1 answered 404, expected 200`, and prints the
+end of wrangler's log.
