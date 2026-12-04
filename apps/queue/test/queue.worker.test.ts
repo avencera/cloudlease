@@ -63,6 +63,11 @@ describe("cloudlease queue protocol in miniflare", () => {
         await storeAsLegacyV2(queue.queueId);
       }
       const workerId = `suite-worker-v${version}`;
+      // the compact route answers the version the queue was stored with
+      expect(await json(await call("GET", `/v1/queues/${queue.queueId}/protocol-version`, OPERATOR))).toEqual({
+        queue_id: queue.queueId,
+        version,
+      });
 
       if (version === 3) {
         const handshake = await json<{ version: number; result: string; payload: Record<string, unknown> }>(
@@ -231,6 +236,9 @@ describe("cloudlease queue protocol in miniflare", () => {
     const queue = await createQueue({ units: 3 });
     const workerId = "suite-worker-controls";
     await register(queue.token, 3, queue.queueId, workerId);
+    const requeueEligibility = async () =>
+      json(await call("GET", `/v1/queues/${queue.queueId}/requeue-eligibility`, OPERATOR));
+    expect(await requeueEligibility()).toEqual({ queue_id: queue.queueId, requeue: { state: "open" } });
 
     const limited = await expectWork(
       OPERATOR,
@@ -283,6 +291,22 @@ describe("cloudlease queue protocol in miniflare", () => {
       await call("GET", `/v1/status?queue_id=${queue.queueId}`, OPERATOR),
     );
     expect(["cancelling", "cancelled"]).toContain(status.summary.state);
+    // the dashboard reads this before it offers requeue, and the mutation agrees
+    expect(await requeueEligibility()).toEqual({
+      queue_id: queue.queueId,
+      requeue: { state: "closed", reason: "cancelled" },
+    });
+    const closed = await work(
+      OPERATOR,
+      envelope(3, "requeue", { queue_id: queue.queueId, mutation_id: uuidv7(), unit_ids: ["unit-2"] }),
+    );
+    expect(closed.status).toBe(409);
+    expect(closed.body.payload.code).toBe("queue_closed");
+    await expectRouteError(
+      await call("GET", `/v1/queues/${queue.queueId}/requeue-eligibility`, queue.token),
+      401,
+      "unauthorized",
+    );
   });
 
   it("serves the catalog and overview routes the dashboard reads", async () => {
@@ -312,6 +336,11 @@ describe("cloudlease queue protocol in miniflare", () => {
     );
     expect(definition.request.queue_id).toBe(queue.queueId);
     expect(definition.request_digest).toMatch(/^[0-9a-f]{64}$/);
+    await expectRouteError(
+      await call("GET", `/v1/queues/${queue.queueId}/protocol-version`, queue.token),
+      401,
+      "unauthorized",
+    );
 
     await expectRouteError(await call("GET", "/v1/queues", ADMIN), 401, "unauthorized");
     await expectRouteError(await call("GET", "/v1/queue-overviews", queue.token), 401, "unauthorized");

@@ -261,6 +261,56 @@ pub struct QueueIdentity {
     pub request_digest: RequestDigest,
 }
 
+/// The work protocol version one queue answers at
+///
+/// A queue keeps the version it was created with, so callers may cache this
+/// per queue instead of reading the full definition.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueProtocolVersion {
+    /// Canonical queue identity
+    pub queue_id: WorkQueueId,
+    /// Work protocol version every `/v1/work` request for this queue must carry
+    pub version: crate::WorkProtocolVersion,
+}
+
+/// Whether an operator may requeue failed units of one queue right now
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueRequeueEligibility {
+    /// Canonical queue identity
+    pub queue_id: WorkQueueId,
+    /// The queue-level answer a requeue would get
+    pub requeue: RequeueEligibility,
+}
+
+/// The queue-level answer a requeue would get
+///
+/// An open queue can still refuse a unit that is not failed or pending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RequeueEligibility {
+    /// A requeue of failed units is accepted
+    Open,
+    /// Every requeue answers `queue_closed`
+    Closed {
+        /// Why the queue no longer accepts a requeue
+        reason: RequeueClosedReason,
+    },
+}
+
+/// Why a queue no longer accepts a requeue
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequeueClosedReason {
+    /// The queue was cancelled and never reopens
+    Cancelled,
+    /// The queue deadline has passed, so requeued units would only fail again
+    DeadlinePassed,
+    /// The queue is terminal and its managed pool has drained for good
+    ManagedPoolDrained,
+}
+
 /// Exact non-secret queue request and its canonical digest for offline evidence
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -405,6 +455,41 @@ mod tests {
         };
         let encoded = serde_json::to_value(page).unwrap();
         assert!(encoded["next_before_queue_id"].is_null());
+    }
+
+    #[test]
+    fn requeue_eligibility_is_tagged_by_state() {
+        let closed = QueueRequeueEligibility {
+            queue_id: queue_id(),
+            requeue: RequeueEligibility::Closed {
+                reason: RequeueClosedReason::ManagedPoolDrained,
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&closed).unwrap(),
+            serde_json::json!({
+                "queue_id": "01912345-6789-7abc-8def-0123456789ab",
+                "requeue": { "state": "closed", "reason": "managed_pool_drained" }
+            })
+        );
+        let open: QueueRequeueEligibility = serde_json::from_value(serde_json::json!({
+            "queue_id": "01912345-6789-7abc-8def-0123456789ab",
+            "requeue": { "state": "open" }
+        }))
+        .unwrap();
+        assert_eq!(open.requeue, RequeueEligibility::Open);
+    }
+
+    #[test]
+    fn protocol_version_is_the_bare_wire_number() {
+        let legacy = QueueProtocolVersion {
+            queue_id: queue_id(),
+            version: crate::WorkProtocolVersion::LegacyV2,
+        };
+        assert_eq!(
+            serde_json::to_value(&legacy).unwrap(),
+            serde_json::json!({ "queue_id": "01912345-6789-7abc-8def-0123456789ab", "version": 2 })
+        );
     }
 }
 

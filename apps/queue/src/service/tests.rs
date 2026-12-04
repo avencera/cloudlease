@@ -296,6 +296,12 @@ impl Harness {
         self.service().queue_state().unwrap()
     }
 
+    fn requeue_eligibility(&mut self) -> cloudlease_queue::RequeueEligibility {
+        let eligibility = self.service().queue_requeue_eligibility().unwrap();
+        assert_eq!(eligibility.queue_id, queue_id());
+        eligibility.requeue
+    }
+
     fn unit_state(&self, ordinal: usize) -> WorkUnitState {
         self.store.unit(&unit_id(ordinal)).unwrap().unwrap().state
     }

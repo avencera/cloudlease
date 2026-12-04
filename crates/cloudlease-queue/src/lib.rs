@@ -57,6 +57,7 @@ pub use control::{
     OperatorStatus, QueueCatalogEntry, QueueCatalogOperation, QueueCatalogOperations,
     QueueDefinition, QueueIdentity, QueueInitializationResponse, QueueOverview, QueueOverviewPage,
     QueueOverviewStatus, QueueOverviewStatusError, QueueOverviewStatusErrorError,
+    QueueProtocolVersion, QueueRequeueEligibility, RequeueClosedReason, RequeueEligibility,
     StoredWorkerProfile, WorkerProfilePage,
 };
 pub use credential::{CredentialError, WorkerCredential, WorkerCredentialHash};

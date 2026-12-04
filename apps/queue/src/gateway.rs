@@ -84,6 +84,12 @@ pub async fn route(request: Request, env: Env) -> Result<Response> {
             (Method::Get, CatalogRoute::Definition(queue_id)) => {
                 return queue_definition(request, &env, queue_id).await;
             }
+            (Method::Get, CatalogRoute::ProtocolVersion(queue_id)) => {
+                return queue_read(request, &env, queue_id, "/protocol-version").await;
+            }
+            (Method::Get, CatalogRoute::RequeueEligibility(queue_id)) => {
+                return queue_read(request, &env, queue_id, "/requeue-eligibility").await;
+            }
             (Method::Get, CatalogRoute::Entry(queue_id)) => {
                 return get_catalog_entry(request, &env, queue_id).await;
             }
@@ -684,6 +690,8 @@ enum CatalogRoute {
     Entry(WorkQueueId),
     Identity(WorkQueueId),
     Definition(WorkQueueId),
+    ProtocolVersion(WorkQueueId),
+    RequeueEligibility(WorkQueueId),
     Operation(WorkQueueId, CatalogOperationKind),
 }
 
@@ -728,6 +736,20 @@ async fn queue_identity(request: Request, env: &Env, queue_id: WorkQueueId) -> R
         None,
     )
     .await
+}
+
+/// Forwards one read-only operator or admin view to the queue owner
+async fn queue_read(
+    request: Request,
+    env: &Env,
+    queue_id: WorkQueueId,
+    path: &str,
+) -> Result<Response> {
+    let authority = match operator_or_admin(&request, env) {
+        Ok(authority) => authority,
+        Err(response) => return response,
+    };
+    forward(&queue_stub(env, &queue_id)?, path, authority, None, None).await
 }
 
 /// Returns the exact non-secret request used to create one queue
@@ -1192,6 +1214,10 @@ fn catalog_route(request: &Request) -> Option<CatalogRoute> {
         (None, None, None) => Some(CatalogRoute::Entry(queue_id)),
         (Some("identity"), None, None) => Some(CatalogRoute::Identity(queue_id)),
         (Some("definition"), None, None) => Some(CatalogRoute::Definition(queue_id)),
+        (Some("protocol-version"), None, None) => Some(CatalogRoute::ProtocolVersion(queue_id)),
+        (Some("requeue-eligibility"), None, None) => {
+            Some(CatalogRoute::RequeueEligibility(queue_id))
+        }
         (Some("operations"), Some("result_export"), None) => Some(CatalogRoute::Operation(
             queue_id,
             CatalogOperationKind::ResultExport,

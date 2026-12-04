@@ -28,6 +28,8 @@ the admin token, the operator token, or a worker credential.
 | `GET /v1/queues`, `GET /v1/queue-overviews` | operator; the queue catalog |
 | `GET`, `PUT`, `DELETE /v1/queues/{queue_id}` | operator; one catalog entry |
 | `GET /v1/queues/{queue_id}/identity`, `/definition` | admin or operator |
+| `GET /v1/queues/{queue_id}/protocol-version` | admin or operator; `{"queue_id", "version"}`, the version `/v1/work` needs for this queue, which never changes |
+| `GET /v1/queues/{queue_id}/requeue-eligibility` | admin or operator; `{"queue_id", "requeue": {"state": "open"}}`, or `{"state": "closed", "reason": ...}` with `cancelled`, `deadline_passed` or `managed_pool_drained` when a requeue would answer `queue_closed` |
 | `PUT /v1/queues/{queue_id}/operations/{result_export,provider_cleanup}` | operator |
 | `GET /v1/worker-profiles`, `GET /v1/worker-profiles/{profile_id}` | admin or operator |
 | `POST /v1/worker-profiles` | admin |
