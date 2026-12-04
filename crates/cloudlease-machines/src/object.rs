@@ -15,7 +15,8 @@
 //! - [`Host`]: the clock, configuration, providers, run index, alerts and randomness
 
 use std::{
-    cell::Cell, collections::BTreeMap, fmt, future::Future, num::NonZeroU64, time::Duration,
+    cell::Cell, collections::BTreeMap, error::Error as StdError, fmt, future::Future,
+    num::NonZeroU64, time::Duration,
 };
 
 use cloudlease_core::{
@@ -86,8 +87,9 @@ pub const MAX_PERMIT_TTL: Duration = MAX_RUN_LIFETIME.saturating_add(Duration::f
 /// request runs between a read and the write built on it. Only the [`Alarm`], [`Gate`] and
 /// [`Host`] calls let other requests in.
 pub trait Storage {
-    /// A storage failure
-    type Error: fmt::Display;
+    /// A storage failure, kept whole in [`ObjectError::Store`] so the host can raise it as
+    /// it came
+    type Error: StdError + 'static;
 
     /// Reads the run, which exists once it was created
     fn run(&self) -> Result<Option<RunRecord>, Self::Error>;
@@ -205,9 +207,9 @@ pub trait Host {
 /// A failure of a run object handler that is no answer to its caller
 #[derive(Debug, Error)]
 pub enum ObjectError {
-    /// The storage or alarm failed
+    /// The storage or alarm failed, with the error it raised
     #[error("{0}")]
-    Store(String),
+    Store(Box<dyn StdError>),
     /// Stored data contradicts itself
     #[error("storage: {0}")]
     Corrupt(String),
@@ -244,8 +246,8 @@ impl From<OwnerError<Self>> for ObjectError {
     }
 }
 
-fn store(error: impl fmt::Display) -> ObjectError {
-    ObjectError::Store(error.to_string())
+fn store(error: impl StdError + 'static) -> ObjectError {
+    ObjectError::Store(Box::new(error))
 }
 
 /// A successful answer to a [`RunCall`]
@@ -295,7 +297,7 @@ struct Owned<'a, S, A> {
 
 impl<S: Storage, A: Alarm> OwnerStore<MachineKind> for Owned<'_, S, A>
 where
-    A::Error: fmt::Display,
+    A::Error: StdError + 'static,
 {
     type Error = ObjectError;
 
@@ -311,7 +313,17 @@ where
         self.storage.put_holding(holding, now).map_err(store)
     }
 
-    async fn rearm(&self, wakes: Vec<Wake>, now: UnixMillis) -> ObjectResult<()> {
+    /// Re-arms from the holdings' wakes and the run's own
+    ///
+    /// The shared owner code knows only the holdings, but a pending create, an unreturned
+    /// permit, the spend cap and presence checks need the alarm too. The alarm pass makes
+    /// gate and provider calls after this, and a reset during one may leave no retry behind
+    /// an alarm it deleted, so the alarm set here must already cover them.
+    async fn rearm(&self, mut wakes: Vec<Wake>, now: UnixMillis) -> ObjectResult<()> {
+        if let Some(loaded) = load(self.storage)? {
+            wakes.extend(loaded.wakes(now));
+        }
+
         alarm::rearm(self.alarm, wakes, now).await.map_err(store)
     }
 
@@ -334,6 +346,25 @@ struct Loaded {
     holdings: BTreeMap<Generation, Holding<MachineKind>>,
 }
 
+/// Reads the run and its machines, or `None` before the run exists
+fn load<S: Storage>(storage: &S) -> ObjectResult<Option<Loaded>> {
+    let Some(run) = storage.run().map_err(store)? else {
+        return Ok(None);
+    };
+    let holdings = storage
+        .holdings()
+        .map_err(store)?
+        .into_iter()
+        .map(|holding| (holding.generation(), holding))
+        .collect();
+
+    Ok(Some(Loaded {
+        run,
+        records: storage.records().map_err(store)?,
+        holdings,
+    }))
+}
+
 struct Machine<'a> {
     record: &'a MachineRecord,
     admitted: &'a Admitted,
@@ -341,6 +372,30 @@ struct Machine<'a> {
 }
 
 impl Loaded {
+    /// Every moment the run object must next act: its holdings' deadlines, the spend cap,
+    /// expiring pending creates, presence checks and permit returns to retry
+    fn wakes(&self, now: UnixMillis) -> Vec<Wake> {
+        let mut wakes: Vec<Wake> = self.holdings.values().filter_map(Holding::wake).collect();
+        if self.run.ended.is_none() {
+            let spend = run_spend(&self.run, &self.entries(), now);
+            wakes.extend(spend.reaches_cap_at(self.run.spend_cap, now).map(Wake::At));
+        }
+        for record in &self.records {
+            if let Admission::Pending { since } = record.admission {
+                wakes.push(Wake::At(since.saturating_add(PENDING_EXPIRY)));
+            }
+        }
+        wakes.extend(presence_wake(&self.run, &self.entries(), now).map(Wake::At));
+        let unreturned = self
+            .machines()
+            .any(|machine| machine.admitted.permit_due(machine.holding));
+        if unreturned {
+            wakes.push(Wake::At(now.saturating_add(PERMIT_RETRY)));
+        }
+
+        wakes
+    }
+
     fn entries(&self) -> Vec<MachineEntry<'_>> {
         self.records
             .iter()
@@ -420,7 +475,7 @@ where
     H: Host,
     S: Storage,
     A: Alarm,
-    A::Error: fmt::Display,
+    A::Error: StdError + 'static,
 {
     /// Opens the object over its host, storage and alarm for one handler
     pub const fn new(host: &'a H, storage: &'a S, alarm: &'a A) -> Self {
@@ -443,22 +498,7 @@ where
     }
 
     fn load(&self) -> ObjectResult<Option<Loaded>> {
-        let Some(run) = self.storage.run().map_err(store)? else {
-            return Ok(None);
-        };
-        let holdings = self
-            .storage
-            .holdings()
-            .map_err(store)?
-            .into_iter()
-            .map(|holding| (holding.generation(), holding))
-            .collect();
-
-        Ok(Some(Loaded {
-            run,
-            records: self.storage.records().map_err(store)?,
-            holdings,
-        }))
+        load(self.storage)
     }
 
     /// Changes the stored run and returns it as written, or `None` before the run exists
@@ -1293,29 +1333,9 @@ where
             return Ok(());
         };
 
-        let mut wakes: Vec<Wake> = loaded.holdings.values().filter_map(Holding::wake).collect();
-        if loaded.run.ended.is_none() {
-            let spend = run_spend(&loaded.run, &loaded.entries(), now);
-            wakes.extend(
-                spend
-                    .reaches_cap_at(loaded.run.spend_cap, now)
-                    .map(Wake::At),
-            );
-        }
-        for record in &loaded.records {
-            if let Admission::Pending { since } = record.admission {
-                wakes.push(Wake::At(since.saturating_add(PENDING_EXPIRY)));
-            }
-        }
-        wakes.extend(presence_wake(&loaded.run, &loaded.entries(), now).map(Wake::At));
-        let unreturned = loaded
-            .machines()
-            .any(|machine| machine.admitted.permit_due(machine.holding));
-        if unreturned {
-            wakes.push(Wake::At(now.saturating_add(PERMIT_RETRY)));
-        }
-
-        alarm::rearm(self.alarm, wakes, now).await.map_err(store)
+        alarm::rearm(self.alarm, loaded.wakes(now), now)
+            .await
+            .map_err(store)
     }
 
     /// Records the run in the run index, or fails the request so its retry tries again
@@ -1606,7 +1626,7 @@ where
     H: Host,
     S: Storage,
     A: Alarm,
-    A::Error: fmt::Display,
+    A::Error: StdError + 'static,
 {
     async fn create(&self, spec: &MachineSpec) -> ObjectResult<ResourceId> {
         let object = self.object;

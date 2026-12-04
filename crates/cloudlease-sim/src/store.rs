@@ -98,6 +98,8 @@ impl fmt::Display for WriteFailed {
     }
 }
 
+impl std::error::Error for WriteFailed {}
+
 impl World {
     pub(crate) fn object(&mut self, owner: &OwnerId) -> &mut ObjectState {
         self.objects.get_mut(owner).expect("the run object exists")
