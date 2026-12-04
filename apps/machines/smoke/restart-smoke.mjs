@@ -78,20 +78,19 @@ const sleep = (/** @type {number} */ ms) => new Promise((done) => setTimeout(don
 
 /** One `wrangler dev`, in its own process group so the workerd it supervises goes with it */
 class Wrangler {
-  /** @type {import("node:child_process").ChildProcess | null} */
-  #child = null;
-  /** @type {Promise<void> | null} */
-  #exited = null;
+  // the process group, kept until a kill confirms it gone: the leader may exit while workerd
+  // still runs in it
+  /** @type {number | null} */
+  #group = null;
+  #leaderExited = true;
+  /** @type {Promise<void>} */
+  #exited = Promise.resolve();
 
   /**
    * @param {{ persistDir: string, configFile: string, envFile: string, logFile: string, certFile: string }} paths
    */
   constructor(paths) {
     this.paths = paths;
-  }
-
-  get running() {
-    return this.#child !== null;
   }
 
   /** @param {string} label */
@@ -125,22 +124,20 @@ class Wrangler {
         // a new process group, so a kill of the group takes workerd too
         detached: true,
         stdio: ["ignore", "pipe", "pipe"],
-        env: {
-          ...process.env,
-          WRANGLER_SEND_METRICS: "false",
-          CI: "1",
-          // workerd trusts the fake provider's throwaway certificate
-          NODE_EXTRA_CA_CERTS: this.paths.certFile,
-        },
+        env: wranglerEnv(this.paths.certFile),
       },
     );
-    this.#child = child;
-    this.#exited = new Promise((done) => child.once("exit", () => done()));
-    child.once("exit", () => {
-      if (this.#child === child) {
-        this.#child = null;
-      }
-    });
+    if (child.pid === undefined) {
+      fail(`wrangler did not start for ${label}`);
+    }
+    this.#group = child.pid;
+    this.#leaderExited = false;
+    this.#exited = new Promise((done) =>
+      child.once("exit", () => {
+        this.#leaderExited = true;
+        done();
+      }),
+    );
     for (const stream of [child.stdout, child.stderr]) {
       stream?.on("data", (chunk) => {
         appendFile(this.paths.logFile, chunk).catch(() => {});
@@ -154,25 +151,28 @@ class Wrangler {
    * @param {"SIGKILL" | "SIGTERM"} signal
    */
   async kill(signal) {
-    const child = this.#child;
-    if (child === null || child.pid === undefined) {
+    const group = this.#group;
+    if (group === null) {
       return;
     }
-    killGroup(child.pid, signal);
-    const exited = this.#exited ?? Promise.resolve();
-    const stopped = await Promise.race([exited.then(() => true), sleep(10_000).then(() => false)]);
+    killGroup(group, signal);
+    const stopped = await Promise.race([this.#exited.then(() => true), sleep(10_000).then(() => false)]);
     if (!stopped) {
-      killGroup(child.pid, "SIGKILL");
-      await exited;
+      killGroup(group, "SIGKILL");
+      await this.#exited;
     }
     // the group leader can exit before workerd; the group is gone once no member answers
-    for (let attempt = 0; attempt < 50 && groupAlive(child.pid); attempt += 1) {
+    for (let attempt = 0; attempt < 50 && groupAlive(group); attempt += 1) {
       await sleep(100);
     }
-    if (groupAlive(child.pid)) {
-      killGroup(child.pid, "SIGKILL");
+    if (groupAlive(group)) {
+      killGroup(group, "SIGKILL");
+      await sleep(500);
     }
-    this.#child = null;
+    if (groupAlive(group)) {
+      fail(`wrangler's process group ${group} survived SIGKILL`);
+    }
+    this.#group = null;
     await waitForPortRelease(PORT);
   }
 
@@ -180,7 +180,7 @@ class Wrangler {
   async #waitForHealth(label) {
     const until = Date.now() + READY_TIMEOUT_MS;
     while (Date.now() < until) {
-      if (this.#child === null) {
+      if (this.#leaderExited) {
         fail(`wrangler exited before it served ${label}\n${await logTail(this.paths.logFile)}`);
       }
       try {
@@ -203,6 +203,30 @@ class Wrangler {
     }
     fail(`the Worker never became healthy for ${label}\n${await logTail(this.paths.logFile)}`);
   }
+}
+
+// the only variables wrangler inherits: anything else, such as a provider's credentials or
+// CLOUDFLARE_INCLUDE_PROCESS_ENV, could reach the Worker and send it to a real provider
+const INHERITED_ENV = ["PATH", "HOME", "TMPDIR", "TMP", "TEMP", "LANG", "TERM", "XDG_CONFIG_HOME"];
+
+/** @param {string} certFile */
+function wranglerEnv(certFile) {
+  /** @type {Record<string, string>} */
+  const env = {};
+  for (const name of INHERITED_ENV) {
+    const value = process.env[name];
+    if (value !== undefined) {
+      env[name] = value;
+    }
+  }
+  return {
+    ...env,
+    CLOUDFLARE_INCLUDE_PROCESS_ENV: "false",
+    WRANGLER_SEND_METRICS: "false",
+    CI: "1",
+    // workerd trusts the fake provider's throwaway certificate
+    NODE_EXTRA_CA_CERTS: certFile,
+  };
 }
 
 /**
@@ -555,8 +579,11 @@ async function scenarioRun(scenario, wrangler) {
   expectStatus(firstRenew, 200, "the renew before the restart");
   const heartbeatBefore = parseTime(firstRenew.body?.heartbeat_deadline_at, "the first renew's deadline");
   const renewedBefore = await readLease(scenario, renewed.leaseId);
-  if (renewedBefore.state !== "running") {
-    fail(`a renewed lease should be running before the restart: ${JSON.stringify(renewedBefore)}`);
+  if (renewedBefore.state !== "running" || renewedBefore.heartbeatDeadlineAt !== heartbeatBefore) {
+    fail(
+      `a renewed lease should be running with the renew's heartbeat deadline ` +
+        `${new Date(heartbeatBefore).toISOString()} before the restart: ${JSON.stringify(renewedBefore)}`,
+    );
   }
 
   const renewedDroplet = fake.dropletNamed(renewed.hostname);
@@ -592,9 +619,14 @@ async function scenarioRun(scenario, wrangler) {
   }
 
   const renewedAfter = await readLease(scenario, renewed.leaseId);
-  if (renewedAfter.state !== "running" || renewedAfter.hardDeadlineAt !== renewed.hardDeadlineAt) {
+  if (
+    renewedAfter.state !== "running" ||
+    renewedAfter.hardDeadlineAt !== renewed.hardDeadlineAt ||
+    renewedAfter.heartbeatDeadlineAt !== heartbeatBefore
+  ) {
     fail(
-      `after the restart ${renewed.leaseId} should be running with its stored hard deadline; ` +
+      `after the restart ${renewed.leaseId} should be running with its stored hard deadline and the ` +
+        `heartbeat deadline of the renew before the crash; ` +
         `before ${JSON.stringify(renewedBefore)}, after ${JSON.stringify(renewedAfter)}`,
     );
   }
@@ -614,19 +646,8 @@ async function scenarioRun(scenario, wrangler) {
     fail(`the retried create made lease ${retried.leaseId} instead of answering ${renewed.leaseId}`);
   }
 
-  // the sweep asks the run object which droplets it claims, from its stored holdings
-  await runSweep();
-  const orphanGone = await waitFor(() => fake.deletesOf(orphan.id).length > 0 && orphan.deleted, 45_000);
-  if (!orphanGone) {
-    fail(`the sweep after the restart did not delete orphan droplet ${orphan.id}`);
-  }
-  if (fake.deletesOf(renewedDroplet.id).length > 0) {
-    fail(`the sweep after the restart deleted ${renewed.leaseId}'s live droplet ${renewedDroplet.id}`);
-  }
-  log(`the sweep deleted orphan droplet ${orphan.id} and kept ${renewed.leaseId}'s droplet`);
-
-  // nothing reads the lapsing lease's run before its deadline, so only its stored alarm can
-  // delete the machine
+  // nothing reads the lapsing lease's run before its machine is deleted, not even the sweep,
+  // so only its stored alarm can delete it
   const lapseWait = shortDeadline + ALARM_SLACK_MS - Date.now();
   log(`waiting up to ${Math.round(lapseWait / 1000)}s for ${lapse.leaseId}'s alarm at its hard deadline`);
   const lapsed = await waitFor(() => fake.deletesOf(lapseDroplet.id).length > 0, lapseWait);
@@ -645,6 +666,17 @@ async function scenarioRun(scenario, wrangler) {
     fail(`${lapse.leaseId} should end on its hard deadline by cloudlease: ${JSON.stringify(lapseView)}`);
   }
   log(`${lapse.leaseId} ended on its hard deadline ${Math.round((deletedAt - shortDeadline) / 1000)}s late`);
+
+  // the sweep asks the run object which droplets it claims, from its stored holdings
+  await runSweep();
+  const orphanGone = await waitFor(() => fake.deletesOf(orphan.id).length > 0 && orphan.deleted, 45_000);
+  if (!orphanGone) {
+    fail(`the sweep after the restart did not delete orphan droplet ${orphan.id}`);
+  }
+  if (fake.deletesOf(renewedDroplet.id).length > 0) {
+    fail(`the sweep after the restart deleted ${renewed.leaseId}'s live droplet ${renewedDroplet.id}`);
+  }
+  log(`the sweep deleted orphan droplet ${orphan.id} and kept ${renewed.leaseId}'s droplet`);
 
   const release = await call("POST", `/v1/leases/${renewed.leaseId}/release`, clientToken, {
     reason: "requested",
@@ -793,7 +825,12 @@ async function main() {
   let passed = false;
 
   const teardown = async () => {
-    await wrangler.kill("SIGTERM").catch(() => {});
+    try {
+      await wrangler.kill("SIGTERM");
+    } catch (error) {
+      passed = false;
+      console.error(`restart-smoke: FAIL: cleanup: ${error instanceof Error ? error.message : error}`);
+    }
     await fake.stop();
   };
   for (const signal of /** @type {const} */ (["SIGINT", "SIGTERM", "SIGHUP"])) {

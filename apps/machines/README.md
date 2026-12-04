@@ -656,17 +656,20 @@ and runs `smoke/restart-smoke.mjs`, which drives a real `wrangler dev` on a fres
 2. It kills wrangler's whole process group with `SIGKILL`, as a crash would, and starts
    wrangler again on the same directory.
 3. From the stored state alone, the first lease is still `running` with the same hard
-   deadline and renews; a retry of its create answers the same lease; the sweep deletes the
-   orphan and keeps the live droplet; with no request touching it, the second run's alarm
+   deadline and the heartbeat deadline of its last renew, and renews; a retry of its create
+   answers the same lease; with no request or sweep touching it, the second run's alarm
    deletes its machine at its hard deadline and the lease ends as `hard_deadline` by
-   `cloudlease`; the first lease releases, its droplet goes and a later renew answers `410`.
-   The provider got exactly one create per machine.
+   `cloudlease`; the sweep then deletes the orphan and keeps the live droplet; the first
+   lease releases, its droplet goes and a later renew answers `410`. The provider got
+   exactly one create per machine.
 
 The Worker talks only to `smoke/fake-provider.mjs`, a DigitalOcean and ntfy fake served over
 HTTPS from the driver's own process on a throwaway certificate that workerd trusts through
 `NODE_EXTRA_CA_CERTS`. The driver writes its own wrangler config, with this one's bindings,
 migrations and cron but a one-class config and tokens of its own, so no real provider or
-secret is involved and nothing is spent. A run takes about 80 seconds.
+secret is involved and nothing is spent: wrangler inherits only `PATH`, `HOME`, the temp
+and locale variables, with `CLOUDFLARE_INCLUDE_PROCESS_ENV=false`, so a provider credential
+in the shell never reaches the Worker. A run takes about 80 seconds.
 
 It listens on port 8797 (`CLOUDLEASE_SMOKE_PORT`) and refuses to start if anything answers
 there. `CLOUDLEASE_SMOKE_HARD_DEADLINE_SECS` lengthens the second run on a slow machine, and
