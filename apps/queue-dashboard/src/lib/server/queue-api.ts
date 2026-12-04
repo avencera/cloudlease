@@ -296,7 +296,7 @@ export async function protocolVersion(
  *
  * A failed lookup means this attempt sent nothing, so it answers `not_sent` and the page,
  * which knows whether an earlier attempt of the same mutation may have landed, decides
- * whether the mutation is settled. A queue the service reports missing settles it.
+ * whether the mutation is settled. Only a queue the service reports missing settles it.
  */
 export async function mutationProtocolVersion(
   event: Event,
@@ -306,7 +306,15 @@ export async function mutationProtocolVersion(
   try {
     return await protocolVersion(event, queueId, cache);
   } catch (error) {
-    if (error instanceof UpstreamFailure && error.status === 404) throw error;
+    // only the queue's own answer that it does not exist settles the mutation; a 404 for
+    // the route itself, as from a queue Worker rolled back past it, says nothing about it
+    if (
+      error instanceof UpstreamFailure &&
+      error.status === 404 &&
+      error.code === 'queue_not_found'
+    ) {
+      throw error;
+    }
     const detail =
       error instanceof UpstreamFailure
         ? error
