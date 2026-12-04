@@ -28,6 +28,7 @@ use cloudlease_provider::http::{
 use serde_json::{Value, json};
 
 use crate::{
+    cloud::Twin,
     store::output_gate,
     world::{Health, Sim, World, acquiring_call, call, ms, secs},
 };
@@ -160,11 +161,10 @@ impl SimHttp {
             (world.now, latency, fate)
         };
         let timeout = u64::try_from(request.timeout.as_millis()).unwrap_or(u64::MAX);
-        // a request slower than its timeout ends at the timeout, acted on or not
-        let (delay, fate) = match fate {
-            Fate::Answered | Fate::Duplicated if latency > timeout => (timeout, Fate::LateAnswer),
-            Fate::LateAnswer | Fate::Unanswered => (latency.min(timeout), fate),
-            _ => (latency.min(timeout), fate),
+        // a request slower than its timeout gets no answer in time, acted on or not
+        let fate = match fate {
+            Fate::Answered | Fate::Duplicated if latency > timeout => Fate::LateAnswer,
+            fate => fate,
         };
         let label = format!(
             "{} {} {}",
@@ -174,7 +174,7 @@ impl SimHttp {
         );
         let apply = move |world: &mut World| {
             if fate.acts() {
-                let before = world.cloud.resources.len();
+                let before: BTreeSet<ResourceId> = world.cloud.resources.keys().cloned().collect();
                 let response = api.serve(world, &request, sent);
                 if fate == Fate::Duplicated {
                     world.stats.duplicated_requests += 1;
@@ -193,13 +193,20 @@ impl SimHttp {
                     if !twins.is_empty() {
                         world.stats.twin_creates.add(api.name());
                         let now = world.now;
-                        world
-                            .cloud
-                            .twins
-                            .extend(twins.into_iter().map(|id| (id, now)));
+                        world.cloud.twins.extend(twins.into_iter().map(|id| {
+                            let twin = Twin {
+                                made: now,
+                                claimed_at: now,
+                            };
+                            (id, twin)
+                        }));
                     }
                 }
-                let created = world.cloud.resources.len() > before;
+                // a billed server, not a Latitude.sh user-data object made on the way to one
+                let created =
+                    world.cloud.resources.iter().any(|(id, resource)| {
+                        !before.contains(id) && resource.tags.kind.is_billed()
+                    });
                 let lost = match fate {
                     Fate::Reset => Err(TransportError::network("sim: connection reset")),
                     Fate::LateAnswer => Err(TransportError::timeout("sim: no answer in time")),
@@ -230,11 +237,27 @@ impl SimHttp {
             }
         };
 
-        if creates {
-            acquiring_call(&self.sim, delay, label, apply).await
-        } else {
-            call(&self.sim, delay, label, apply).await
+        let start = |delay: u64, label: String| {
+            if creates {
+                acquiring_call(&self.sim, delay, label, apply)
+            } else {
+                call(&self.sim, delay, label, apply)
+            }
+        };
+        if !matches!(fate, Fate::LateAnswer | Fate::Unanswered) {
+            return start(latency.min(timeout), label).await;
         }
+        // the provider acts at its own pace while the adapter hears nothing until its
+        // timeout, so a reset, release or alarm may land between the two
+        let waited = format!("{label} timeout");
+        if fate.acts() {
+            drop(start(latency, label));
+        }
+
+        call(&self.sim, timeout, waited, |_| {
+            Err(TransportError::timeout("sim: no answer in time"))
+        })
+        .await
     }
 }
 

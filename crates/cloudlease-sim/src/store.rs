@@ -1,17 +1,23 @@
 //! A run object's storage and alarm in memory, shaped like a Durable Object's
 //!
 //! Writes land in memory at once, where every handler of the object reads them, and reach
-//! durable storage in a write-behind flush. As with Cloudflare's output gate, nothing the
-//! object sends leaves before the writes made ahead of it are flushed: every outbound call
-//! and every handler's answer waits on [`output_gate`] first. A reset (an eviction, a deploy
-//! or a failed flush) drops the object's running handlers and every unflushed write,
-//! including an alarm change.
+//! durable storage in write-behind batches. A batch commits the writes made before it
+//! started, all or none; writes made while it is in flight wait for the next one. As with
+//! Cloudflare's output gate, nothing the object sends leaves before the writes made ahead of
+//! it are committed: every outbound call and every handler's answer waits on
+//! [`output_gate`] first, sharing a batch already in flight that covers its writes. A reset
+//! (an eviction, a deploy or a failed batch) drops the object's running handlers and every
+//! uncommitted write, including an alarm change.
+//!
+//! An alarm handler interrupted by a reset runs again, unless the last alarm change it
+//! committed was a delete: Cloudflare may then skip the retry, so the object must not delete
+//! its alarm while work is pending.
 //!
 //! Faults, all by seed:
 //!
 //! - a write or alarm change fails: it returns an error and resets the object, as a storage
 //!   failure breaks a Durable Object's output gate
-//! - a flush fails, which resets the object
+//! - a batch fails to commit, which resets the object
 //! - the alarm fires late, early (an alarm since moved later still fires at its old time) or
 //!   twice (a fire that completed is delivered again)
 
@@ -43,6 +49,19 @@ pub(crate) struct Tables {
     pub(crate) records: BTreeMap<Generation, MachineRecord>,
     pub(crate) holdings: BTreeMap<Generation, Holding<MachineKind>>,
     pub(crate) alarm: Option<u64>,
+    /// Bumped by every alarm set or delete, so a batch overwrites the committed alarm only
+    /// when it changed it, and never brings back an alarm whose handler already started
+    pub(crate) alarm_version: u64,
+    /// The alarm handler run, counted by [`ObjectState::alarm_runs`], whose last alarm
+    /// change was a delete
+    pub(crate) alarm_deleted: Option<u64>,
+}
+
+/// A batch of writes on its way to durable storage
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Flushing {
+    /// When it commits or fails
+    done_at: u64,
 }
 
 /// One run object in the world
@@ -50,14 +69,20 @@ pub(crate) struct Tables {
 pub(crate) struct ObjectState {
     /// What survives a reset
     pub(crate) durable: Tables,
-    /// What handlers read and write: the durable tables plus every write not yet flushed
+    /// What handlers read and write: the durable tables plus every write not yet committed
     pub(crate) memory: Tables,
-    /// Whether memory holds writes the durable tables lack
-    pub(crate) dirty: bool,
-    /// Bumped by every reset, so a flush started before one never lands after it
+    /// Writes applied to memory, counted across resets
+    pub(crate) written: u64,
+    /// The last write the durable tables hold
+    pub(crate) committed: u64,
+    /// The batch in flight, if any
+    pub(crate) flushing: Option<Flushing>,
+    /// Bumped by every reset, so a batch started before one never lands after it
     pub(crate) epoch: u64,
     /// Whether an alarm handler is running; Cloudflare never runs two at once
     pub(crate) alarm_running: bool,
+    /// Alarm handlers started so far
+    pub(crate) alarm_runs: u64,
     /// Fires that do not consume the set alarm: an early fire of an alarm since moved later,
     /// and a completed fire delivered again
     pub(crate) extra_fires: BTreeSet<u64>,
@@ -66,11 +91,28 @@ pub(crate) struct ObjectState {
     /// Failed alarm handlers in a row, which Cloudflare retries with backoff
     pub(crate) alarm_failures: u32,
     /// A write failed and the reset it causes is pending, so no further write lands and
-    /// nothing more is flushed
+    /// nothing more is committed
     pub(crate) broken: bool,
 }
 
 impl ObjectState {
+    /// Whether memory holds writes the durable tables lack
+    pub(crate) const fn dirty(&self) -> bool {
+        self.written > self.committed
+    }
+
+    /// Commits a batch's snapshot of the tables, which hold every write up to `upto`
+    fn commit(&mut self, mut snapshot: Tables, upto: u64) {
+        // a batch that did not change the alarm keeps the committed one, which a handler
+        // start may have used up since the snapshot
+        if snapshot.alarm_version == self.durable.alarm_version {
+            snapshot.alarm = self.durable.alarm;
+            snapshot.alarm_deleted = self.durable.alarm_deleted;
+        }
+        self.durable = snapshot;
+        self.committed = self.committed.max(upto);
+    }
+
     /// When the next alarm handler starts, whatever starts it
     pub(crate) fn next_fire(&self, now: u64) -> Option<u64> {
         if self.alarm_running {
@@ -123,26 +165,32 @@ impl World {
             return Err(WriteFailed(what));
         }
         let state = self.object(owner);
-        state.dirty = true;
+        state.written += 1;
 
         Ok(change(&mut state.memory))
     }
 
-    /// Resets an object: its unflushed writes are lost and an interrupted alarm runs again
+    /// Resets an object: its uncommitted writes are lost and an interrupted alarm runs again,
+    /// unless it had committed a delete of the alarm
     ///
     /// The driver cancels the object's handlers.
     pub(crate) fn reset_object(&mut self, owner: &OwnerId) {
         let now = self.now;
         let state = self.object(owner);
-        let lost = state.dirty;
+        let lost = state.dirty();
         state.memory = state.durable.clone();
-        state.dirty = false;
+        state.committed = state.written;
+        state.flushing = None;
         state.broken = false;
         state.epoch += 1;
         state.late_until = None;
         state.extra_fires.clear();
-        if state.alarm_running {
-            state.alarm_running = false;
+        let interrupted = std::mem::take(&mut state.alarm_running);
+        // a handler that committed a delete of its own alarm may get no retry
+        let deleted = state.durable.alarm_deleted == Some(state.alarm_runs);
+        if interrupted && deleted {
+            self.stats.unretried_alarms += 1;
+        } else if interrupted {
             // Cloudflare retries an interrupted alarm, first after two seconds
             let retry = now + secs(2);
             for tables in [&mut state.memory, &mut state.durable] {
@@ -159,37 +207,72 @@ impl World {
 /// Waits until every write the object made so far is durable, as Cloudflare holds an
 /// object's outbound messages until then
 ///
-/// A flush that fails resets the object, so the caller never runs on: the driver cancels
-/// every handler of a reset object before polling again. A caller outside the object, such
-/// as the sweep asking it, waits for a pending reset and then reads what survived it.
+/// A batch already in flight that holds those writes is waited on rather than started
+/// again; otherwise a new batch takes a snapshot of memory now. A batch that fails resets
+/// the object, so the caller never runs on: the driver cancels every handler of a reset
+/// object before polling again. A caller outside the object, such as the sweep asking it,
+/// waits for a pending reset and then reads what survived it.
 pub(crate) async fn output_gate(sim: &Sim, owner: &OwnerId) {
-    while sim.borrow_mut().object(owner).broken {
-        call(sim, 1, format!("wait for {owner} to reset"), |_| ()).await;
+    let target = sim.borrow_mut().object(owner).written;
+    loop {
+        let (state, now) = {
+            let mut world = sim.borrow_mut();
+            let now = world.now;
+            let state = world.object(owner);
+            (
+                (state.broken, state.committed, state.flushing, state.epoch),
+                now,
+            )
+        };
+        match state {
+            (true, ..) => {
+                call(sim, 1, format!("wait for {owner} to reset"), |_| ()).await;
+            }
+            (false, committed, ..) if committed >= target => return,
+            // a batch in flight commits or fails before the next one starts
+            (false, _, Some(flushing), _) => {
+                call(
+                    sim,
+                    flushing.done_at.saturating_sub(now),
+                    format!("wait for {owner}'s batch"),
+                    |_| (),
+                )
+                .await;
+            }
+            (false, _, None, epoch) => flush(sim, owner, epoch).await,
+        }
     }
-    let (dirty, epoch, delay) = {
+}
+
+/// Commits a snapshot of the object's writes so far, or resets it when the seed fails the
+/// batch
+async fn flush(sim: &Sim, owner: &OwnerId, epoch: u64) {
+    let (delay, snapshot, upto) = {
         let mut world = sim.borrow_mut();
         let delay = world.rng.range(1, 30);
+        let now = world.now;
         let state = world.object(owner);
-        (state.dirty, state.epoch, delay)
+        let upto = state.written;
+        state.flushing = Some(Flushing {
+            done_at: now + delay,
+        });
+        (delay, state.memory.clone(), upto)
     };
-    if !dirty {
-        return;
-    }
     let owner = owner.clone();
 
     call(sim, delay, format!("flush {owner}"), move |world| {
         if world.object(&owner).epoch != epoch {
             return;
         }
+        world.object(&owner).flushing = None;
         if world.storage_faults && world.rng.chance(5) {
             world.log(format!("{owner}: flush failed"));
             world.stats.failed_flushes += 1;
+            world.object(&owner).broken = true;
             world.resets.push(owner);
             return;
         }
-        let state = world.object(&owner);
-        state.durable = state.memory.clone();
-        state.dirty = false;
+        world.object(&owner).commit(snapshot, upto);
     })
     .await;
 }
@@ -322,6 +405,8 @@ impl Alarm for SimAlarm {
             return Ok(());
         }
         let previous = world.write(&owner, "alarm set", |tables| {
+            tables.alarm_version += 1;
+            tables.alarm_deleted = None;
             tables.alarm.replace(alarm.as_millis())
         })?;
         // an alarm moved later may still fire once at its old time
@@ -339,8 +424,13 @@ impl Alarm for SimAlarm {
 
     async fn delete(&self) -> Result<(), WriteFailed> {
         let owner = self.owner.clone();
-        self.sim
-            .borrow_mut()
-            .write(&owner, "alarm delete", |tables| tables.alarm = None)
+        let mut world = self.sim.borrow_mut();
+        let state = world.object(&owner);
+        let handler = state.alarm_running.then_some(state.alarm_runs);
+        world.write(&owner, "alarm delete", |tables| {
+            tables.alarm = None;
+            tables.alarm_version += 1;
+            tables.alarm_deleted = handler;
+        })
     }
 }

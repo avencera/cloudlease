@@ -81,8 +81,8 @@ impl PerProvider {
 /// How often the run went down each fault path, so a test can show they are exercised
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Stats {
-    /// Creates whose resource the provider made but whose response was lost to a reset or a
-    /// timeout, by provider
+    /// Creates of a billed resource the provider made but whose response was lost to a reset
+    /// or a timeout, by provider
     pub lost_creates: PerProvider,
     /// Provider requests the network delivered twice
     pub duplicated_requests: u64,
@@ -107,8 +107,11 @@ pub struct Stats {
     pub lost_writes: u64,
     /// Storage writes and alarm changes that failed
     pub failed_writes: u64,
-    /// Flushes that failed and reset their object
+    /// Write batches that failed to commit and reset their object
     pub failed_flushes: u64,
+    /// Alarm handlers a reset interrupted after they committed a delete of the alarm, which
+    /// Cloudflare may then not retry
+    pub unretried_alarms: u64,
     /// Alarms that fired at a time they had since been moved from
     pub early_alarms: u64,
     /// Alarms delivered late
@@ -204,6 +207,26 @@ impl World {
             next_op: 0,
             trace: VecDeque::with_capacity(TRACE_TAIL),
             verbose,
+        }
+    }
+
+    /// Marks each twin its holding still claims as claimed now, which the sweep rightly
+    /// leaves alone
+    pub(crate) fn note_claimed_twins(&mut self) {
+        let now = self.now;
+        for (id, twin) in &mut self.cloud.twins {
+            let Some(resource) = self.cloud.resources.get(id) else {
+                continue;
+            };
+            let tags = &resource.tags;
+            let claimed = self
+                .objects
+                .get(&tags.owner)
+                .and_then(|state| state.memory.holdings.get(&tags.generation))
+                .is_some_and(|holding| holding.claims(id, tags, at(now)));
+            if claimed {
+                twin.claimed_at = now;
+            }
         }
     }
 
