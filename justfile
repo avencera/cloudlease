@@ -27,6 +27,13 @@ test-worker:
     pnpm run test:machines
     pnpm run test:queue
 
+# build the machines Worker and drive it under wrangler dev across a crash mid-lease,
+# against a fake DigitalOcean (apps/machines/smoke)
+machines-restart-smoke:
+    pnpm install --frozen-lockfile
+    pnpm run build:machines
+    node --no-deprecation apps/machines/smoke/restart-smoke.mjs
+
 # test, lint, format-check and type-check the command-only Modal adapter
 test-modal:
     cd providers/modal && uv run --locked --group dev pytest
@@ -43,4 +50,4 @@ test-dashboard:
     pnpm --dir apps/queue-dashboard build
 
 # everything CI runs
-check: fmt clippy test test-worker test-modal test-dashboard
+check: fmt clippy test test-worker machines-restart-smoke test-modal test-dashboard
