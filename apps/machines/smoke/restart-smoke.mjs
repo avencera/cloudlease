@@ -41,6 +41,12 @@ const PORT = positiveInt("CLOUDLEASE_SMOKE_PORT", 8797);
 // the second lease's run ends this long after it opens; long enough for the restart, short
 // enough that the run takes a couple of minutes
 const HARD_DEADLINE_SECS = positiveInt("CLOUDLEASE_SMOKE_HARD_DEADLINE_SECS", 75);
+// every lease renews within this window, which must outlast the wait for the hard deadline
+const HEARTBEAT_TTL_SECS = 600;
+if (HARD_DEADLINE_SECS > HEARTBEAT_TTL_SECS / 2) {
+  console.error(`restart-smoke: CLOUDLEASE_SMOKE_HARD_DEADLINE_SECS may be at most ${HEARTBEAT_TTL_SECS / 2}`);
+  process.exit(2);
+}
 // how long after a hard deadline the run object's alarm may take to delete the machine
 const ALARM_SLACK_MS = 45_000;
 const READY_TIMEOUT_MS = 120_000;
@@ -762,8 +768,8 @@ function smokeConfig() {
     // longer than the run, so only the hard deadline and explicit releases end leases; the
     // boot grace is the longer, so a stored renew moves a lease's heartbeat deadline earlier
     // than its create's and a lost one shows
-    heartbeat_ttl_secs: 300,
-    boot_grace_secs: 600,
+    heartbeat_ttl_secs: HEARTBEAT_TTL_SECS,
+    boot_grace_secs: 900,
     classes: {
       [CLASS]: {
         region: "nyc3",
