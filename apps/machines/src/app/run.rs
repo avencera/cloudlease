@@ -11,7 +11,7 @@ use cloudlease_machines::{
     alert::Alert,
     config::{MachineClass, MachinesConfig},
     ids::{ClassName, RequestId},
-    object::{self, Host, Level, RunObject},
+    object::{self, Host, Level, ObjectError, RunObject},
     provider::MachineKind,
     run::{MachineRecord, RunRecord},
     spend::{IndexedRun, SpendWindow},
@@ -72,7 +72,7 @@ impl DurableObject for Run {
             let alarm = ObjectAlarm(&storage);
             let spend = RunObject::new(&host, &stores, &alarm)
                 .spend(window)
-                .map_err(|error| worker::Error::RustError(error.to_string()))?;
+                .map_err(raise)?;
             return match spend {
                 Some(spend) => answer(200, &spend).or_else(|error| error_response(&error)),
                 None => error_response(&ApiError::new(ErrorCode::RunNotFound, "no such run")),
@@ -109,9 +109,20 @@ impl DurableObject for Run {
         RunObject::new(&host, &stores, &ObjectAlarm(&storage))
             .alarm()
             .await
-            .map_err(|error| worker::Error::RustError(error.to_string()))?;
+            .map_err(raise)?;
 
         Response::empty()
+    }
+}
+
+/// Raises a run object failure from the Worker, a storage exception as it came
+fn raise(error: ObjectError) -> worker::Error {
+    match error {
+        ObjectError::Store(error) => match error.downcast::<CloudleaseError>() {
+            Ok(error) => (*error).into(),
+            Err(error) => worker::Error::RustError(error.to_string()),
+        },
+        other => worker::Error::RustError(other.to_string()),
     }
 }
 

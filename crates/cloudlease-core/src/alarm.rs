@@ -87,6 +87,9 @@ pub trait Alarm {
     type Error;
 
     /// Reads the set alarm, or `None` when none is set
+    ///
+    /// Inside an alarm handler the alarm being delivered is already cleared, so this reads
+    /// `None` there until the handler sets another.
     fn get(&self) -> impl Future<Output = Result<Option<UnixMillis>, Self::Error>>;
 
     /// Sets the alarm, replacing any set before
