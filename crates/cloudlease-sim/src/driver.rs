@@ -443,8 +443,11 @@ impl Driver {
         } else {
             // the alarm is used up as its handler starts, and set again only by the handler
             state.late_until = None;
-            state.memory.alarm = None;
             state.durable.alarm = None;
+            // a change still on its way to storage lands after the handler starts
+            if state.memory.alarm_version == state.durable.alarm_version {
+                state.memory.alarm = None;
+            }
         }
         let state = world.object(owner);
         state.alarm_running = true;

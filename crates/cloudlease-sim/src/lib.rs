@@ -18,9 +18,9 @@
 //!
 //! - the gate never holds more units than its limit, nor two permits for one generation
 //! - no permit an object holds is counted for another object or held by one too
-//! - every billed resource still running is counted by its own machine's permit at the run's
-//!   units, and no machine bills for two of one kind, so a permit is never returned, by its
-//!   object or by the sweep, while its server can still bill
+//! - every billed resource still running belongs to an admitted machine and is counted by
+//!   its permit at the run's units, and no machine bills for two, so a permit is never
+//!   returned, by its object or by the sweep, while its server can still bill
 //! - no resource outlives the holding that recorded it as released
 //! - every object with a lease, a release, a pending create or a permit return pending has
 //!   an alarm in time, and an alarm pass ends every expired lease before its first provider

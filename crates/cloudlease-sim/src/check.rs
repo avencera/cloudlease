@@ -96,8 +96,8 @@ fn permits(world: &World) -> Result<(), String> {
     Ok(())
 }
 
-/// Every billed resource is counted by its own machine's permit at the run's units, no
-/// machine bills twice for one kind, and no resource outlives its released holding
+/// Every billed resource is counted by its own admitted machine's permit at the run's units,
+/// no machine bills for two, and no resource outlives its released holding
 fn resources(world: &World) -> Result<(), String> {
     let permits: BTreeMap<PermitKey, &Permit> = world
         .gate
@@ -136,23 +136,29 @@ fn resources(world: &World) -> Result<(), String> {
                 ));
             };
             let state = world.objects.get(&tags.owner);
-            let admitted = state
+            // the machine is admitted, its permit stored, before any create is sent
+            let Some(admitted) = state
                 .and_then(|state| state.memory.records.get(&tags.generation))
-                .and_then(|record| record.admitted());
-            if let Some(admitted) = admitted
-                && admitted.permit != permit.permit_id
-            {
+                .and_then(|record| record.admitted())
+            else {
+                return Err(format!(
+                    "billed {:?} {id} of {}/{} runs with no admitted machine record",
+                    tags.kind, tags.owner, tags.generation
+                ));
+            };
+            if admitted.permit != permit.permit_id {
                 return Err(format!(
                     "billed {:?} {id} of {}/{} is counted by {}, but its machine holds {}",
                     tags.kind, tags.owner, tags.generation, permit.permit_id, admitted.permit
                 ));
             }
-            let units = state
-                .and_then(|state| state.memory.run.as_ref())
-                .map(|run| run.gate_units);
-            if let Some(units) = units
-                && permit.units != units
-            {
+            let Some(run) = state.and_then(|state| state.memory.run.as_ref()) else {
+                return Err(format!(
+                    "billed {:?} {id} of {}/{} runs with no run record",
+                    tags.kind, tags.owner, tags.generation
+                ));
+            };
+            if permit.units != run.gate_units {
                 return Err(format!(
                     "billed {:?} {id} of {}/{} is counted by {} at {} units, not the run's {}",
                     tags.kind,
@@ -160,10 +166,11 @@ fn resources(world: &World) -> Result<(), String> {
                     tags.generation,
                     permit.permit_id,
                     permit.units.get(),
-                    units.get()
+                    run.gate_units.get()
                 ));
             }
-            if let Some(other) = billed.insert((key, tags.kind), id) {
+            // a machine is one billed server, whatever its kind
+            if let Some(other) = billed.insert(key, id) {
                 return Err(format!(
                     "billed {:?} {id} and {other} both belong to {}/{}, which one permit counts",
                     tags.kind, tags.owner, tags.generation
