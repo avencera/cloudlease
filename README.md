@@ -242,20 +242,25 @@ machines, renew and release leases with the token hashes the objects stored, and
 runs. Each seed runs six simulated hours of work and four of drain.
 
 Run object storage behaves like a Durable Object's: writes land in memory at once and reach
-durable storage in a flush, and nothing an object sends leaves before the writes ahead of
-it are flushed. A failed write or flush resets the object, as do seeded evictions, and a
-reset drops its running handlers and every write not yet flushed. Alarms are consumed when
-they fire, may fire late, at a time they were since moved from, or twice, and a failed or
-interrupted handler is retried as Cloudflare retries it.
+durable storage in batches, each committing the writes made before it started, all or
+none, and nothing an object sends leaves before the writes ahead of it are committed. A
+failed write or batch resets the object, as do seeded evictions, and a reset drops its
+running handlers and every write not yet committed. Alarms are consumed when they fire, may
+fire late, at a time they were since moved from, or twice, and a failed or interrupted
+handler is retried as Cloudflare retries it, except an interrupted handler that had
+committed a delete of its alarm, which Cloudflare may not retry.
 
 The HTTP transport fails requests with 5xx, 429 with `Retry-After`, refused connections and
 timeouts before the provider acts, and loses the answer to a reset or timeout after it acts,
-so every adapter meets creates that succeeded upstream with their response lost. Requests
+so every adapter meets creates that succeeded upstream with their response lost. A request
+that gets no answer fails at the adapter's timeout, while the provider acts at its own
+pace, before or after it. Requests
 that are not creates may be delivered twice. The fake APIs keep new resources out of lists
 for up to 85 seconds (inside the 120 second `TAG_SEARCH_SETTLE`), answer lists from a
 snapshot taken any time during the call, page, delete slowly, refuse creates for stock and
 reclaim servers, and the weather goes through spells of degraded service and outage. Calls
-between objects fail or lose their answers.
+between objects fail or lose their answers. The fake phoenixNAP API fails the run on a
+deprovision that does not ask to delete the server's IP blocks, which would go on billing.
 
 Two faults break the provider contract cloudlease relies on, so they are off by default and
 show what the gap costs:
@@ -266,19 +271,22 @@ show what the gap costs:
 - `DST_FAULTS=twin-creates`: a create delivered twice makes a second resource, even after a
   first delivery refused for stock. No holding records the twin, so it may outlive its
   holding's release, and a billed twin may run after its permit is returned, until the sweep
-  deletes it as unclaimed. The checks then require every twin gone within 20 minutes of
-  healthy weather. EC2 makes no twins, since its client token returns the first answer
+  deletes it as unclaimed. The checks then require every twin gone within 20 minutes of the
+  later of healthy weather and its holding last claiming it, as a slot whose create answer
+  was lost claims every resource of its kind. EC2 makes no twins, since its client token
+  returns the first answer
 
 `just test` runs the fixed seeds with each of them on as well.
 
 After every step the run checks that the gate stays within its limit with one permit per
 generation, that no permit an object holds is counted for or held by another, that every
-running billed server is counted by a permit, that no resource outlives a holding released
-as gone, that every object with work pending has an alarm in time and ends expired leases
-before its first provider call, and that no lease stays leased more than 15 minutes past
-its expiry. After the drain nothing may still be taking a permit or creating a resource,
-nothing may be left in the cloud, and every holding must be released and every permit
-returned.
+running billed server is counted by its own machine's permit at the run's units and no
+machine bills for two servers of one kind, that no resource outlives a holding released as
+gone, that every object with work pending, a pending create included, has an alarm in time
+and ends expired leases before its first provider call, and that no lease stays leased more
+than 15 minutes past its expiry. After the drain nothing may still be taking a permit or
+creating a resource, nothing may be left in the cloud, no create may still be pending, and
+every holding must be released and every permit returned.
 
 ```sh
 just test   # includes 64 fixed seeds per mode, about 30 seconds in a debug build
@@ -287,9 +295,10 @@ DST_SEED=42 cargo test -p cloudlease-sim --test dst -- --exact replay --nocaptur
 ```
 
 A failure prints its seed, the broken invariant, the last 80 events and a replay command
-like the last line, which prints every event of that seed. The command also carries any
-setting the run changed: `DST_FAULTS`, `DST_SABOTAGE`, `DST_ACTIVE_MS` or `DST_DRAIN_MS`, and
-`just dst` takes `DST_FAULTS` and `DST_SABOTAGE` too. The sabotages (`return-permit-on-release`,
+like the last line, which prints every event of that seed. The command also sets
+`DST_ACTIVE_MS`, `DST_DRAIN_MS`, `DST_FAULTS` and `DST_SABOTAGE`, empty ones too, so nothing
+exported in the shell changes the replay, and `just dst` takes `DST_FAULTS` and
+`DST_SABOTAGE` too. The sabotages (`return-permit-on-release`,
 `keep-permits`, `alarm-never-earlier`) break the app on purpose to show the checks catch it.
 Add a seed that once failed to `REGRESSIONS` in `crates/cloudlease-sim/tests/dst.rs` after
 fixing it.

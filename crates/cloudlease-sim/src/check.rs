@@ -7,14 +7,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cloudlease_core::{
     alarm::FAILED_ALARM_RETRY,
-    capacity::PermitKey,
+    capacity::{Permit, PermitKey},
     holding::HoldingState,
     ids::{Generation, OwnerId, PermitId},
     lease::Lease,
     time::UnixMillis,
 };
 
-use cloudlease_machines::run::Admission;
+use cloudlease_machines::{object::PENDING_EXPIRY, run::Admission};
 
 use crate::world::{Health, World, elapsed, mins, ms};
 
@@ -25,12 +25,14 @@ use crate::world::{Health, World, elapsed, mins, ms};
 /// waits for that pass to finish; no pass may take longer than this.
 pub const MAX_EXPIRY_LAG: u64 = mins(15);
 
-/// How long a twin a create delivered twice may live in healthy weather, which the sweep
-/// bounds: it runs every five minutes, lists a resource within 85 seconds and deletes what no
-/// holding claims, though a call it needs may still fail now and then
+/// How long a twin a create delivered twice may live in healthy weather once no holding
+/// claims it, which the sweep bounds: it runs every five minutes, lists a resource within 85
+/// seconds and deletes what no holding claims, though a call it needs may still fail now and
+/// then
 ///
-/// An outage stops the sweep, so the time counts from the later of the twin's create and the
-/// weather's last turn to healthy.
+/// A slot whose create answer was lost claims every resource of its kind until the lease
+/// ends, and an outage stops the sweep, so the time counts from the latest of the twin's
+/// create, the last time its holding claimed it and the weather's last turn to healthy.
 pub const MAX_TWIN_LIFE: u64 = mins(20);
 
 /// Checks the invariants that hold after every step
@@ -94,27 +96,29 @@ fn permits(world: &World) -> Result<(), String> {
     Ok(())
 }
 
-/// Every billed resource is counted by a permit, and none outlives its released holding
+/// Every billed resource is counted by its own machine's permit at the run's units, no
+/// machine bills twice for one kind, and no resource outlives its released holding
 fn resources(world: &World) -> Result<(), String> {
-    let keys: BTreeSet<PermitKey> = world
+    let permits: BTreeMap<PermitKey, &Permit> = world
         .gate
         .permits
         .values()
-        .map(|permit| permit.key())
+        .map(|permit| (permit.key(), permit))
         .collect();
+    let mut billed = BTreeMap::new();
     for (id, resource) in world.cloud.live(world.now) {
         let tags = &resource.tags;
         // no holding records a twin, so only the sweep removes it, within a bound
-        if let Some(made) = world.cloud.twins.get(id) {
-            let since = (*made).max(world.healthy_since);
+        if let Some(twin) = world.cloud.twins.get(id) {
+            let since = twin.made.max(twin.claimed_at).max(world.healthy_since);
             if world.health == Health::Healthy && world.now > since + MAX_TWIN_LIFE {
                 return Err(format!(
-                    "{:?} {id}, a twin of {}/{} made at {}, is still there {} minutes into \
-                     healthy weather",
+                    "{:?} {id}, a twin of {}/{} made at {}, is still there {} minutes after \
+                     the later of its holding last claiming it and the weather turning healthy",
                     tags.kind,
                     tags.owner,
                     tags.generation,
-                    elapsed(*made),
+                    elapsed(twin.made),
                     (world.now - since) / mins(1)
                 ));
             }
@@ -124,11 +128,47 @@ fn resources(world: &World) -> Result<(), String> {
             owner_id: tags.owner.clone(),
             generation: tags.generation,
         };
-        if tags.kind.is_billed() && !keys.contains(&key) {
-            return Err(format!(
-                "billed {:?} {id} of {}/{} runs with no permit counting it",
-                tags.kind, tags.owner, tags.generation
-            ));
+        if tags.kind.is_billed() {
+            let Some(permit) = permits.get(&key) else {
+                return Err(format!(
+                    "billed {:?} {id} of {}/{} runs with no permit counting it",
+                    tags.kind, tags.owner, tags.generation
+                ));
+            };
+            let state = world.objects.get(&tags.owner);
+            let admitted = state
+                .and_then(|state| state.memory.records.get(&tags.generation))
+                .and_then(|record| record.admitted());
+            if let Some(admitted) = admitted
+                && admitted.permit != permit.permit_id
+            {
+                return Err(format!(
+                    "billed {:?} {id} of {}/{} is counted by {}, but its machine holds {}",
+                    tags.kind, tags.owner, tags.generation, permit.permit_id, admitted.permit
+                ));
+            }
+            let units = state
+                .and_then(|state| state.memory.run.as_ref())
+                .map(|run| run.gate_units);
+            if let Some(units) = units
+                && permit.units != units
+            {
+                return Err(format!(
+                    "billed {:?} {id} of {}/{} is counted by {} at {} units, not the run's {}",
+                    tags.kind,
+                    tags.owner,
+                    tags.generation,
+                    permit.permit_id,
+                    permit.units.get(),
+                    units.get()
+                ));
+            }
+            if let Some(other) = billed.insert((key, tags.kind), id) {
+                return Err(format!(
+                    "billed {:?} {id} and {other} both belong to {}/{}, which one permit counts",
+                    tags.kind, tags.owner, tags.generation
+                ));
+            }
         }
         let released = world
             .objects
@@ -192,7 +232,25 @@ fn alarms(world: &World) -> Result<(), String> {
                 ));
             }
         }
-        if state.alarm_running || alarm.is_some() {
+        if state.alarm_running {
+            continue;
+        }
+        // a pending create's slot is freed by the alarm that finds it stale
+        for (generation, record) in &state.memory.records {
+            if let Admission::Pending { since } = record.admission {
+                let due = ms(PENDING_EXPIRY)
+                    .saturating_add(since.as_millis())
+                    .max(now);
+                if alarm.is_none_or(|alarm| alarm > due + ms(FAILED_ALARM_RETRY)) {
+                    return Err(format!(
+                        "{owner}/{generation} is pending until {} but the alarm is {}",
+                        elapsed(due),
+                        alarm_text(alarm)
+                    ));
+                }
+            }
+        }
+        if alarm.is_some() {
             continue;
         }
         for (generation, record) in &state.memory.records {
@@ -263,6 +321,15 @@ pub(crate) fn drained<'a>(
         return Err(format!("resources leaked: {}", live.join(", ")));
     }
     for (owner, state) in &world.objects {
+        // a pending create whose gate call failed holds a run slot until an alarm drops it
+        if let Some((generation, _)) = state
+            .memory
+            .records
+            .iter()
+            .find(|(_, record)| matches!(record.admission, Admission::Pending { .. }))
+        {
+            return Err(format!("{owner}/{generation} is still pending"));
+        }
         for holding in state.memory.holdings.values() {
             if !holding.is_released() {
                 return Err(format!(

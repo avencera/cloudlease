@@ -35,7 +35,7 @@ use crate::{
 };
 
 /// The settings of one simulated run
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Config {
     /// How long clients keep opening runs and creating machines and the cloud keeps failing
     pub active: Duration,
@@ -80,8 +80,9 @@ pub struct Summary {
 }
 
 impl Config {
-    /// Applies the settings a replay command carries, read through `var`: `DST_FAULTS`,
-    /// `DST_SABOTAGE`, and `DST_ACTIVE_MS` and `DST_DRAIN_MS` for non-default durations
+    /// Applies the settings a replay command carries, read through `var`: `DST_FAULTS` and
+    /// `DST_SABOTAGE`, off when unset, and `DST_ACTIVE_MS` and `DST_DRAIN_MS`, left as they
+    /// are when unset
     pub fn with_env(self, var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let mut faults = Faults::default();
         for fault in var("DST_FAULTS").as_deref().unwrap_or_default().split(',') {
@@ -121,16 +122,11 @@ impl Config {
     }
 
     /// The command that replays `seed` under this configuration with every event printed
+    ///
+    /// It sets every setting [`Config::with_env`] reads, defaults and empty values too, so
+    /// a setting exported in the shell cannot change the replay.
     #[must_use]
     pub fn replay_command(&self, seed: u64) -> String {
-        let default = Self::default();
-        let mut settings = String::new();
-        if self.active != default.active {
-            settings.push_str(&format!("DST_ACTIVE_MS={} ", self.active.as_millis()));
-        }
-        if self.drain != default.drain {
-            settings.push_str(&format!("DST_DRAIN_MS={} ", self.drain.as_millis()));
-        }
         let faults: Vec<&str> = [
             (self.faults.id_read_lag, "id-read-lag"),
             (self.faults.twin_creates, "twin-creates"),
@@ -138,22 +134,19 @@ impl Config {
         .into_iter()
         .filter_map(|(on, name)| on.then_some(name))
         .collect();
-        if !faults.is_empty() {
-            settings.push_str(&format!("DST_FAULTS={} ", faults.join(",")));
-        }
-        match self.sabotage {
-            Some(Sabotage::ReturnPermitOnRelease) => {
-                settings.push_str("DST_SABOTAGE=return-permit-on-release ");
-            }
-            Some(Sabotage::KeepPermits) => settings.push_str("DST_SABOTAGE=keep-permits "),
-            Some(Sabotage::AlarmNeverEarlier) => {
-                settings.push_str("DST_SABOTAGE=alarm-never-earlier ");
-            }
-            None => {}
-        }
+        let sabotage = match self.sabotage {
+            Some(Sabotage::ReturnPermitOnRelease) => "return-permit-on-release",
+            Some(Sabotage::KeepPermits) => "keep-permits",
+            Some(Sabotage::AlarmNeverEarlier) => "alarm-never-earlier",
+            None => "",
+        };
 
         format!(
-            "{settings}DST_SEED={seed} cargo test -p cloudlease-sim --test dst -- --exact replay --nocapture"
+            "DST_ACTIVE_MS={} DST_DRAIN_MS={} DST_FAULTS={} DST_SABOTAGE={sabotage} \
+             DST_SEED={seed} cargo test -p cloudlease-sim --test dst -- --exact replay --nocapture",
+            self.active.as_millis(),
+            self.drain.as_millis(),
+            faults.join(","),
         )
     }
 }
@@ -386,6 +379,7 @@ impl Driver {
             self.poll();
             self.apply_resets();
             self.summary.steps += 1;
+            self.sim.borrow_mut().note_claimed_twins();
             {
                 let world = self.sim.borrow();
                 // a write that failed reset the object before the pass could store its expiries
@@ -452,7 +446,9 @@ impl Driver {
             state.memory.alarm = None;
             state.durable.alarm = None;
         }
-        world.object(owner).alarm_running = true;
+        let state = world.object(owner);
+        state.alarm_running = true;
+        state.alarm_runs += 1;
         world.log(format!(
             "{owner}: alarm{}",
             if extra.is_some() { " (extra)" } else { "" }

@@ -40,3 +40,13 @@ pub(crate) fn block_on<F: Future>(sim: &Sim, future: F) -> F::Output {
         world.complete_next();
     }
 }
+
+/// Completes every call still in flight, such as a create the provider acts on after the
+/// adapter gave up waiting for it
+pub(crate) fn settle(sim: &Sim) {
+    let mut world = sim.borrow_mut();
+    while let Some(due) = world.next_op_at() {
+        world.now = due;
+        world.complete_next();
+    }
+}

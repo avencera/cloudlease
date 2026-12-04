@@ -2,8 +2,9 @@
 //!
 //! - `cargo test -p cloudlease-sim --test dst` runs the fixed seeds
 //! - `DST_SEED=<seed> cargo test -p cloudlease-sim --test dst -- --exact replay --nocapture` replays
-//!   one seed and prints every event; a failure's replay line also carries `DST_FAULTS`,
-//!   `DST_SABOTAGE`, `DST_ACTIVE_MS` or `DST_DRAIN_MS` when its run set them
+//!   one seed and prints every event; a failure's replay line also sets `DST_ACTIVE_MS`,
+//!   `DST_DRAIN_MS`, `DST_FAULTS` and `DST_SABOTAGE`, so nothing exported in the shell
+//!   changes the replay
 //! - `DST_SEEDS=<count> [DST_SEED_START=<first>] cargo test --release -p cloudlease-sim
 //!   --test dst seed_sweep -- --ignored --nocapture` runs many more seeds, under the same
 //!   `DST_FAULTS` and `DST_SABOTAGE` settings a replay takes
@@ -16,7 +17,11 @@ use cloudlease_sim::{Config, Failure, Faults, PerProvider, Sabotage, Stats, run}
 const FIXED_SEEDS: u64 = 64;
 
 /// Seeds that once broke an invariant, kept so the fix stays fixed
-const REGRESSIONS: &[u64] = &[];
+///
+/// - 65: an alarm pass deleted the alarm, as no holding needed it, before returning a
+///   permit; a reset during the gate call then left the record waiting with no alarm, since
+///   Cloudflare may not retry a handler that deleted its own alarm
+const REGRESSIONS: &[u64] = &[65];
 
 fn env_u64(name: &str) -> Option<u64> {
     let value = env::var(name).ok()?;
@@ -126,7 +131,8 @@ fn a_permit_returned_before_deletion_is_caught() {
         "{failure}"
     );
     let replay = format!(
-        "DST_SABOTAGE=return-permit-on-release DST_SEED={} cargo test -p cloudlease-sim",
+        "DST_FAULTS= DST_SABOTAGE=return-permit-on-release DST_SEED={} cargo test -p \
+         cloudlease-sim",
         failure.seed
     );
     assert!(failure.to_string().contains(&replay), "{failure}");
@@ -147,7 +153,7 @@ fn an_alarm_that_never_moves_earlier_is_caught() {
 
     assert!(failure.message.contains("but the alarm is"), "{failure}");
     let replay = format!(
-        "DST_SABOTAGE=alarm-never-earlier DST_SEED={} cargo test -p cloudlease-sim",
+        "DST_FAULTS= DST_SABOTAGE=alarm-never-earlier DST_SEED={} cargo test -p cloudlease-sim",
         failure.seed
     );
     assert!(failure.to_string().contains(&replay), "{failure}");
@@ -155,10 +161,10 @@ fn an_alarm_that_never_moves_earlier_is_caught() {
 
 #[test]
 fn a_drain_that_ends_mid_admission_fails() {
-    // seed 1's first droplet create is in flight at 271 seconds, so a run that stops there
+    // seed 1's first droplet create is in flight at 260 seconds, so a run that stops there
     // must fail on it before anything else
     let config = Config {
-        active: Duration::from_secs(271),
+        active: Duration::from_secs(260),
         drain: Duration::ZERO,
         ..Config::default()
     };
@@ -182,22 +188,26 @@ fn a_replay_restores_a_shortened_run() {
     };
     let failure = run(3, &config).expect_err("a run with no drain leaves work behind");
     assert!(
-        failure
-            .replay
-            .starts_with("DST_ACTIVE_MS=1800250 DST_DRAIN_MS=0 DST_SEED=3 "),
+        failure.replay.starts_with(
+            "DST_ACTIVE_MS=1800250 DST_DRAIN_MS=0 DST_FAULTS= DST_SABOTAGE= DST_SEED=3 "
+        ),
         "{failure}"
     );
 
+    // the settings the replay line names win over ones already in the environment
     let replayed = Config::default()
         .with_env(|name| match name {
             "DST_ACTIVE_MS" => Some("1800250".to_owned()),
             "DST_DRAIN_MS" => Some("0".to_owned()),
+            "DST_FAULTS" | "DST_SABOTAGE" => Some(String::new()),
             _ => None,
         })
-        .expect("valid durations");
+        .expect("valid settings");
+    assert_eq!(replayed, config);
+    let again = run(3, &replayed).expect_err("the replay fails the same way");
     assert_eq!(
-        run(3, &replayed).err().map(|again| again.message),
-        Some(failure.message)
+        (again.message, again.trace),
+        (failure.message, failure.trace)
     );
 }
 

@@ -5,7 +5,8 @@
 //! It answers the way the adapter's phoenixNAP specifics need: a read or deprovision of an
 //! unknown server is refused with 403 rather than 404, a deprovision of a server already
 //! going is 409, a location without stock answers 406, and the server list is a bare array
-//! with no pagination. Bearer tokens carry their own expiry, so the API can answer an
+//! with no pagination. A deprovision that does not ask to delete the server's IP blocks
+//! breaks the run, since the block bought with the server would go on billing. Bearer tokens carry their own expiry, so the API can answer an
 //! expired one with the gateway's 401 without keeping any token state.
 
 use cloudlease_core::{
@@ -67,7 +68,7 @@ impl FakeApi for PhoenixNapApi {
             (HttpMethod::Get, ["bmc", "v1", "servers", id]) => read(world, id),
             (HttpMethod::Post, ["bmc", "v1", "servers"]) => create(world, request),
             (HttpMethod::Post, ["bmc", "v1", "servers", id, "actions", "deprovision"]) => {
-                deprovision(world, id)
+                deprovision(world, id, request)
             }
             (HttpMethod::Get, ["tag-manager", "v1", "tags"]) => list_tags(request),
             (HttpMethod::Post, ["tag-manager", "v1", "tags"]) => tag_exists(),
@@ -244,8 +245,18 @@ fn read(world: &World, id: &str) -> HttpResponse {
     found.map_or_else(refused, |server| respond(200, &server))
 }
 
-fn deprovision(world: &mut World, id: &str) -> HttpResponse {
+fn deprovision(world: &mut World, id: &str, request: &HttpRequest) -> HttpResponse {
     let now = world.now;
+    // the server goes either way, but without this flag the public IP block bought with it
+    // stays on the account and keeps billing, which nothing else in the run would notice
+    let body: Value =
+        serde_json::from_slice(request.body.as_deref().unwrap_or_default()).unwrap_or_default();
+    if body["deleteIpBlocks"] != json!(true) {
+        world.violations.push(format!(
+            "phoenixnap: server {id} deprovisioned without deleteIpBlocks, leaving its IP block \
+             billing"
+        ));
+    }
     let Some(id) = server_id(id) else {
         return refused();
     };
@@ -327,7 +338,7 @@ mod tests {
     use crate::{
         Faults,
         api::providers,
-        test_support::{block_on, world},
+        test_support::{block_on, settle, world},
         world::mins,
     };
 
@@ -410,6 +421,8 @@ mod tests {
                 &sim,
                 providers.create(&owner(), &placement(&["PHX", "ASH"])),
             );
+            // a create slower than the adapter's timeout lands after it gave up
+            settle(&sim);
             let world = sim.borrow();
             let servers: Vec<_> = world.cloud.resources.iter().collect();
             let refused = world.stats.out_of_stock;
@@ -431,7 +444,7 @@ mod tests {
             match result {
                 Ok(id) => assert_eq!(*servers[0].0, id, "seed {seed}"),
                 // the slowest requests outlast the adapter's timeout even with HTTP faults
-                // off, and a create acts before its answer is lost, so the server exists
+                // off, and the provider still acts on the create, so the server exists
                 Err(error) => assert_eq!(error.code, ProviderErrorCode::Timeout, "seed {seed}"),
             }
             if refused == 1 {

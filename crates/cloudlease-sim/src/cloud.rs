@@ -78,10 +78,20 @@ impl Resource {
     }
 }
 
+/// A second resource a create delivered twice made
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Twin {
+    /// When it was made
+    pub(crate) made: u64,
+    /// The last time its holding claimed it, as a slot whose create answer never arrived
+    /// claims every resource of its kind until its lease ends
+    pub(crate) claimed_at: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct Cloud {
-    /// Second resources a create delivered twice made, by when they were made
-    pub(crate) twins: BTreeMap<ResourceId, u64>,
+    /// Second resources a create delivered twice made
+    pub(crate) twins: BTreeMap<ResourceId, Twin>,
     pub(crate) resources: BTreeMap<ResourceId, Resource>,
     /// The first answer to each request that carried a client token, which a provider with
     /// idempotent creates gives again to a repeat, whether it launched or was refused

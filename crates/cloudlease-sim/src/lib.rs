@@ -18,18 +18,20 @@
 //!
 //! - the gate never holds more units than its limit, nor two permits for one generation
 //! - no permit an object holds is counted for another object or held by one too
-//! - every billed resource still running is counted by a permit, so a permit is never
-//!   returned, by its object or by the sweep, while its server can still bill
+//! - every billed resource still running is counted by its own machine's permit at the run's
+//!   units, and no machine bills for two of one kind, so a permit is never returned, by its
+//!   object or by the sweep, while its server can still bill
 //! - no resource outlives the holding that recorded it as released
-//! - every object with a lease, a release or a permit return pending has an alarm in time,
-//!   and an alarm pass ends every expired lease before its first provider call
+//! - every object with a lease, a release, a pending create or a permit return pending has
+//!   an alarm in time, and an alarm pass ends every expired lease before its first provider
+//!   call
 //! - no lease stays leased more than [`MAX_EXPIRY_LAG`] after it expired, whatever the
 //!   provider is doing
 //!
 //! After the active period the cloud turns healthy and clients ask for no new machines. Work
 //! already under way goes on: a machine asked for earlier may still be admitted and created,
 //! and running clients still heartbeat and release. Once the drain ends, nothing may be left
-//! in the cloud, every holding must be released and every permit back.
+//! in the cloud or pending, every holding must be released and every permit back.
 
 mod api;
 mod app;
@@ -77,9 +79,10 @@ pub struct Faults {
     /// A create request the network delivers twice makes two resources for one generation,
     /// as a provider or proxy that retries a non-idempotent POST would
     ///
-    /// The holding records only the ID its response named, so the twin is unclaimed and only
-    /// the sweep deletes it: it may outlive its holding's release, and a billed twin may run
-    /// after the permit counting it is returned, until the sweep reaches it. A run with this
-    /// on checks every twin is gone within [`MAX_TWIN_LIFE`] instead.
+    /// The holding records only the ID its response named, so once that ID is recorded the
+    /// twin is unclaimed and only the sweep deletes it: it may outlive its holding's release,
+    /// and a billed twin may run after the permit counting it is returned, until the sweep
+    /// reaches it. A run with this on checks every twin is gone within [`MAX_TWIN_LIFE`] of
+    /// its holding last claiming it instead.
     pub twin_creates: bool,
 }
