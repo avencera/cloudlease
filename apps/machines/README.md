@@ -6,7 +6,11 @@ lease ends. Each machine class names its provider. homebased uses it for batch p
 run, asks for machines in it, and each machine renews its own lease. Cloudflare enforces
 every machine's lifetime, so a client or agent that dies leaves nothing running.
 
-The rules live in `crates/cloudlease-machines`; this crate is the Worker around them.
+The rules live in `crates/cloudlease-machines`; this crate is the Worker around them. The run
+object's handlers live there too (`object.rs`), reaching Durable Object storage, the alarm,
+the gate and the rest of the Worker through traits, so `crates/cloudlease-sim` runs the same
+handlers under seeded storage, alarm and provider HTTP faults; `src/app/run.rs` is the glue
+that wires them to the `Run` Durable Object.
 
 ## API
 

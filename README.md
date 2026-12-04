@@ -18,7 +18,7 @@ existed, such as leftovers from a crashed create.
 | `cloudlease-worker-runtime` | A reusable worker loop: claim, renew, heartbeat, artifacts, observations and log push. See its [README](crates/cloudlease-worker-runtime/README.md) | native |
 | `cloudlease-cli` | The `cloudlease` binary: the operator commands for queues, workers, units, pools, profiles and provider cleanup, and the operations commands for staging and pulling runs, scratch disks on AWS machines and the guarded machines Worker deploy. See its [README](crates/cloudlease-cli/README.md) | native Linux and macOS |
 | `cloudlease-smoke` | `cloudlease-smoke`, which drives a live queue deployment over real HTTP | native |
-| `cloudlease-sim` | Deterministic simulation of owners, the sweep and the capacity gate against a faulty fake cloud; tests only | any |
+| `cloudlease-sim` | Deterministic simulation of the machines run objects, the sweep and the capacity gate over the real provider adapters and faulty fake provider APIs; tests only | any |
 
 `infra/` holds the AWS side as Terraform: `aws-machines` (the machines Worker's network, launch
 template and IAM user), `aws-operator` (permissions boundaries and the operator's IAM grants)
@@ -231,46 +231,68 @@ and is not part of `just check`.
 
 ### Deterministic simulation
 
-`crates/cloudlease-sim` runs owners, the tag sweep and the capacity gate against a fake
-cloud, all from one seed, on a clock that jumps to the next event. Owners run the same
-`cloudlease_provider::owner` rules as the Worker glue, and the sweep is the same
-`cloudlease_provider::sweep::run_sweep`. Around them the simulation models the app (admission
-through the gate, permit return and presence checks, as in the machines run object), the
-calls between objects, and the cloud. Each seed runs six simulated hours of work and four
-of drain.
+`crates/cloudlease-sim` runs the machines app's run objects, the tag sweep and the capacity
+gate against a fake cloud, all from one seed, on a clock that jumps to the next event. The
+run objects are the real handlers of `cloudlease_machines::object`, which the Worker's `Run`
+Durable Object wraps, over simulated storage, alarms, gate and network. They create through
+the real DigitalOcean, phoenixNAP, Latitude.sh and EC2 adapters, which send their requests to
+fake provider APIs over a seeded HTTP transport, and the sweep is the same
+`cloudlease_provider::sweep::run_sweep`. Clients open runs of a random class, ask for
+machines, renew and release leases with the token hashes the objects stored, and release
+runs. Each seed runs six simulated hours of work and four of drain.
 
-The fake cloud loses create responses after acting, keeps new resources out of tag searches
-and inventories for up to 85 seconds (inside the 120 second `TAG_SEARCH_SETTLE`), answers
-lists from a snapshot taken any time during the call, deletes slowly, reclaims servers,
-refuses creates for stock, and goes through seeded spells of degraded service and outage.
-Gate and owner calls fail or lose their answers, and owner objects are reset mid-handler.
-Deletes and reads by ID reach only the endpoint of the kind they name, so cleanup that
-mixes up kinds leaves the resource running. With `DST_FAULTS=id-read-lag`, deletes and reads
-by ID also miss a new resource for up to 20 seconds, as EC2's may answer
-`InvalidInstanceID.NotFound` right after a launch; cleanup must wait out
-`TAG_SEARCH_SETTLE` after the lease's end before such a read counts as absence, and
-`just test` runs the fixed seeds with it on as well.
+Run object storage behaves like a Durable Object's: writes land in memory at once and reach
+durable storage in a flush, and nothing an object sends leaves before the writes ahead of
+it are flushed. A failed write or flush resets the object, as do seeded evictions, and a
+reset drops its running handlers and every write not yet flushed. Alarms are consumed when
+they fire, may fire late, at a time they were since moved from, or twice, and a failed or
+interrupted handler is retried as Cloudflare retries it.
+
+The HTTP transport fails requests with 5xx, 429 with `Retry-After`, refused connections and
+timeouts before the provider acts, and loses the answer to a reset or timeout after it acts,
+so every adapter meets creates that succeeded upstream with their response lost. Requests
+that are not creates may be delivered twice. The fake APIs keep new resources out of lists
+for up to 85 seconds (inside the 120 second `TAG_SEARCH_SETTLE`), answer lists from a
+snapshot taken any time during the call, page, delete slowly, refuse creates for stock and
+reclaim servers, and the weather goes through spells of degraded service and outage. Calls
+between objects fail or lose their answers.
+
+Two faults break the provider contract cloudlease relies on, so they are off by default and
+show what the gap costs:
+
+- `DST_FAULTS=id-read-lag`: EC2's reads and deletes by ID miss a new instance for up to 20
+  seconds, as `InvalidInstanceID.NotFound` may follow a launch. Cleanup must wait out
+  `TAG_SEARCH_SETTLE` after the lease's end before such a read counts as absence
+- `DST_FAULTS=twin-creates`: a create delivered twice makes a second resource, even after a
+  first delivery refused for stock. No holding records the twin, so it may outlive its
+  holding's release, and a billed twin may run after its permit is returned, until the sweep
+  deletes it as unclaimed. The checks then require every twin gone within 20 minutes of
+  healthy weather. EC2 makes no twins, since its client token returns the first answer
+
+`just test` runs the fixed seeds with each of them on as well.
 
 After every step the run checks that the gate stays within its limit with one permit per
-generation, that no permit an owner holds is counted for or held by another owner, that every
-running billed server is counted by a permit, that no resource
-outlives a holding released as gone, that every owner with work pending has an alarm in
-time and ends expired leases before its first provider call, and that no lease stays
-leased more than 15 minutes past its expiry. After the drain nothing may still be taking a
-permit or creating a resource, nothing may be left in the cloud, and every holding must be
-released and every permit returned.
+generation, that no permit an object holds is counted for or held by another, that every
+running billed server is counted by a permit, that no resource outlives a holding released
+as gone, that every object with work pending has an alarm in time and ends expired leases
+before its first provider call, and that no lease stays leased more than 15 minutes past
+its expiry. After the drain nothing may still be taking a permit or creating a resource,
+nothing may be left in the cloud, and every holding must be released and every permit
+returned.
 
 ```sh
-just test   # includes 64 fixed seeds, about three seconds
-just dst    # 10,000 more seeds in release mode, about a minute; just dst 50000 for more
+just test   # includes 64 fixed seeds per mode, about 30 seconds in a debug build
+just dst    # 10,000 more seeds in release mode, about six minutes; just dst 50000 for more
 DST_SEED=42 cargo test -p cloudlease-sim --test dst -- --exact replay --nocapture
 ```
 
 A failure prints its seed, the broken invariant, the last 80 events and a replay command
 like the last line, which prints every event of that seed. The command also carries any
-setting the run changed: `DST_FAULTS`, `DST_SABOTAGE`, `DST_ACTIVE_MS` or `DST_DRAIN_MS`.
-Add a seed that once failed to
-`REGRESSIONS` in `crates/cloudlease-sim/tests/dst.rs` after fixing it.
+setting the run changed: `DST_FAULTS`, `DST_SABOTAGE`, `DST_ACTIVE_MS` or `DST_DRAIN_MS`, and
+`just dst` takes `DST_FAULTS` and `DST_SABOTAGE` too. The sabotages (`return-permit-on-release`,
+`keep-permits`, `alarm-never-earlier`) break the app on purpose to show the checks catch it.
+Add a seed that once failed to `REGRESSIONS` in `crates/cloudlease-sim/tests/dst.rs` after
+fixing it.
 
 ## Not covered yet
 
@@ -285,11 +307,9 @@ Add a seed that once failed to
   the AWS shared security group implementation
 - Batch-job records and exit status. These belong to the app, which builds on holdings
   and the sweep report
-- The machines run object itself in the simulation. It calls Durable Object storage and
-  alarms directly, so the simulation runs a model of its admission and permit return
-  instead; `Storage` and `Alarm` traits under `apps/machines/src/app/run.rs` would let it
-  run the real one. The provider adapters' HTTP retries are not simulated either; the fake
-  cloud sits at the `CloudProvider` boundary
+- The Worker glue around the run object in the simulation: request authentication, routing
+  and the run index are left out, and a client call is the `RunCall` the public Worker sends
+  the object. The queue app and its Vast.ai adapter are not simulated
 - A tag search after a lost create discards a resource whose tags are not exactly the
   scheme's, such as a droplet someone tagged by hand in the minutes before cleanup. Cleanup
   then proves the resource absent and returns its permit; the sweep leaves it running but

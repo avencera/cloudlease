@@ -10,12 +10,33 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+use cloudlease_core::ids::OwnerId;
+
 use crate::world::Effect;
 
-struct Task {
-    label: String,
-    effect: Effect,
-    future: Pin<Box<dyn Future<Output = ()>>>,
+/// A future the executor polls, and what it may do
+pub(crate) struct Task {
+    pub(crate) label: String,
+    pub(crate) effect: Effect,
+    /// The run object whose handler this is, which a reset of that object drops
+    pub(crate) owner: Option<OwnerId>,
+    pub(crate) future: Pin<Box<dyn Future<Output = ()>>>,
+}
+
+impl Task {
+    pub(crate) fn new(
+        label: String,
+        effect: Effect,
+        owner: Option<OwnerId>,
+        future: impl Future<Output = ()> + 'static,
+    ) -> Self {
+        Self {
+            label,
+            effect,
+            owner,
+            future: Box::pin(future),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -24,25 +45,8 @@ pub(crate) struct Executor {
 }
 
 impl Executor {
-    pub(crate) fn spawn(&mut self, label: String, future: impl Future<Output = ()> + 'static) {
-        self.push(label, Effect::Other, future);
-    }
-
-    /// Spawns a task that may take a gate permit or create a cloud resource
-    pub(crate) fn spawn_acquiring(
-        &mut self,
-        label: String,
-        future: impl Future<Output = ()> + 'static,
-    ) {
-        self.push(label, Effect::Acquires, future);
-    }
-
-    fn push(&mut self, label: String, effect: Effect, future: impl Future<Output = ()> + 'static) {
-        self.tasks.push(Task {
-            label,
-            effect,
-            future: Box::pin(future),
-        });
+    pub(crate) fn spawn(&mut self, task: Task) {
+        self.tasks.push(task);
     }
 
     /// Polls every task once and returns the labels of those that finished
@@ -61,11 +65,11 @@ impl Executor {
         finished
     }
 
-    /// Drops every task whose label `matches`, as an object reset drops its handlers
-    pub(crate) fn cancel(&mut self, matches: impl Fn(&str) -> bool) -> Vec<String> {
+    /// Drops every handler of `owner`, as an object reset does
+    pub(crate) fn cancel(&mut self, owner: &OwnerId) -> Vec<String> {
         let mut cancelled = Vec::new();
         self.tasks.retain(|task| {
-            let keep = !matches(&task.label);
+            let keep = task.owner.as_ref() != Some(owner);
             if !keep {
                 cancelled.push(task.label.clone());
             }
@@ -77,6 +81,13 @@ impl Executor {
 
     pub(crate) fn running(&self) -> impl Iterator<Item = &str> {
         self.tasks.iter().map(|task| task.label.as_str())
+    }
+
+    /// Reports whether a handler of `owner` is running
+    pub(crate) fn busy(&self, owner: &OwnerId) -> bool {
+        self.tasks
+            .iter()
+            .any(|task| task.owner.as_ref() == Some(owner))
     }
 
     /// Returns the labels of running tasks that may still take a permit or create a resource
