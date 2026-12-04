@@ -9,9 +9,10 @@
 //! (an eviction, a deploy or a failed batch) drops the object's running handlers and every
 //! uncommitted write, including an alarm change.
 //!
-//! An alarm handler interrupted by a reset runs again, unless the last alarm change it
-//! committed was a delete: Cloudflare may then skip the retry, so the object must not delete
-//! its alarm while work is pending.
+//! An alarm fires only once committed. An alarm handler interrupted by a reset runs again,
+//! unless it had committed an alarm change of its own: a set alarm then stands instead of
+//! the retry, and a deleted one leaves none, as Cloudflare may skip the retry. So the object
+//! must not delete its alarm while work is pending.
 //!
 //! Faults, all by seed:
 //!
@@ -52,9 +53,9 @@ pub(crate) struct Tables {
     /// Bumped by every alarm set or delete, so a batch overwrites the committed alarm only
     /// when it changed it, and never brings back an alarm whose handler already started
     pub(crate) alarm_version: u64,
-    /// The alarm handler run, counted by [`ObjectState::alarm_runs`], whose last alarm
-    /// change was a delete
-    pub(crate) alarm_deleted: Option<u64>,
+    /// The alarm handler run, counted by [`ObjectState::alarm_runs`], that made the last
+    /// alarm change, if a handler made it
+    pub(crate) alarm_changed_by: Option<u64>,
 }
 
 /// A batch of writes on its way to durable storage
@@ -107,7 +108,7 @@ impl ObjectState {
         // start may have used up since the snapshot
         if snapshot.alarm_version == self.durable.alarm_version {
             snapshot.alarm = self.durable.alarm;
-            snapshot.alarm_deleted = self.durable.alarm_deleted;
+            snapshot.alarm_changed_by = self.durable.alarm_changed_by;
         }
         self.durable = snapshot;
         self.committed = self.committed.max(upto);
@@ -118,8 +119,9 @@ impl ObjectState {
         if self.alarm_running {
             return None;
         }
+        // Cloudflare fires the alarm storage holds, not one still on its way there
         let set = self
-            .memory
+            .durable
             .alarm
             .map(|alarm| alarm.max(self.late_until.unwrap_or(0)));
 
@@ -186,9 +188,9 @@ impl World {
         state.late_until = None;
         state.extra_fires.clear();
         let interrupted = std::mem::take(&mut state.alarm_running);
-        // a handler that committed a delete of its own alarm may get no retry
-        let deleted = state.durable.alarm_deleted == Some(state.alarm_runs);
-        if interrupted && deleted {
+        // an alarm change the handler committed stands instead of the retry
+        let changed = state.durable.alarm_changed_by == Some(state.alarm_runs);
+        if interrupted && changed {
             self.stats.unretried_alarms += 1;
         } else if interrupted {
             // Cloudflare retries an interrupted alarm, first after two seconds
@@ -404,9 +406,11 @@ impl Alarm for SimAlarm {
         {
             return Ok(());
         }
+        let state = world.object(&owner);
+        let handler = state.alarm_running.then_some(state.alarm_runs);
         let previous = world.write(&owner, "alarm set", |tables| {
             tables.alarm_version += 1;
-            tables.alarm_deleted = None;
+            tables.alarm_changed_by = handler;
             tables.alarm.replace(alarm.as_millis())
         })?;
         // an alarm moved later may still fire once at its old time
@@ -430,7 +434,7 @@ impl Alarm for SimAlarm {
         world.write(&owner, "alarm delete", |tables| {
             tables.alarm = None;
             tables.alarm_version += 1;
-            tables.alarm_deleted = handler;
+            tables.alarm_changed_by = handler;
         })
     }
 }

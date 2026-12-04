@@ -18,10 +18,11 @@ const FIXED_SEEDS: u64 = 64;
 
 /// Seeds that once broke an invariant, kept so the fix stays fixed
 ///
-/// - 65: an alarm pass deleted the alarm, as no holding needed it, before returning a
-///   permit; a reset during the gate call then left the record waiting with no alarm, since
-///   Cloudflare may not retry a handler that deleted its own alarm
-const REGRESSIONS: &[u64] = &[65];
+/// - 64: an alarm pass deleted the alarm, as no holding needed it, and committed that before
+///   returning a permit; the batch recording the return then failed and reset the object
+///   mid-pass, and since Cloudflare may not retry a handler that deleted its own alarm, the
+///   record waited with no alarm
+const REGRESSIONS: &[u64] = &[64];
 
 fn env_u64(name: &str) -> Option<u64> {
     let value = env::var(name).ok()?;

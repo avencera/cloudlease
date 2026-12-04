@@ -245,16 +245,17 @@ Run object storage behaves like a Durable Object's: writes land in memory at onc
 durable storage in batches, each committing the writes made before it started, all or
 none, and nothing an object sends leaves before the writes ahead of it are committed. A
 failed write or batch resets the object, as do seeded evictions, and a reset drops its
-running handlers and every write not yet committed. Alarms are consumed when they fire, may
-fire late, at a time they were since moved from, or twice, and a failed or interrupted
-handler is retried as Cloudflare retries it, except an interrupted handler that had
-committed a delete of its alarm, which Cloudflare may not retry.
+running handlers and every write not yet committed. Alarms fire only once committed, are
+consumed when they fire, and may fire late, at a time they were since moved from, or twice.
+A failed or interrupted handler is retried as Cloudflare retries it, except an interrupted
+handler that had committed an alarm change of its own: a set alarm then stands instead of
+the retry, and a deleted one leaves none, as Cloudflare may skip the retry.
 
 The HTTP transport fails requests with 5xx, 429 with `Retry-After`, refused connections and
 timeouts before the provider acts, and loses the answer to a reset or timeout after it acts,
 so every adapter meets creates that succeeded upstream with their response lost. A request
-that gets no answer fails at the adapter's timeout, while the provider acts at its own
-pace, before or after it. Requests
+that gets no answer, or is slower than its timeout, fails at the adapter's timeout, while
+the provider acts at its own pace, before or after it. Requests
 that are not creates may be delivered twice. The fake APIs keep new resources out of lists
 for up to 85 seconds (inside the 120 second `TAG_SEARCH_SETTLE`), answer lists from a
 snapshot taken any time during the call, page, delete slowly, refuse creates for stock and
@@ -280,8 +281,8 @@ show what the gap costs:
 
 After every step the run checks that the gate stays within its limit with one permit per
 generation, that no permit an object holds is counted for or held by another, that every
-running billed server is counted by its own machine's permit at the run's units and no
-machine bills for two servers of one kind, that no resource outlives a holding released as
+running billed server belongs to an admitted machine and is counted by that machine's permit
+at the run's units, that no machine bills for two servers, that no resource outlives a holding released as
 gone, that every object with work pending, a pending create included, has an alarm in time
 and ends expired leases before its first provider call, and that no lease stays leased more
 than 15 minutes past its expiry. After the drain nothing may still be taking a permit or

@@ -161,11 +161,9 @@ impl SimHttp {
             (world.now, latency, fate)
         };
         let timeout = u64::try_from(request.timeout.as_millis()).unwrap_or(u64::MAX);
-        // a request slower than its timeout gets no answer in time, acted on or not
-        let fate = match fate {
-            Fate::Answered | Fate::Duplicated if latency > timeout => Fate::LateAnswer,
-            fate => fate,
-        };
+        // a request slower than its timeout gets no answer in time, whatever the provider
+        // does with it
+        let late = latency > timeout || matches!(fate, Fate::LateAnswer | Fate::Unanswered);
         let label = format!(
             "{} {} {}",
             api.name(),
@@ -181,16 +179,18 @@ impl SimHttp {
                     let once: BTreeSet<ResourceId> =
                         world.cloud.resources.keys().cloned().collect();
                     api.serve(world, &request, sent);
+                    // a twin is whatever the second delivery made, whether the first made a
+                    // resource or was refused for stock; with the answer lost too, no holding
+                    // records either, so the first delivery's resource is as much a twin
+                    let first = if late { &before } else { &once };
                     let twins: Vec<ResourceId> = world
                         .cloud
                         .resources
                         .keys()
-                        .filter(|id| !once.contains(*id))
+                        .filter(|id| !first.contains(*id))
                         .cloned()
                         .collect();
-                    // a twin is whatever the second delivery made, whether the first made a
-                    // resource or was refused for stock
-                    if !twins.is_empty() {
+                    if world.cloud.resources.len() > once.len() {
                         world.stats.twin_creates.add(api.name());
                         let now = world.now;
                         world.cloud.twins.extend(twins.into_iter().map(|id| {
@@ -208,8 +208,8 @@ impl SimHttp {
                         !before.contains(id) && resource.tags.kind.is_billed()
                     });
                 let lost = match fate {
+                    _ if late => Err(TransportError::timeout("sim: no answer in time")),
                     Fate::Reset => Err(TransportError::network("sim: connection reset")),
-                    Fate::LateAnswer => Err(TransportError::timeout("sim: no answer in time")),
                     _ => Ok(response),
                 };
                 if created && lost.is_err() {
@@ -244,8 +244,8 @@ impl SimHttp {
                 call(&self.sim, delay, label, apply)
             }
         };
-        if !matches!(fate, Fate::LateAnswer | Fate::Unanswered) {
-            return start(latency.min(timeout), label).await;
+        if !late {
+            return start(latency, label).await;
         }
         // the provider acts at its own pace while the adapter hears nothing until its
         // timeout, so a reset, release or alarm may land between the two

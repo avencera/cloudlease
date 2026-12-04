@@ -18,6 +18,7 @@ use std::{
 };
 
 use cloudlease_core::{
+    holding::{HoldingState, Slot},
     ids::{Generation, OwnerId},
     time::UnixMillis,
 };
@@ -109,8 +110,8 @@ pub struct Stats {
     pub failed_writes: u64,
     /// Write batches that failed to commit and reset their object
     pub failed_flushes: u64,
-    /// Alarm handlers a reset interrupted after they committed a delete of the alarm, which
-    /// Cloudflare may then not retry
+    /// Alarm handlers a reset interrupted after they committed an alarm change, which then
+    /// stands instead of a retry
     pub unretried_alarms: u64,
     /// Alarms that fired at a time they had since been moved from
     pub early_alarms: u64,
@@ -210,8 +211,14 @@ impl World {
         }
     }
 
-    /// Marks each twin its holding still claims as claimed now, which the sweep rightly
+    /// Marks each twin its holding may rightly claim as claimed now, which the sweep then
     /// leaves alone
+    ///
+    /// Only a leased slot of the twin's kind with no ID recorded may claim it, as its create's
+    /// answer never arrived. This is judged here rather than by [`Holding::claims`], so a
+    /// claim rule that keeps a twin too long fails the twin's deadline instead of moving it.
+    ///
+    /// [`Holding::claims`]: cloudlease_core::holding::Holding::claims
     pub(crate) fn note_claimed_twins(&mut self) {
         let now = self.now;
         for (id, twin) in &mut self.cloud.twins {
@@ -223,7 +230,12 @@ impl World {
                 .objects
                 .get(&tags.owner)
                 .and_then(|state| state.memory.holdings.get(&tags.generation))
-                .is_some_and(|holding| holding.claims(id, tags, at(now)));
+                .is_some_and(|holding| match holding.state() {
+                    HoldingState::Leased { slots, .. } => {
+                        slots.get(&tags.kind) == Some(&Slot::Requested)
+                    }
+                    _ => false,
+                });
             if claimed {
                 twin.claimed_at = now;
             }
