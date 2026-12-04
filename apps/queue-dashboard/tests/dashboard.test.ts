@@ -5,9 +5,14 @@ const finishedQueueId = '018f3f8a-7e4b-7cc8-9d5f-8a7b6c5d4e40';
 const secondQueueId = '018f3f8a-7e4b-7cc8-9d5f-8a7b6c5d4e42';
 const now = 1_700_000_000;
 
+type RequeueEligibility =
+  | { state: 'open' }
+  | { state: 'closed'; reason: 'cancelled' | 'deadline_passed' | 'managed_pool_drained' };
+
 const status = {
   claim_mode: 'open',
   max_active_leases: 12,
+  requeue: { state: 'open' } as RequeueEligibility,
   summary: {
     queue_id: queueId,
     state: 'active',
@@ -462,6 +467,96 @@ test('selects and requeues a failed unit', async ({ page }) => {
   expect((requestBody as { mutation_id: string }).mutation_id).toMatch(
     /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
   );
+});
+
+test('offers no requeue on a queue that would answer queue_closed', async ({ page }) => {
+  await mockApi(page, {
+    status: {
+      ...status,
+      summary: { ...status.summary, state: 'failed', pending_units: 0, leased_units: 0 },
+      requeue: { state: 'closed', reason: 'managed_pool_drained' }
+    }
+  });
+  await page.goto(`/queues/${queueId}`);
+
+  await expect(page.getByTestId('requeue-hint')).toHaveText(
+    'Filter and inspect units. Its managed pool has stopped for good, so no worker could claim requeued units.'
+  );
+  await expect(page.getByRole('checkbox', { name: 'Select unit-failed' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Requeue selected' })).toHaveCount(0);
+});
+
+test('starts another operation after a requeue that never reached the queue', async ({ page }) => {
+  let requeueAttempts = 0;
+  let claimModeBody: unknown;
+  await mockApi(page, {
+    requeue: async (route) => {
+      requeueAttempts += 1;
+      await route.fulfill({
+        status: 502,
+        json: {
+          error: 'upstream_unavailable',
+          message: 'The queue service is not available.',
+          retryable: true,
+          outcome: 'not_sent'
+        }
+      });
+    },
+    claimMode: async (route) => {
+      claimModeBody = route.request().postDataJSON();
+      await route.fulfill({
+        json: {
+          mutation_id: (claimModeBody as { mutation_id: string }).mutation_id,
+          claim_mode: 'paused'
+        }
+      });
+    }
+  });
+  await page.goto(`/queues/${queueId}`);
+
+  await page.getByRole('checkbox', { name: 'Select unit-failed' }).click();
+  await page.getByRole('button', { name: 'Requeue selected' }).click();
+  await expect(page.getByText('The queue service is not available.')).toBeVisible();
+  expect(requeueAttempts).toBe(1);
+  await expect(page.getByRole('button', { name: 'Retry operation' })).toHaveCount(0);
+
+  // nothing was sent, so the page does not insist on retrying the requeue first
+  await page.getByRole('button', { name: 'Pause claims' }).click();
+  await expect.poll(() => claimModeBody).toMatchObject({ claim_mode: 'paused' });
+});
+
+test('keeps a requeue with a lost answer ahead of any other operation', async ({ page }) => {
+  let claimModeRequests = 0;
+  await mockApi(page, {
+    requeue: async (route) => {
+      await route.fulfill({
+        status: 502,
+        json: {
+          error: 'upstream_unavailable',
+          message: 'The queue service is not available.',
+          retryable: true,
+          outcome: 'unknown'
+        }
+      });
+    },
+    claimMode: async (route) => {
+      claimModeRequests += 1;
+      await route.fulfill({ status: 500, json: { error: 'unexpected', message: 'unexpected' } });
+    }
+  });
+  await page.goto(`/queues/${queueId}`);
+
+  await page.getByRole('checkbox', { name: 'Select unit-failed' }).click();
+  await page.getByRole('button', { name: 'Requeue selected' }).click();
+  await expect(page.getByText('The queue service is not available.')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Pause claims' }).click();
+  await expect(
+    page.getByText(
+      'Another operation has an unknown outcome. Retry that operation before you start a new one.'
+    )
+  ).toBeVisible();
+  expect(claimModeRequests).toBe(0);
 });
 
 test('changes the active lease limit for a running queue', async ({ page }) => {

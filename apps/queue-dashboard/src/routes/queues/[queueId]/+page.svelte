@@ -38,14 +38,20 @@
   } from '$lib/domain';
   import {
     createPendingMutation,
+    failedMutationState,
     matchesMutationIntent,
     parsePendingMutation,
     pendingMutationBody,
     pendingMutationPath,
+    type MutationAttempt,
     type MutationIntent,
     type PendingMutation
   } from '$lib/pending-mutation';
-  import { acceptsClaimModeChange, isTerminalQueueState } from '$lib/queue-triage';
+  import {
+    acceptsClaimModeChange,
+    isTerminalQueueState,
+    requeueClosedMessage
+  } from '$lib/queue-triage';
   import {
     formatClockTime,
     formatCount,
@@ -158,6 +164,18 @@
     return status !== null && acceptsClaimModeChange(status.summary.state);
   }
 
+  // the queue decides whether a requeue would be accepted, so the page offers one only then
+  function requeueIsOpen(): boolean {
+    return status?.requeue.state === 'open';
+  }
+
+  function requeueHint(): string {
+    if (status === null || status.requeue.state === 'open') {
+      return 'Filter, inspect, and requeue failed units';
+    }
+    return `Filter and inspect units. ${requeueClosedMessage(status.requeue.reason)}`;
+  }
+
   // a terminal queue that no requeue can revive has no claim to control, so the
   // page states the mode instead of offering a control with no effect
   function claimControlIsUseful(): boolean {
@@ -172,7 +190,9 @@
       return 'The queue service is cancelling this queue. New claims cannot start work.';
     }
     if (status.summary.state === 'failed') {
-      return 'This queue is failed. The mode applies after you requeue failed units.';
+      return status.requeue.state === 'open'
+        ? 'This queue is failed. The mode applies after you requeue failed units.'
+        : `This queue is failed. ${requeueClosedMessage(status.requeue.reason)}`;
     }
     if (status.claim_mode === 'paused') {
       return 'New claims wait. Leases already in progress continue.';
@@ -211,6 +231,7 @@
   }
 
   function togglePage(): void {
+    if (!requeueIsOpen()) return;
     const eligible = units?.units.filter((unit) => unit.status.state === 'failed') ?? [];
     const everySelected =
       eligible.length > 0 && eligible.every((unit) => selected.includes(unit.unit_id));
@@ -222,6 +243,8 @@
   async function loadStatus(): Promise<void> {
     try {
       status = await apiRequest(`/api/queues/${queueId}/status`, operatorStatusSchema);
+      // a selection made while the queue accepted requeue has nothing left to do
+      if (status.requeue.state === 'closed') selected = [];
       error = null;
       lastUpdated = new Date();
     } catch (cause) {
@@ -297,7 +320,10 @@
     }
   }
 
-  async function sendPendingMutation(pending: PendingMutation): Promise<boolean> {
+  async function sendPendingMutation(
+    pending: PendingMutation,
+    attempt: MutationAttempt
+  ): Promise<boolean> {
     actionError = null;
     actionUnknown = false;
     mutating = true;
@@ -323,7 +349,13 @@
       sessionStorage.removeItem(pendingKey);
       return true;
     } catch (cause) {
-      if (cause instanceof ApiFailure && cause.detail.outcome_unknown) {
+      // an attempt that never reached the queue leaves a first attempt settled, so the
+      // page can start a different operation instead of insisting on this one
+      const state =
+        cause instanceof ApiFailure
+          ? failedMutationState(attempt, cause.detail.outcome)
+          : 'settled';
+      if (state === 'unknown') {
         actionUnknown = true;
       } else {
         sessionStorage.removeItem(pendingKey);
@@ -346,7 +378,9 @@
       return false;
     }
 
-    return sendPendingMutation(pending ?? createPendingMutation(intent, uuidv7()));
+    return pending
+      ? sendPendingMutation(pending, 'retry')
+      : sendPendingMutation(createPendingMutation(intent, uuidv7()), 'first');
   }
 
   async function retryPendingMutation(): Promise<void> {
@@ -357,7 +391,7 @@
       actionError = null;
       return;
     }
-    if (!(await sendPendingMutation(pending))) return;
+    if (!(await sendPendingMutation(pending, 'retry'))) return;
 
     selected = [];
     cancelOpen = false;
@@ -366,6 +400,7 @@
   }
 
   async function requeueSelected(): Promise<void> {
+    if (!requeueIsOpen()) return;
     if (!(await runMutation({ action: 'requeue', unit_ids: selected }))) return;
     selected = [];
     await refresh();
@@ -797,8 +832,8 @@
   <Card.Root>
     <Card.Header class="gap-4 lg:flex-row lg:items-end lg:justify-between">
       <div>
-        <Card.Title>Work units</Card.Title><Card.Description
-          >Filter, inspect, and requeue failed units</Card.Description
+        <Card.Title>Work units</Card.Title><Card.Description data-testid="requeue-hint"
+          >{requeueHint()}</Card.Description
         >
       </div>
       <div class="flex flex-wrap gap-2">
@@ -812,7 +847,7 @@
       </div>
     </Card.Header>
     <Card.Content class="p-0">
-      {#if selected.length > 0}
+      {#if selected.length > 0 && requeueIsOpen()}
         <div
           class="bg-muted/40 flex flex-wrap items-center justify-between gap-3 border-y px-4 py-3"
         >
@@ -831,6 +866,7 @@
               ><Table.Head class="w-10"
                 ><Checkbox
                   aria-label="Select all failed units on this page"
+                  disabled={!requeueIsOpen()}
                   checked={(units?.units.filter((unit) => unit.status.state === 'failed').length ??
                     0) > 0 &&
                     (units?.units
@@ -863,7 +899,7 @@
                   <Table.Cell
                     ><Checkbox
                       aria-label={`Select ${unit.unit_id}`}
-                      disabled={unit.status.state !== 'failed'}
+                      disabled={!requeueIsOpen() || unit.status.state !== 'failed'}
                       checked={selected.includes(unit.unit_id)}
                       onclick={() => toggleSelected(unit.unit_id)}
                     /></Table.Cell

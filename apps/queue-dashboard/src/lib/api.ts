@@ -23,7 +23,7 @@ export async function apiRequest<T>(
       error: 'dashboard_unavailable',
       message: 'The dashboard server is not available.',
       retryable: true,
-      outcome_unknown: init?.method !== undefined && init.method !== 'GET'
+      outcome: init?.method !== undefined && init.method !== 'GET' ? 'unknown' : 'settled'
     });
   }
   const value: unknown = await response.json().catch(() => null);
@@ -36,7 +36,10 @@ export async function apiRequest<T>(
             error: 'invalid_response',
             message: 'The queue service returned an unreadable error.',
             retryable: response.status >= 500,
-            outcome_unknown: response.status >= 500
+            outcome:
+              response.status >= 500 && init?.method !== undefined && init.method !== 'GET'
+                ? 'unknown'
+                : 'settled'
           }
     );
   }
@@ -46,7 +49,7 @@ export async function apiRequest<T>(
       error: 'invalid_response',
       message: 'The queue service returned data that does not match this dashboard.',
       retryable: false,
-      outcome_unknown: false
+      outcome: 'settled'
     });
   }
   return parsed.data;

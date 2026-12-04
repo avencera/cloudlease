@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   createPendingMutation,
+  failedMutationState,
   matchesMutationIntent,
   parsePendingMutation,
   pendingMutationBody,
@@ -35,5 +36,13 @@ describe('pending mutations', () => {
       null
     );
     expect(parsePendingMutation('not json')).toBe(null);
+  });
+
+  it('settles a failed first attempt that sent nothing but not a failed retry', () => {
+    expect(failedMutationState('first', 'not_sent')).toBe('settled');
+    // an earlier attempt of the same id may have landed with its answer lost
+    expect(failedMutationState('retry', 'not_sent')).toBe('unknown');
+    expect(failedMutationState('first', 'unknown')).toBe('unknown');
+    expect(failedMutationState('retry', 'settled')).toBe('settled');
   });
 });

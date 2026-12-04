@@ -134,10 +134,28 @@ export const queueClaimControlSchema = z
   })
   .strict();
 
+export const requeueClosedReasonSchema = z.enum([
+  'cancelled',
+  'deadline_passed',
+  'managed_pool_drained'
+]);
+
+// the queue-level answer a requeue would get; an open queue can still refuse a unit that
+// is not failed
+export const requeueEligibilitySchema = z.discriminatedUnion('state', [
+  z.object({ state: z.literal('open') }).strict(),
+  z.object({ state: z.literal('closed'), reason: requeueClosedReasonSchema }).strict()
+]);
+
+export const queueRequeueEligibilitySchema = z
+  .object({ queue_id: uuidV7, requeue: requeueEligibilitySchema })
+  .strict();
+
 export const operatorStatusSchema = upstreamOperatorStatusSchema
   .extend({
     max_active_leases: maximumActiveLeasesSchema,
-    claim_mode: claimModeSchema
+    claim_mode: claimModeSchema,
+    requeue: requeueEligibilitySchema
   })
   .strict();
 
@@ -341,12 +359,22 @@ export const claimModeSetOutcomeSchema = z
   .object({ mutation_id: uuidV7, claim_mode: claimModeSchema })
   .strict();
 
+/**
+ * What a failed request says about the change it carried
+ *
+ * - `settled`: the queue answered, or the request was a read, so a retry changes nothing
+ * - `not_sent`: this attempt never reached the queue; an earlier attempt of the same
+ *   mutation may still have landed
+ * - `unknown`: the request may have reached the queue and its answer was lost
+ */
+export const mutationOutcomeSchema = z.enum(['settled', 'not_sent', 'unknown']);
+
 export const dashboardErrorSchema = z
   .object({
     error: z.string(),
     message: z.string(),
     retryable: z.boolean().default(false),
-    outcome_unknown: z.boolean().default(false)
+    outcome: mutationOutcomeSchema.default('settled')
   })
   .strict();
 
@@ -374,6 +402,9 @@ export type UnitSummary = z.infer<typeof unitSummarySchema>;
 export type UnitSummaryPage = z.infer<typeof unitSummaryPageSchema>;
 export type UnitInspection = z.infer<typeof unitInspectionSchema>;
 export type DashboardError = z.infer<typeof dashboardErrorSchema>;
+export type MutationOutcome = z.infer<typeof mutationOutcomeSchema>;
+export type RequeueEligibility = z.infer<typeof requeueEligibilitySchema>;
+export type RequeueClosedReason = z.infer<typeof requeueClosedReasonSchema>;
 
 export function unitState(unit: UnitSummary): UnitState {
   return unit.status.state;

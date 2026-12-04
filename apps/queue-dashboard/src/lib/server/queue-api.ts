@@ -1,6 +1,7 @@
 import { env } from '$env/dynamic/private';
 import { json, type RequestEvent } from '@sveltejs/kit';
 import { z, type ZodType } from 'zod';
+import type { MutationOutcome } from '$lib/domain';
 
 type Event = Pick<RequestEvent, 'fetch' | 'platform'>;
 
@@ -18,10 +19,16 @@ export class UpstreamFailure extends Error {
     readonly code: string,
     message: string,
     readonly retryable = false,
-    readonly outcomeUnknown = false
+    readonly outcome: MutationOutcome = 'settled'
   ) {
     super(message);
   }
+}
+
+// a read changes nothing, and a mutation the queue answered with a final error is settled,
+// so only a mutation whose answer was lost or was a retryable server failure is unknown
+function failedOutcome(init: RequestInit, unknown: boolean): MutationOutcome {
+  return unknown && init.method !== undefined && init.method !== 'GET' ? 'unknown' : 'settled';
 }
 
 function configuration(event: Event): { target: UpstreamTarget; token: string } {
@@ -111,7 +118,7 @@ export async function upstream(
           error.data.error,
           error.data.message,
           response.status >= 500,
-          response.status >= 500 && init.method !== 'GET'
+          failedOutcome(init, response.status >= 500)
         );
       }
       if (protocol.success) {
@@ -120,7 +127,7 @@ export async function upstream(
           protocol.data.payload.code,
           protocol.data.payload.message,
           protocol.data.payload.retryable,
-          protocol.data.payload.retryable && init.method !== 'GET'
+          failedOutcome(init, protocol.data.payload.retryable)
         );
       }
       throw new UpstreamFailure(
@@ -128,7 +135,7 @@ export async function upstream(
         'invalid_response',
         'The queue service returned an unreadable error.',
         response.status >= 500,
-        response.status >= 500 && init.method !== 'GET'
+        failedOutcome(init, response.status >= 500)
       );
     }
     return { status: response.status, value };
@@ -139,7 +146,7 @@ export async function upstream(
       'upstream_unavailable',
       'The queue service is not available.',
       true,
-      init.method !== undefined && init.method !== 'GET'
+      failedOutcome(init, true)
     );
   } finally {
     clearTimeout(timeout);
@@ -205,7 +212,7 @@ export function failure(error: unknown): Response {
         error: 'invalid_request',
         message: 'The dashboard request is not valid.',
         retryable: false,
-        outcome_unknown: false
+        outcome: 'settled' satisfies MutationOutcome
       },
       { status: 400, headers: { 'cache-control': 'no-store' } }
     );
@@ -219,54 +226,92 @@ export function failure(error: unknown): Response {
       error: detail.code,
       message: detail.message,
       retryable: detail.retryable,
-      outcome_unknown: detail.outcomeUnknown
+      outcome: detail.outcome
     },
     { status: detail.status, headers: { 'cache-control': 'no-store' } }
   );
 }
 
-// a legacy queue's stored request omits `protocol`
-const queueDefinitionSchema = z.object({
-  request: z.object({
-    protocol: z.object({ version: protocolVersionSchema }).optional()
-  })
-});
+const queueProtocolVersionSchema = z
+  .object({ queue_id: z.string(), version: protocolVersionSchema })
+  .strict();
 
-/** Reads the work protocol version the queue was created with from its definition */
-export async function protocolVersion(event: Event, queueId: string): Promise<ProtocolVersion> {
-  const result = await upstream(event, `/v1/queues/${encodeURIComponent(queueId)}/definition`);
-  const definition = queueDefinitionSchema.safeParse(result.value);
-  if (!definition.success) {
+// enough for every queue an operator looks at during one isolate's life
+const MAX_CACHED_PROTOCOL_VERSIONS = 1_024;
+
+/**
+ * Protocol versions already read, by queue id
+ *
+ * A queue answers at the version it was created with for as long as it exists, so an entry
+ * never goes stale; the bound only keeps a long-lived isolate small.
+ */
+export class ProtocolVersionCache {
+  readonly #versions = new Map<string, ProtocolVersion>();
+
+  /** Returns the version already read for one queue */
+  get(queueId: string): ProtocolVersion | undefined {
+    return this.#versions.get(queueId);
+  }
+
+  /** Remembers one queue's version, dropping the oldest entry past the bound */
+  set(queueId: string, version: ProtocolVersion): void {
+    this.#versions.delete(queueId);
+    this.#versions.set(queueId, version);
+    if (this.#versions.size > MAX_CACHED_PROTOCOL_VERSIONS) {
+      const oldest = this.#versions.keys().next();
+      if (!oldest.done) this.#versions.delete(oldest.value);
+    }
+  }
+}
+
+const protocolVersions = new ProtocolVersionCache();
+
+/** Reads the work protocol version the queue was created with, once per queue per isolate */
+export async function protocolVersion(
+  event: Event,
+  queueId: string,
+  cache: ProtocolVersionCache = protocolVersions
+): Promise<ProtocolVersion> {
+  const cached = cache.get(queueId);
+  if (cached !== undefined) return cached;
+
+  const result = await upstream(
+    event,
+    `/v1/queues/${encodeURIComponent(queueId)}/protocol-version`
+  );
+  const answer = queueProtocolVersionSchema.safeParse(result.value);
+  if (!answer.success || answer.data.queue_id !== queueId) {
     throw new UpstreamFailure(
       502,
       'invalid_response',
-      'The queue service returned a queue definition this dashboard cannot read.'
+      'The queue service returned a protocol version this dashboard cannot read.'
     );
   }
-  return definition.data.request.protocol?.version ?? 2;
+  cache.set(queueId, answer.data.version);
+  return answer.data.version;
 }
 
 /**
  * Reads the queue's protocol version before a mutation
  *
- * Only a queue the service reports missing settles the mutation; any other lookup failure
- * answers with an unknown outcome, so the page keeps the pending mutation id
+ * A failed lookup means this attempt sent nothing, so it answers `not_sent` and the page,
+ * which knows whether an earlier attempt of the same mutation may have landed, decides
+ * whether the mutation is settled. A queue the service reports missing settles it.
  */
 export async function mutationProtocolVersion(
   event: Event,
-  queueId: string
+  queueId: string,
+  cache: ProtocolVersionCache = protocolVersions
 ): Promise<ProtocolVersion> {
   try {
-    return await protocolVersion(event, queueId);
+    return await protocolVersion(event, queueId, cache);
   } catch (error) {
-    // an earlier send of this mutation may have landed with its answer lost, and only a
-    // retry under the same id is safe until the mutation itself answers
     if (error instanceof UpstreamFailure && error.status === 404) throw error;
     const detail =
       error instanceof UpstreamFailure
         ? error
         : new UpstreamFailure(500, 'internal', 'The dashboard could not complete the request.');
-    throw new UpstreamFailure(detail.status, detail.code, detail.message, true, true);
+    throw new UpstreamFailure(detail.status, detail.code, detail.message, true, 'not_sent');
   }
 }
 
