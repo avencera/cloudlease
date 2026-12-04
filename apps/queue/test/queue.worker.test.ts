@@ -348,14 +348,23 @@ describe("cloudlease queue protocol in miniflare", () => {
     await expectRouteError(await call("DELETE", `/v1/queues/${queue.queueId}`, OPERATOR), 409, "queue_active");
   });
 
-  it("refuses an unsized body past each public route's limit while streaming it", async () => {
-    // a streamed body carries no content-length, so only the streaming bound can refuse it
-    const streamed = (path: string, bytes: number, fill = "x") => {
-      const chunk = new TextEncoder().encode(fill.repeat(64 * 1024));
+  it("refuses an unsized body past each public route's limit before the stream ends", async () => {
+    // a streamed body carries no content-length, so only the streaming bound can refuse it;
+    // the stream sends `bytes` and then stays open until released, so a route that buffered
+    // the whole body would never answer
+    const heldOpen = (path: string, bytes: number) => {
+      const chunk = new TextEncoder().encode("x".repeat(64 * 1024));
       let sent = 0;
+      let release = () => {};
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let ended = false;
       const body = new ReadableStream<Uint8Array>({
-        pull(controller) {
+        async pull(controller) {
           if (sent >= bytes) {
+            await released;
+            ended = true;
             controller.close();
             return;
           }
@@ -363,33 +372,74 @@ describe("cloudlease queue protocol in miniflare", () => {
           sent += next.length;
           controller.enqueue(next);
         },
+        cancel() {
+          release();
+        },
       });
-      return SELF.fetch(`${BASE}${path}`, {
+      const response = SELF.fetch(`${BASE}${path}`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body,
         duplex: "half",
       } as RequestInit);
+      return { response, release, ended: () => ended };
+    };
+    const answerWhileOpen = async (path: string, bytes: number) => {
+      const request = heldOpen(path, bytes);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const stalled = new Promise<"stalled">((resolve) => {
+        timer = setTimeout(() => resolve("stalled"), 5_000);
+      });
+      const answer = await Promise.race([request.response, stalled]);
+      clearTimeout(timer);
+      const endedBeforeAnswer = request.ended();
+      // let a stalled request finish so the suite does not leak it
+      request.release();
+      if (answer === "stalled") {
+        await request.response.then((late) => late.body?.cancel());
+        throw new Error(`${path} did not answer while its body was still streaming`);
+      }
+      expect(endedBeforeAnswer).toBe(false);
+      return answer;
     };
     const protocolCode = async (response: Response) => {
       const text = await response.text();
       return { status: response.status, code: (JSON.parse(text) as ProtocolBody).payload.code };
     };
-    const tooLarge = 3 * 1024 * 1024;
+    // one 64 KiB chunk past each route's bound
+    const past = (limit: number) => limit + 64 * 1024;
 
-    expect(await protocolCode(await streamed("/v1/work", tooLarge))).toEqual({
+    expect(await protocolCode(await answerWhileOpen("/v1/work", past(2 * 1024 * 1024)))).toEqual({
       status: 413,
       code: "request_too_large",
     });
-    expect(await protocolCode(await streamed("/v1/work/handshake", tooLarge))).toEqual({
+    expect(await protocolCode(await answerWhileOpen("/v1/work/handshake", past(16 * 1024)))).toEqual({
       status: 413,
       code: "request_too_large",
     });
-    await expectRouteError(await streamed("/v1/work/bootstrap", tooLarge), 413, "request_too_large");
-    // a small streamed body is still read whole and parsed
-    expect(await protocolCode(await streamed("/v1/work", 100))).toEqual({
-      status: 400,
-      code: "invalid_request",
+    await expectRouteError(await answerWhileOpen("/v1/work/bootstrap", past(64 * 1024)), 413, "request_too_large");
+
+    // a valid body split across several chunks is read whole and served
+    const queue = await createQueue();
+    const encoded = new TextEncoder().encode(envelope(3, "queue_controls", { queue_id: queue.queueId }));
+    const pieces = [encoded.subarray(0, 7), encoded.subarray(7, 40), encoded.subarray(40)];
+    const chunked = await SELF.fetch(`${BASE}/v1/work`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${OPERATOR}` },
+      body: new ReadableStream<Uint8Array>({
+        pull(controller) {
+          const next = pieces.shift();
+          if (next === undefined) controller.close();
+          else controller.enqueue(next);
+        },
+      }),
+      duplex: "half",
+    } as RequestInit);
+    expect(chunked.status).toBe(200);
+    expect(await chunked.json()).toMatchObject({
+      version: 3,
+      result: "queue_controls",
+      payload: { queue_id: queue.queueId },
     });
   });
 });
