@@ -13,12 +13,17 @@ use cloudlease_core::{
         AcquireDecision, AcquireRequest, CapacityLimit, Permit, PermitTtl, ReleaseRequest,
         decide_acquire,
     },
-    ids::PermitId,
+    ids::{OwnerId, PermitId},
     time::UnixMillis,
 };
+use cloudlease_machines::object::{self, Acquired};
 use cloudlease_provider::sweep::PermitGate;
 
-use crate::world::{Sim, World, acquiring_call, call, secs};
+use crate::{
+    Sabotage,
+    store::output_gate,
+    world::{Sim, World, acquiring_call, call, secs},
+};
 
 /// The longest permit lifetime the gate accepts
 pub(crate) const MAX_TTL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -27,13 +32,6 @@ pub(crate) struct Gate {
     pub(crate) permits: BTreeMap<PermitId, Permit>,
     pub(crate) limit: CapacityLimit,
     next_id: u64,
-}
-
-/// The gate's answer to an acquire
-#[derive(Clone, Debug)]
-pub(crate) enum Acquired {
-    Granted(Permit),
-    Exhausted,
 }
 
 impl Gate {
@@ -76,7 +74,7 @@ impl Gate {
         }
     }
 
-    fn release(&mut self, request: &ReleaseRequest) -> bool {
+    pub(crate) fn release(&mut self, request: &ReleaseRequest) -> bool {
         // the full identity must match, so a stale caller cannot release a newer permit
         let matches = self.permits.get(&request.permit_id).is_some_and(|permit| {
             permit.owner_id == request.owner_id && permit.generation == request.generation
@@ -203,5 +201,30 @@ impl PermitGate for SimGate {
 
     async fn release(&self, request: &ReleaseRequest) -> Result<(), CallError> {
         self.give_back(request.clone()).await
+    }
+}
+
+/// The gate as a run object reaches it, through the object's output gate
+pub(crate) struct ObjectGate {
+    pub(crate) gate: SimGate,
+    pub(crate) owner: OwnerId,
+    pub(crate) sabotage: Option<Sabotage>,
+}
+
+impl object::Gate for ObjectGate {
+    type Error = CallError;
+
+    async fn acquire(&self, request: &AcquireRequest) -> Result<Acquired, CallError> {
+        output_gate(&self.gate.sim, &self.owner).await;
+        self.gate.acquire(request.clone()).await
+    }
+
+    async fn release(&self, request: &ReleaseRequest) -> Result<(), CallError> {
+        output_gate(&self.gate.sim, &self.owner).await;
+        if self.sabotage == Some(Sabotage::KeepPermits) {
+            // the sabotaged app believes it returned the permit
+            return Ok(());
+        }
+        self.gate.give_back(request.clone()).await
     }
 }

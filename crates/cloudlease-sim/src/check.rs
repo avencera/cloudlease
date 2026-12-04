@@ -1,4 +1,7 @@
 //! The invariants checked after every step, and the ones a drained world must meet
+//!
+//! Each run object is judged by what its handlers read: the durable tables plus writes not
+//! yet flushed. A reset rolls that back to the durable tables, which the checks then judge.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,10 +14,9 @@ use cloudlease_core::{
     time::UnixMillis,
 };
 
-use crate::{
-    owner::Record,
-    world::{World, elapsed, mins, ms},
-};
+use cloudlease_machines::run::Admission;
+
+use crate::world::{Health, World, elapsed, mins, ms};
 
 /// How long a lease may stay leased past its expiry, the wall time a Durable Object alarm
 /// handler may run
@@ -22,6 +24,14 @@ use crate::{
 /// Alarms never overlap, so a lease that expires while a pass is busy with a slow provider
 /// waits for that pass to finish; no pass may take longer than this.
 pub const MAX_EXPIRY_LAG: u64 = mins(15);
+
+/// How long a twin a create delivered twice may live in healthy weather, which the sweep
+/// bounds: it runs every five minutes, lists a resource within 85 seconds and deletes what no
+/// holding claims, though a call it needs may still fail now and then
+///
+/// An outage stops the sweep, so the time counts from the later of the twin's create and the
+/// weather's last turn to healthy.
+pub const MAX_TWIN_LIFE: u64 = mins(20);
 
 /// Checks the invariants that hold after every step
 pub(crate) fn step(world: &World) -> Result<(), String> {
@@ -54,12 +64,12 @@ fn permits(world: &World) -> Result<(), String> {
 
     // each permit an owner still holds is its own, and no other owner holds it too
     let mut holders: BTreeMap<&PermitId, (&OwnerId, Generation)> = BTreeMap::new();
-    for (owner, state) in &world.owners {
-        for (generation, record) in &state.records {
-            let Record::Admitted(admitted) = record else {
+    for (owner, state) in &world.objects {
+        for (generation, record) in &state.memory.records {
+            let Some(admitted) = record.admitted() else {
                 continue;
             };
-            if admitted.returned {
+            if admitted.permit_returned {
                 continue;
             }
             if let Some((other, other_generation)) =
@@ -94,6 +104,22 @@ fn resources(world: &World) -> Result<(), String> {
         .collect();
     for (id, resource) in world.cloud.live(world.now) {
         let tags = &resource.tags;
+        // no holding records a twin, so only the sweep removes it, within a bound
+        if let Some(made) = world.cloud.twins.get(id) {
+            let since = (*made).max(world.healthy_since);
+            if world.health == Health::Healthy && world.now > since + MAX_TWIN_LIFE {
+                return Err(format!(
+                    "{:?} {id}, a twin of {}/{} made at {}, is still there {} minutes into \
+                     healthy weather",
+                    tags.kind,
+                    tags.owner,
+                    tags.generation,
+                    elapsed(*made),
+                    (world.now - since) / mins(1)
+                ));
+            }
+            continue;
+        }
         let key = PermitKey {
             owner_id: tags.owner.clone(),
             generation: tags.generation,
@@ -105,9 +131,9 @@ fn resources(world: &World) -> Result<(), String> {
             ));
         }
         let released = world
-            .owners
+            .objects
             .get(&tags.owner)
-            .and_then(|state| state.holdings.get(&tags.generation))
+            .and_then(|state| state.memory.holdings.get(&tags.generation))
             .and_then(|holding| match holding.state() {
                 HoldingState::Released { at, .. } => Some(*at),
                 _ => None,
@@ -129,8 +155,9 @@ fn resources(world: &World) -> Result<(), String> {
 /// Every owner with work pending has an alarm in time, and no expired lease survives
 fn alarms(world: &World) -> Result<(), String> {
     let now = world.now;
-    for (owner, state) in &world.owners {
-        for holding in state.holdings.values() {
+    for (owner, state) in &world.objects {
+        let alarm = state.memory.alarm;
+        for holding in state.memory.holdings.values() {
             let generation = holding.generation();
             if let Some(lease) = holding.lease()
                 && expired_by(lease, now.saturating_sub(MAX_EXPIRY_LAG))
@@ -157,24 +184,25 @@ fn alarms(world: &World) -> Result<(), String> {
                 HoldingState::Releasing { retry: None, .. } => ("is releasing", now),
                 HoldingState::Released { .. } => continue,
             };
-            if state
-                .alarm
-                .is_none_or(|alarm| alarm > due + ms(FAILED_ALARM_RETRY))
-            {
+            if alarm.is_none_or(|alarm| alarm > due + ms(FAILED_ALARM_RETRY)) {
                 return Err(format!(
                     "{owner}/{generation} {what} at {} but the alarm is {}",
                     elapsed(due),
-                    alarm_text(state.alarm)
+                    alarm_text(alarm)
                 ));
             }
         }
-        if state.alarm_running || state.alarm.is_some() {
+        if state.alarm_running || alarm.is_some() {
             continue;
         }
-        for (generation, record) in &state.records {
-            let waiting = match record {
-                Record::Pending { .. } => true,
-                Record::Admitted(admitted) => admitted.permit_due(state.holdings.get(generation)),
+        for (generation, record) in &state.memory.records {
+            let waiting = match &record.admission {
+                Admission::Pending { .. } => true,
+                Admission::Admitted(admitted) => {
+                    let holding = state.memory.holdings.get(generation);
+                    !admitted.permit_returned
+                        && (admitted.out_of_stock || holding.is_none_or(|h| h.is_released()))
+                }
             };
             if waiting {
                 return Err(format!(
@@ -190,8 +218,8 @@ fn alarms(world: &World) -> Result<(), String> {
 /// Checks that the alarm pass `owner` started at `started` ended every lease expired by
 /// then before its first provider or gate call
 pub(crate) fn expired_first(world: &World, owner: &OwnerId, started: u64) -> Result<(), String> {
-    if let Some(state) = world.owners.get(owner) {
-        for holding in state.holdings.values() {
+    if let Some(state) = world.objects.get(owner) {
+        for holding in state.memory.holdings.values() {
             if holding
                 .lease()
                 .is_some_and(|lease| expired_by(lease, started))
@@ -234,8 +262,8 @@ pub(crate) fn drained<'a>(
     if !live.is_empty() {
         return Err(format!("resources leaked: {}", live.join(", ")));
     }
-    for (owner, state) in &world.owners {
-        for holding in state.holdings.values() {
+    for (owner, state) in &world.objects {
+        for holding in state.memory.holdings.values() {
             if !holding.is_released() {
                 return Err(format!(
                     "{owner}/{} never finished releasing",

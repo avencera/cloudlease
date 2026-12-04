@@ -17,9 +17,14 @@ use std::{
     time::Duration,
 };
 
-use cloudlease_core::{ids::OwnerId, time::UnixMillis};
+use cloudlease_core::{
+    ids::{Generation, OwnerId},
+    time::UnixMillis,
+};
 
-use crate::{Faults, cloud::Cloud, gate::Gate, owner::OwnerState, rng::Rng};
+use cloudlease_machines::{object::Reply, wire::ApiError};
+
+use crate::{Faults, cloud::Cloud, exec::Task, gate::Gate, rng::Rng, store::ObjectState};
 
 /// The shared world every task holds
 pub(crate) type Sim = Rc<RefCell<World>>;
@@ -41,12 +46,51 @@ pub(crate) enum Health {
     Down,
 }
 
+/// A count for each provider the simulated app creates with
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PerProvider {
+    /// DigitalOcean droplets
+    pub digitalocean: u64,
+    /// phoenixNAP servers
+    pub phoenixnap: u64,
+    /// Latitude.sh servers and user data records
+    pub latitude: u64,
+    /// EC2 Spot instances
+    pub ec2: u64,
+}
+
+impl PerProvider {
+    /// The count across every provider
+    #[must_use]
+    pub const fn total(&self) -> u64 {
+        self.digitalocean + self.phoenixnap + self.latitude + self.ec2
+    }
+
+    pub(crate) fn add(&mut self, provider: &str) {
+        let count = match provider {
+            "digitalocean" => &mut self.digitalocean,
+            "phoenixnap" => &mut self.phoenixnap,
+            "latitude" => &mut self.latitude,
+            "ec2" => &mut self.ec2,
+            other => panic!("no count for provider {other}"),
+        };
+        *count += 1;
+    }
+}
+
 /// How often the run went down each fault path, so a test can show they are exercised
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Stats {
-    /// Creates that acted but lost their response
-    pub lost_creates: u64,
-    /// Billed creates refused for stock
+    /// Creates whose resource the provider made but whose response was lost to a reset or a
+    /// timeout, by provider
+    pub lost_creates: PerProvider,
+    /// Provider requests the network delivered twice
+    pub duplicated_requests: u64,
+    /// Creates delivered twice that made two resources for one generation, by provider
+    pub twin_creates: PerProvider,
+    /// Provider requests answered 429 with a `Retry-After`
+    pub rate_limited: u64,
+    /// Billed creates refused for stock, counted per place refused
     pub out_of_stock: u64,
     /// Servers the cloud took back
     pub reclaims: u64,
@@ -57,8 +101,22 @@ pub struct Stats {
     /// Gate acquires and releases that acted but lost their answer; a lost snapshot never
     /// acted, so it is a failed call
     pub lost_gate_answers: u64,
-    /// Owner objects reset mid-flight
-    pub crashes: u64,
+    /// Run objects reset mid-flight, by an eviction or a failed flush
+    pub resets: u64,
+    /// Resets that lost writes not yet flushed
+    pub lost_writes: u64,
+    /// Storage writes and alarm changes that failed
+    pub failed_writes: u64,
+    /// Flushes that failed and reset their object
+    pub failed_flushes: u64,
+    /// Alarms that fired at a time they had since been moved from
+    pub early_alarms: u64,
+    /// Alarms delivered late
+    pub late_alarms: u64,
+    /// Completed alarm handlers delivered again
+    pub repeated_alarms: u64,
+    /// Client calls a run object answered that the client never heard back from
+    pub lost_answers: u64,
 }
 
 /// What a call does to the world when it completes, returning its typed result
@@ -87,9 +145,29 @@ pub(crate) struct World {
     pub(crate) faults: Faults,
     pub(crate) cloud: Cloud,
     pub(crate) gate: Gate,
-    pub(crate) owners: BTreeMap<OwnerId, OwnerState>,
-    /// Breaches a task noticed itself, such as an alarm pass refused by a holding rule
+    /// Every run object, by owner
+    pub(crate) objects: BTreeMap<OwnerId, ObjectState>,
+    /// Objects a failed write or flush reset, which the driver resets before polling again
+    pub(crate) resets: Vec<OwnerId>,
+    /// Runs whose clients heard they were created, for the driver to start using
+    pub(crate) opened: Vec<OwnerId>,
+    /// Machines told their lease ended, which stop renewing
+    pub(crate) ended_machines: Vec<(OwnerId, Generation)>,
+    /// When the weather last turned healthy, after which the sweep runs again
+    pub(crate) healthy_since: u64,
+    /// Whether storage writes and flushes may fail
+    pub(crate) storage_faults: bool,
+    /// Whether alarms may fire late, early or twice
+    pub(crate) alarm_faults: bool,
+    /// Whether provider requests may fail, lose their answer or arrive twice
+    pub(crate) http_faults: bool,
+    /// Breaches a task noticed itself
     pub(crate) violations: Vec<String>,
+    /// Handlers a task started, which the driver moves into the executor
+    pub(crate) spawns: Vec<Task>,
+    /// Answers of run object handlers not yet read by their clients
+    pub(crate) answers: BTreeMap<u64, Result<Reply, ApiError>>,
+    next_answer: u64,
     /// How often the fault paths ran
     pub(crate) stats: Stats,
     ops: BTreeMap<(u64, u64), Op>,
@@ -108,8 +186,18 @@ impl World {
             faults,
             cloud: Cloud::default(),
             gate,
-            owners: BTreeMap::new(),
+            objects: BTreeMap::new(),
+            resets: Vec::new(),
+            opened: Vec::new(),
+            ended_machines: Vec::new(),
+            healthy_since: START,
+            storage_faults: false,
+            alarm_faults: false,
+            http_faults: false,
             violations: Vec::new(),
+            spawns: Vec::new(),
+            answers: BTreeMap::new(),
+            next_answer: 0,
             stats: Stats::default(),
             ops: BTreeMap::new(),
             results: BTreeMap::new(),
@@ -139,6 +227,12 @@ impl World {
         self.trace.iter().cloned().collect()
     }
 
+    /// Returns an ID no handler answer has used
+    pub(crate) const fn answer_id(&mut self) -> u64 {
+        self.next_answer += 1;
+        self.next_answer
+    }
+
     /// Schedules a call that completes after `delay`, returning its ID
     fn schedule<T: 'static>(
         &mut self,
@@ -164,10 +258,6 @@ impl World {
     /// Returns when the next call completes
     pub(crate) fn next_op_at(&self) -> Option<u64> {
         self.ops.keys().next().map(|(at, _)| *at)
-    }
-
-    pub(crate) fn ops_in_flight(&self) -> usize {
-        self.ops.len()
     }
 
     /// Returns the labels of calls in flight that may still take a permit or create a

@@ -867,9 +867,13 @@ dependencies = [
 name = "cloudlease-sim"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "cloudlease-core",
+ "cloudlease-machines",
  "cloudlease-provider",
  "serde",
+ "serde_json",
+ "url",
 ]
 
 [[package]]

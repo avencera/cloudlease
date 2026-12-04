@@ -5,11 +5,12 @@
 //!   one seed and prints every event; a failure's replay line also carries `DST_FAULTS`,
 //!   `DST_SABOTAGE`, `DST_ACTIVE_MS` or `DST_DRAIN_MS` when its run set them
 //! - `DST_SEEDS=<count> [DST_SEED_START=<first>] cargo test --release -p cloudlease-sim
-//!   --test dst seed_sweep -- --ignored --nocapture` runs many more seeds
+//!   --test dst seed_sweep -- --ignored --nocapture` runs many more seeds, under the same
+//!   `DST_FAULTS` and `DST_SABOTAGE` settings a replay takes
 
 use std::{env, time::Duration};
 
-use cloudlease_sim::{Config, Failure, Faults, Sabotage, Stats, run};
+use cloudlease_sim::{Config, Failure, Faults, PerProvider, Sabotage, Stats, run};
 
 /// Seeds every CI run checks
 const FIXED_SEEDS: u64 = 64;
@@ -50,27 +51,50 @@ fn fixed_seeds_hold_every_invariant() {
     // and every fault path runs in some seed; the sweep's permit release has its own test
     // below, since retried acquires leave it little to do here
     let total = |field: fn(&Stats) -> u64| stats.iter().map(field).sum::<u64>();
+    let lost = |provider: fn(&PerProvider) -> u64| {
+        stats
+            .iter()
+            .map(|stats| provider(&stats.lost_creates))
+            .sum::<u64>()
+    };
+    // a create the provider acted on whose response never came back, for every adapter
     assert!(
-        total(|stats| stats.lost_creates) > 0,
-        "no create lost its response"
+        lost(|count| count.digitalocean) > 0,
+        "no droplet create lost its response"
     );
     assert!(
-        total(|stats| stats.out_of_stock) > 0,
-        "no create was refused for stock"
-    );
-    assert!(total(|stats| stats.reclaims) > 0, "no server was reclaimed");
-    assert!(
-        total(|stats| stats.sweep_deletes) > 0,
-        "the sweep deleted nothing"
+        lost(|count| count.phoenixnap) > 0,
+        "no phoenixNAP create lost its response"
     );
     assert!(
-        total(|stats| stats.lost_gate_answers) > 0,
-        "no gate answer was lost"
+        lost(|count| count.latitude) > 0,
+        "no Latitude.sh create lost its response"
     );
     assert!(
-        total(|stats| stats.crashes) > 0,
-        "no owner object was reset"
+        lost(|count| count.ec2) > 0,
+        "no EC2 launch lost its response"
     );
+    for (name, count) in [
+        (
+            "duplicated request",
+            total(|stats| stats.duplicated_requests),
+        ),
+        ("429 with Retry-After", total(|stats| stats.rate_limited)),
+        ("stock refusal", total(|stats| stats.out_of_stock)),
+        ("reclaim", total(|stats| stats.reclaims)),
+        ("sweep delete", total(|stats| stats.sweep_deletes)),
+        ("lost gate answer", total(|stats| stats.lost_gate_answers)),
+        ("object reset", total(|stats| stats.resets)),
+        ("reset that lost writes", total(|stats| stats.lost_writes)),
+        ("failed write", total(|stats| stats.failed_writes)),
+        ("failed flush", total(|stats| stats.failed_flushes)),
+        ("early alarm", total(|stats| stats.early_alarms)),
+        ("late alarm", total(|stats| stats.late_alarms)),
+        ("repeated alarm", total(|stats| stats.repeated_alarms)),
+        ("lost client answer", total(|stats| stats.lost_answers)),
+    ] {
+        assert!(count > 0, "no {name} in {FIXED_SEEDS} seeds");
+    }
 }
 
 #[test]
@@ -118,11 +142,23 @@ fn a_permit_returned_before_deletion_is_caught() {
 }
 
 #[test]
+fn an_alarm_that_never_moves_earlier_is_caught() {
+    let failure = first_failure(Sabotage::AlarmNeverEarlier);
+
+    assert!(failure.message.contains("but the alarm is"), "{failure}");
+    let replay = format!(
+        "DST_SABOTAGE=alarm-never-earlier DST_SEED={} cargo test -p cloudlease-sim",
+        failure.seed
+    );
+    assert!(failure.to_string().contains(&replay), "{failure}");
+}
+
+#[test]
 fn a_drain_that_ends_mid_admission_fails() {
-    // seed 1's first machine is still creating its user data at 143 seconds, so a run that
-    // stops there must fail on the create in flight before anything else
+    // seed 1's first droplet create is in flight at 271 seconds, so a run that stops there
+    // must fail on it before anything else
     let config = Config {
-        active: Duration::from_secs(143),
+        active: Duration::from_secs(271),
         drain: Duration::ZERO,
         ..Config::default()
     };
@@ -130,7 +166,8 @@ fn a_drain_that_ends_mid_admission_fails() {
     assert_eq!(
         failure.message,
         "still acquiring when the drain ended, so a permit or resource may follow: \
-         create run1/1, create UserData run1/1"
+         create machine 1 of run_7f656e36ab9d37ef07564d77, handle create machine 1 of \
+         run_7f656e36ab9d37ef07564d77, digitalocean POST /v2/droplets"
     );
 }
 
@@ -202,7 +239,9 @@ fn replay() {
 fn seed_sweep() {
     let count = env_u64("DST_SEEDS").unwrap_or(10_000);
     let start = env_u64("DST_SEED_START").unwrap_or(FIXED_SEEDS);
-    let config = Config::default();
+    let config = Config::default()
+        .with_env(|name| env::var(name).ok())
+        .unwrap_or_else(|error| panic!("{error}"));
 
     let failures: Vec<Failure> = (start..start + count)
         .filter_map(|seed| run(seed, &config).err())
@@ -225,19 +264,53 @@ fn seed_sweep() {
 /// Reads by ID that miss a new resource, as EC2's may for seconds after a launch, no longer
 /// let a cleanup that starts right after a create take "not found" as proof the server is gone
 ///
-/// Seed 247 once released a running server's holding and returned its permit this way. The
-/// reaper now waits out [`TAG_SEARCH_SETTLE`] after the lease's end before an unseen read
-/// counts as absence, as it does for an empty tag search.
+/// The reaper waits out [`TAG_SEARCH_SETTLE`] after the lease's end before an unseen read
+/// counts as absence, as it does for an empty tag search. Without that wait, fixed seed 35
+/// releases the holding of an EC2 instance that is still running.
 ///
 /// [`TAG_SEARCH_SETTLE`]: cloudlease_core::holding::TAG_SEARCH_SETTLE
 #[test]
 fn a_lagging_read_by_id_waits_out_the_settle_before_releasing() {
     let config = Config {
-        faults: Faults { id_read_lag: true },
+        faults: Faults {
+            id_read_lag: true,
+            ..Faults::default()
+        },
         ..Config::default()
     };
 
-    for seed in (0..FIXED_SEEDS).chain([247]) {
+    for seed in 0..FIXED_SEEDS {
         check(seed, &config);
     }
+}
+
+/// A provider that acts twice on one create leaves a twin no holding records, which only the
+/// sweep removes; these runs check it always does, within [`MAX_TWIN_LIFE`], for every
+/// adapter whose creates are not idempotent
+///
+/// [`MAX_TWIN_LIFE`]: cloudlease_sim::MAX_TWIN_LIFE
+#[test]
+fn the_sweep_removes_twins_of_a_create_delivered_twice() {
+    let config = Config {
+        faults: Faults {
+            twin_creates: true,
+            ..Faults::default()
+        },
+        ..Config::default()
+    };
+
+    let mut twins = PerProvider::default();
+    for seed in 0..FIXED_SEEDS {
+        let made = check(seed, &config).stats.twin_creates;
+        twins.digitalocean += made.digitalocean;
+        twins.phoenixnap += made.phoenixnap;
+        twins.latitude += made.latitude;
+        twins.ec2 += made.ec2;
+    }
+
+    assert!(twins.digitalocean > 0, "no droplet twin: {twins:?}");
+    assert!(twins.phoenixnap > 0, "no phoenixNAP twin: {twins:?}");
+    assert!(twins.latitude > 0, "no Latitude.sh twin: {twins:?}");
+    // a launch's client token makes a repeated CreateFleet return the first answer
+    assert_eq!(twins.ec2, 0, "{twins:?}");
 }
