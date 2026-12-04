@@ -84,4 +84,14 @@ describe('requeue route', () => {
     expect(await missing.json()).toMatchObject({ retryable: false, outcome: 'settled' });
     expect(fetch).toHaveBeenCalledTimes(1);
   });
+
+  test('keeps the mutation pending when the version route itself is missing', async () => {
+    const fetch = vi.fn<(request: Request) => Promise<Response>>(async () =>
+      Response.json({ error: 'not_found', message: 'unknown route' }, { status: 404 })
+    );
+    const unrouted = await requeue('unrouted', fetch);
+    expect(unrouted.status).toBe(404);
+    expect(await unrouted.json()).toMatchObject({ outcome: 'not_sent' });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
 });

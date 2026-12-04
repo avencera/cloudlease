@@ -100,6 +100,7 @@ type MockHandlers = {
   overviewEntries?: Array<typeof catalogEntry>;
   onOverview?: () => void;
   onStatus?: () => void;
+  statusFailure?: () => boolean;
 };
 
 async function mockApi(page: Page, handlers: MockHandlers = {}): Promise<void> {
@@ -135,6 +136,18 @@ async function mockApi(page: Page, handlers: MockHandlers = {}): Promise<void> {
     }
     if (url.pathname.endsWith('/status')) {
       handlers.onStatus?.();
+      if (handlers.statusFailure?.()) {
+        await route.fulfill({
+          status: 502,
+          json: {
+            error: 'upstream_unavailable',
+            message: 'The queue service is not available.',
+            retryable: true,
+            outcome: 'settled'
+          }
+        });
+        return;
+      }
       await route.fulfill({ json: statusValue });
       return;
     }
@@ -484,6 +497,21 @@ test('offers no requeue on a queue that would answer queue_closed', async ({ pag
   );
   await expect(page.getByRole('checkbox', { name: 'Select unit-failed' })).toBeDisabled();
   await expect(page.getByRole('button', { name: 'Requeue selected' })).toHaveCount(0);
+});
+
+test('stops offering requeue while the queue status cannot be read', async ({ page }) => {
+  let failing = false;
+  await mockApi(page, { statusFailure: () => failing });
+  await page.goto(`/queues/${queueId}`);
+  const checkbox = page.getByRole('checkbox', { name: 'Select unit-failed' });
+  await expect(checkbox).toBeEnabled();
+
+  failing = true;
+  await page.getByRole('button', { name: 'Refresh' }).click();
+  await expect(page.getByTestId('requeue-hint')).toHaveText(
+    'Filter and inspect units. Requeue waits for a current queue status.'
+  );
+  await expect(checkbox).toBeDisabled();
 });
 
 test('starts another operation after a requeue that never reached the queue', async ({ page }) => {

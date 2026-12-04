@@ -94,6 +94,9 @@
   const pendingKey = `cloudlease:pending-mutation:${queueId}`;
 
   let status = $state<OperatorStatus | null>(null);
+  // whether the latest status poll succeeded; a stale status may no longer match what the
+  // queue would accept, so it drives no new mutation
+  let statusFreshness = $state<'fresh' | 'stale'>('stale');
   let catalogEntry = $state<CatalogEntry | null>(null);
   let units = $state<UnitSummaryPage | null>(null);
   let selected = $state<string[]>([]);
@@ -166,12 +169,14 @@
 
   // the queue decides whether a requeue would be accepted, so the page offers one only then
   function requeueIsOpen(): boolean {
-    return status?.requeue.state === 'open';
+    return statusFreshness === 'fresh' && status?.requeue.state === 'open';
   }
 
   function requeueHint(): string {
     if (status === null || status.requeue.state === 'open') {
-      return 'Filter, inspect, and requeue failed units';
+      return statusFreshness === 'fresh'
+        ? 'Filter, inspect, and requeue failed units'
+        : 'Filter and inspect units. Requeue waits for a current queue status.';
     }
     return `Filter and inspect units. ${requeueClosedMessage(status.requeue.reason)}`;
   }
@@ -245,9 +250,11 @@
       status = await apiRequest(`/api/queues/${queueId}/status`, operatorStatusSchema);
       // a selection made while the queue accepted requeue has nothing left to do
       if (status.requeue.state === 'closed') selected = [];
+      statusFreshness = 'fresh';
       error = null;
       lastUpdated = new Date();
     } catch (cause) {
+      statusFreshness = 'stale';
       error = cause instanceof Error ? cause.message : 'Queue status is not available.';
     } finally {
       loading = false;
