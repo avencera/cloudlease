@@ -1,9 +1,8 @@
 //! Reading the configuration and secrets, and answering errors
 
-use std::fmt::Display;
-
 use cloudlease_machines::{
-    config::MachinesConfig,
+    config::{MachineClass, MachinesConfig, ProviderClass},
+    ids::ClassName,
     provider::{Optional, Providers},
     token::{ClientTokens, TokenHash},
     wire::{ApiError, ErrorCode},
@@ -29,10 +28,7 @@ use crate::{
 pub type MachineProviders =
     Providers<WorkersDigitalOcean, WorkersPhoenixNap, WorkersLatitude, WorkersAws>;
 
-/// Turns any failure into a retryable `500 internal`
-pub fn internal(error: impl Display) -> ApiError {
-    ApiError::new(ErrorCode::Internal, error.to_string())
-}
+pub use cloudlease_machines::object::internal;
 
 /// Reads a secret, or a plain variable of the same name as local tests bind them
 pub fn secret(env: &Env, name: &str) -> Option<String> {
@@ -144,4 +140,49 @@ pub fn error_response(error: &ApiError) -> worker::Result<Response> {
         error.code.retryable(),
     )
     .into_response()
+}
+
+/// Refuses a class whose provider this Worker has no credentials for, before anything is
+/// stored or created
+pub fn require_provider(env: &Env, name: &ClassName, class: &MachineClass) -> Result<(), ApiError> {
+    let configured = match &class.provider {
+        ProviderClass::DigitalOcean(_) => digitalocean(env).map(|_| true),
+        ProviderClass::PhoenixNap(_) => phoenixnap(env).map(|built| built.is_some()),
+        ProviderClass::Latitude(_) => latitude(env).map(|built| built.is_some()),
+        // a region the Worker does not list would escape the sweep
+        ProviderClass::Aws(instance) => {
+            aws(env).map(|built| built.is_some_and(|aws| aws.has_region(&instance.region)))
+        }
+    };
+    match configured {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        // a retry cannot mend the settings, so this is no internal error
+        Err(error) => {
+            return Err(ApiError::new(
+                ErrorCode::UnknownClass,
+                format!(
+                    "class {name} uses {}, whose settings on this Worker are broken: {error}",
+                    class.provider.name()
+                ),
+            ));
+        }
+    }
+
+    let settings = match &class.provider {
+        ProviderClass::DigitalOcean(_) => "DIGITALOCEAN_TOKEN".to_owned(),
+        ProviderClass::PhoenixNap(_) => "PNAP_CLIENT_ID and PNAP_CLIENT_SECRET".to_owned(),
+        ProviderClass::Latitude(_) => "LATITUDE_API_KEY and LATITUDE_PROJECT".to_owned(),
+        ProviderClass::Aws(instance) => format!(
+            "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, with {} in AWS_REGIONS",
+            instance.region
+        ),
+    };
+    Err(ApiError::new(
+        ErrorCode::UnknownClass,
+        format!(
+            "class {name} uses {}, which this Worker has no credentials for ({settings})",
+            class.provider.name()
+        ),
+    ))
 }

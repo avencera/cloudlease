@@ -25,6 +25,7 @@ pub mod catalog;
 pub mod config;
 pub mod ids;
 pub mod money;
+pub mod object;
 pub mod provider;
 pub mod run;
 pub mod spend;

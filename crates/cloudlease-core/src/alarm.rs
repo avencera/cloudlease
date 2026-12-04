@@ -1,6 +1,10 @@
 //! When a Durable Object alarm fires next and how retries back off
+//!
+//! [`Alarm`] is the object's single alarm as a trait, so the owner code that sets it runs
+//! the same over a Durable Object's storage and over the simulation's seeded alarm, which
+//! fires late, early or twice.
 
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 
 use crate::time::UnixMillis;
 
@@ -71,6 +75,66 @@ pub fn next_alarm(wakes: impl IntoIterator<Item = Wake>, now: UnixMillis) -> Opt
             Wake::At(at) => at.max(earliest_allowed),
         })
         .min()
+}
+
+/// A Durable Object's single alarm
+///
+/// Cloudflare runs the alarm handler at least once at or after the set time. A handler must
+/// tolerate running early, late or twice: it reads what is due from storage and re-arms
+/// from everything it knows.
+pub trait Alarm {
+    /// A storage failure
+    type Error;
+
+    /// Reads the set alarm, or `None` when none is set
+    fn get(&self) -> impl Future<Output = Result<Option<UnixMillis>, Self::Error>>;
+
+    /// Sets the alarm, replacing any set before
+    fn set(&self, at: UnixMillis) -> impl Future<Output = Result<(), Self::Error>>;
+
+    /// Deletes the alarm
+    fn delete(&self) -> impl Future<Output = Result<(), Self::Error>>;
+}
+
+/// Sets the alarm for the earliest wake, or deletes it when nothing is pending
+pub async fn rearm<A: Alarm>(
+    alarm: &A,
+    wakes: impl IntoIterator<Item = Wake>,
+    now: UnixMillis,
+) -> Result<(), A::Error> {
+    match next_alarm(wakes, now) {
+        Some(at) => alarm.set(at).await,
+        None => alarm.delete().await,
+    }
+}
+
+/// Moves the alarm earlier when a wake is due before it, and otherwise leaves it as it is
+///
+/// For a change that can only add deadlines, such as saving one holding: the owner may have
+/// wakes of its own beyond its holdings, such as a spend check, which a full [`rearm`] from
+/// holdings alone would push back. An alarm left earlier than needed only runs a pass that
+/// re-arms from everything the owner knows.
+pub async fn pull_earlier<A: Alarm>(
+    alarm: &A,
+    wakes: impl IntoIterator<Item = Wake>,
+    now: UnixMillis,
+) -> Result<(), A::Error> {
+    let Some(at) = next_alarm(wakes, now) else {
+        return Ok(());
+    };
+    if alarm.get().await?.is_some_and(|current| current <= at) {
+        return Ok(());
+    }
+
+    alarm.set(at).await
+}
+
+/// Sets the alarm a few seconds out after a handler failed
+///
+/// A failing alarm handler must leave an alarm behind, or nothing enforces an expired lease
+/// until the next request reaches the object.
+pub async fn rearm_after_failure<A: Alarm>(alarm: &A, now: UnixMillis) -> Result<(), A::Error> {
+    alarm.set(now.saturating_add(FAILED_ALARM_RETRY)).await
 }
 
 #[cfg(test)]
