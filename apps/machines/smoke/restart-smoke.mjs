@@ -14,7 +14,7 @@
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -159,7 +159,7 @@ class Wrangler {
     const stopped = await Promise.race([this.#exited.then(() => true), sleep(10_000).then(() => false)]);
     if (!stopped) {
       killGroup(group, "SIGKILL");
-      await this.#exited;
+      await Promise.race([this.#exited, sleep(5_000)]);
     }
     // the group leader can exit before workerd; the group is gone once no member answers
     for (let attempt = 0; attempt < 50 && groupAlive(group); attempt += 1) {
@@ -236,19 +236,46 @@ function wranglerEnv(certFile) {
 function killGroup(pid, signal) {
   try {
     process.kill(-pid, signal);
-  } catch {
-    // the group is already gone
+  } catch (error) {
+    // ESRCH: the group is already gone; anything else means it may still run
+    if (/** @type {NodeJS.ErrnoException} */ (error).code !== "ESRCH") {
+      throw error;
+    }
   }
 }
 
-/** @param {number} pid */
+/**
+ * Reports whether any live process is left in the group; on Linux a zombie that no init
+ * reaped, as in some containers, does not count, since it holds no port
+ * @param {number} pid
+ */
 function groupAlive(pid) {
+  if (existsSync("/proc/self/stat")) {
+    return readdirSync("/proc").some((entry) => /^\d+$/.test(entry) && isLiveMember(entry, pid));
+  }
   try {
     process.kill(-pid, 0);
     return true;
+  } catch (error) {
+    return /** @type {NodeJS.ErrnoException} */ (error).code !== "ESRCH";
+  }
+}
+
+/**
+ * @param {string} entry a /proc process directory
+ * @param {number} group
+ */
+function isLiveMember(entry, group) {
+  let stat;
+  try {
+    stat = readFileSync(`/proc/${entry}/stat`, "utf8");
   } catch {
+    // the process exited while the list was read
     return false;
   }
+  // the fields after the parenthesized command name: state, ppid, pgrp, ...
+  const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  return Number(fields[2]) === group && fields[0] !== "Z";
 }
 
 /**
@@ -578,6 +605,12 @@ async function scenarioRun(scenario, wrangler) {
   const firstRenew = await renew(renewToken, renewed.leaseId);
   expectStatus(firstRenew, 200, "the renew before the restart");
   const heartbeatBefore = parseTime(firstRenew.body?.heartbeat_deadline_at, "the first renew's deadline");
+  if (heartbeatBefore >= renewed.heartbeatDeadlineAt) {
+    fail(
+      `the first renew answered heartbeat deadline ${new Date(heartbeatBefore).toISOString()}, not before ` +
+        `the create's boot deadline ${new Date(renewed.heartbeatDeadlineAt).toISOString()}: it did not renew`,
+    );
+  }
   const renewedBefore = await readLease(scenario, renewed.leaseId);
   if (renewedBefore.state !== "running" || renewedBefore.heartbeatDeadlineAt !== heartbeatBefore) {
     fail(
@@ -726,8 +759,10 @@ function smokeConfig() {
     max_run_hours: 1,
     max_machines_per_run: 2,
     run_spend_cap_usd: "1.00",
-    // longer than the run, so only the hard deadline and explicit releases end leases
-    heartbeat_ttl_secs: 600,
+    // longer than the run, so only the hard deadline and explicit releases end leases; the
+    // boot grace is the longer, so a stored renew moves a lease's heartbeat deadline earlier
+    // than its create's and a lost one shows
+    heartbeat_ttl_secs: 300,
     boot_grace_secs: 600,
     classes: {
       [CLASS]: {
