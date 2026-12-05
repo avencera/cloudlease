@@ -9,6 +9,10 @@
 //! lost, the requested slot becomes a [`DeleteTarget::Tagged`] cleanup target, so the resource
 //! is still found by its tags and deleted.
 //!
+//! A requested slot carries its [`CreateDeadline`], after which the create sends nothing
+//! more. Cleanup waits out [`TAG_SEARCH_SETTLE`] from the later of the lease's end and that
+//! deadline before an empty tag search proves the resource was never created.
+//!
 //! Expiry is a pure transition ([`Holding::expire`]). Owners apply and persist it before any
 //! provider call, so a failing provider can never keep an expired lease alive.
 
@@ -35,7 +39,11 @@ use crate::{
 )]
 pub enum Slot {
     /// The create request may have been sent, but no ID is recorded
-    Requested,
+    Requested {
+        /// When the create stops sending requests
+        #[serde(default)]
+        deadline: CreateDeadline,
+    },
     /// The provider returned this ID
     Created {
         /// The provider ID
@@ -78,6 +86,43 @@ pub struct Retry {
     pub at: UnixMillis,
 }
 
+/// The longest a create may take, from its saved request to its last provider request
+///
+/// It covers the adapter's calls before the create request too, such as phoenixNAP's token
+/// and tag lookups, which each retry within their own request timeouts.
+pub const CREATE_BUDGET: Duration = Duration::from_secs(90);
+
+/// The time after which a requested create sends no more provider requests
+///
+/// The create path gives up at this time, so a resource it creates is requested before it,
+/// and cleanup starts the tag search's settle time from it when it is later than the
+/// lease's end.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct CreateDeadline(UnixMillis);
+
+impl CreateDeadline {
+    /// Returns the deadline of a create requested at `requested`
+    #[must_use]
+    pub fn after_request(requested: UnixMillis) -> Self {
+        Self(requested.saturating_add(CREATE_BUDGET))
+    }
+
+    /// Returns the time the create gives up
+    #[must_use]
+    pub const fn at(self) -> UnixMillis {
+        self.0
+    }
+}
+
+/// The epoch, for a slot or holding saved before creates had deadlines, so its settle time
+/// counts from the lease's end alone
+impl Default for CreateDeadline {
+    fn default() -> Self {
+        Self(UnixMillis::EPOCH)
+    }
+}
+
 /// The lifecycle state of one leased generation
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
@@ -103,6 +148,12 @@ pub enum HoldingState<K> {
         reason: ReleaseReason,
         /// When the lease ended
         since: UnixMillis,
+        /// The latest deadline of a create still requested when the lease ended
+        ///
+        /// A holding saved before creates had deadlines reads as the epoch, so its settle
+        /// time counts from the lease's end alone, as it did then.
+        #[serde(default)]
+        creates_until: CreateDeadline,
         /// Resources not yet confirmed gone
         deletes: PendingDeletes<K>,
         /// When to try again after an attempt that did not finish
@@ -120,9 +171,10 @@ pub enum HoldingState<K> {
 
 /// How long after a lease ends an empty tag search still proves nothing
 ///
-/// A create sent just before the lease ended can still be in flight. This is well past the
-/// DigitalOcean client's 30 second request timeout, so such a create has finished or failed
-/// by then; if one still lands later, the sweep deletes it as unclaimed.
+/// A create sent just before the lease ended, or before a requested create's
+/// [`CreateDeadline`] when that is later, can still be in flight. This is well past the
+/// adapters' 30 second request timeouts, so such a create has finished or failed by then; if
+/// one still lands later, the sweep deletes it as unclaimed.
 pub const TAG_SEARCH_SETTLE: Duration = Duration::from_secs(120);
 
 /// When a tag search, or a read that found no record of an ID, was sent and when its answer
@@ -161,6 +213,23 @@ pub enum HoldingError {
     /// The pending deletes rejected the change
     #[error(transparent)]
     Deletes(#[from] DeletesError),
+}
+
+/// How and when a releasing holding's lease ended
+#[derive(Clone, Copy)]
+struct Ended {
+    reason: ReleaseReason,
+    since: UnixMillis,
+    creates_until: CreateDeadline,
+}
+
+impl Ended {
+    /// Returns when an empty tag search first proves a requested create made nothing
+    fn tag_search_settles_at(self) -> UnixMillis {
+        self.since
+            .max(self.creates_until.at())
+            .saturating_add(TAG_SEARCH_SETTLE)
+    }
 }
 
 /// The resources one owner holds for one lease generation
@@ -237,6 +306,19 @@ impl<K: ResourceKind> Holding<K> {
     ///
     /// Persist the result before sending the request.
     pub fn request(&self, kind: K, now: UnixMillis) -> Result<Self, HoldingError> {
+        self.request_create(kind, now).map(|(holding, _)| holding)
+    }
+
+    /// Records that a create request for `kind` is about to be sent, and returns the
+    /// deadline the create must give up by
+    ///
+    /// Persist the result before sending the request. Any provider request the create sends
+    /// after the deadline may land after cleanup has stopped looking for it.
+    pub fn request_create(
+        &self,
+        kind: K,
+        now: UnixMillis,
+    ) -> Result<(Self, CreateDeadline), HoldingError> {
         let (lease, slots) = self.leased_parts("request a resource for")?;
         if let Some(expiry) = lease.expiry(now) {
             return Err(LeaseError::Expired(expiry).into());
@@ -245,13 +327,17 @@ impl<K: ResourceKind> Holding<K> {
             return Err(HoldingError::SlotTaken);
         }
 
+        let deadline = CreateDeadline::after_request(now);
         let mut slots = slots.clone();
-        slots.insert(kind, Slot::Requested);
+        slots.insert(kind, Slot::Requested { deadline });
 
-        Ok(self.with_state(HoldingState::Leased {
-            lease: lease.clone(),
-            slots,
-        }))
+        Ok((
+            self.with_state(HoldingState::Leased {
+                lease: lease.clone(),
+                slots,
+            }),
+            deadline,
+        ))
     }
 
     /// Records the ID the provider returned for a requested kind
@@ -271,7 +357,7 @@ impl<K: ResourceKind> Holding<K> {
             return Err(LeaseError::Expired(expiry).into());
         }
         match slots.get(&kind) {
-            Some(Slot::Requested) => {}
+            Some(Slot::Requested { .. }) => {}
             Some(Slot::Created { id: existing }) if existing == &id => return Ok(self.clone()),
             _ => return Err(HoldingError::SlotMismatch),
         }
@@ -358,9 +444,9 @@ impl<K: ResourceKind> Holding<K> {
         target: &DeleteTarget<K>,
         now: UnixMillis,
     ) -> Result<Self, HoldingError> {
-        let (reason, since, deletes) = self.releasing("confirm a deletion for")?;
+        let (ended, deletes) = self.releasing("confirm a deletion for")?;
 
-        Ok(self.after_progress(reason, since, deletes.confirm_gone(target)?, now))
+        Ok(self.after_progress(ended, deletes.confirm_gone(target)?, now))
     }
 
     /// Removes a target whose provider had no record of its ID, once that proves absence
@@ -374,8 +460,10 @@ impl<K: ResourceKind> Holding<K> {
         target: &DeleteTarget<K>,
         read: TagSearch,
     ) -> Result<Option<Self>, HoldingError> {
-        let (_, since, _) = self.releasing("confirm a deletion for")?;
-        if read.sent < since.saturating_add(TAG_SEARCH_SETTLE) {
+        let (ended, _) = self.releasing("confirm a deletion for")?;
+        // a resource with a recorded ID was created while the lease was live, so only the
+        // provider's read lag since then matters, not any create still requested
+        if read.sent < ended.since.saturating_add(TAG_SEARCH_SETTLE) {
             return Ok(None);
         }
 
@@ -384,29 +472,25 @@ impl<K: ResourceKind> Holding<K> {
 
     /// Replaces a tagged target with the IDs a tag search found
     ///
-    /// Returns `None` for an empty search sent within [`TAG_SEARCH_SETTLE`] of the lease's
-    /// end: a create sent just before then may not be visible yet, so the target stays
-    /// pending and the owner retries. A holding this releases records `search.answered`.
+    /// Returns `None` for an empty search sent within [`TAG_SEARCH_SETTLE`] of the later of
+    /// the lease's end and the latest requested create's [`CreateDeadline`]: a create sent
+    /// just before then may not be visible yet, so the target stays pending and the owner
+    /// retries. A holding this releases records `search.answered`.
     pub fn resolve_tagged(
         &self,
         kind: K,
         found: impl IntoIterator<Item = ResourceId>,
         search: TagSearch,
     ) -> Result<Option<Self>, HoldingError> {
-        let (reason, since, deletes) = self.releasing("resolve a tagged deletion for")?;
+        let (ended, deletes) = self.releasing("resolve a tagged deletion for")?;
         let found: Vec<_> = found.into_iter().collect();
-        if found.is_empty() && search.sent < since.saturating_add(TAG_SEARCH_SETTLE) {
+        if found.is_empty() && search.sent < ended.tag_search_settles_at() {
             return Ok(None);
         }
 
         let remaining = deletes.resolve_tagged(kind, found)?;
 
-        Ok(Some(self.after_progress(
-            reason,
-            since,
-            remaining,
-            search.answered,
-        )))
+        Ok(Some(self.after_progress(ended, remaining, search.answered)))
     }
 
     /// Schedules the next cleanup attempt after one that failed or did not confirm absence
@@ -414,6 +498,7 @@ impl<K: ResourceKind> Holding<K> {
         let HoldingState::Releasing {
             reason,
             since,
+            creates_until,
             deletes,
             retry,
         } = &self.state
@@ -426,6 +511,7 @@ impl<K: ResourceKind> Holding<K> {
         Ok(self.with_state(HoldingState::Releasing {
             reason: *reason,
             since: *since,
+            creates_until: *creates_until,
             deletes: deletes.clone(),
             retry: Some(Retry {
                 attempt,
@@ -456,7 +542,7 @@ impl<K: ResourceKind> Holding<K> {
 
         match slots.get(&kind) {
             Some(Slot::Created { id }) => Some(id),
-            Some(Slot::Requested) | None => None,
+            Some(Slot::Requested { .. }) | None => None,
         }
     }
 
@@ -488,7 +574,7 @@ impl<K: ResourceKind> Holding<K> {
         };
 
         match slots.get(&tags.kind) {
-            Some(Slot::Requested) => true,
+            Some(Slot::Requested { .. }) => true,
             Some(Slot::Created { id: recorded }) => recorded == id,
             None => false,
         }
@@ -498,8 +584,16 @@ impl<K: ResourceKind> Holding<K> {
         let HoldingState::Leased { slots, .. } = &self.state else {
             return self.clone();
         };
+        let creates_until = slots
+            .values()
+            .filter_map(|slot| match slot {
+                Slot::Requested { deadline } => Some(*deadline),
+                Slot::Created { .. } => None,
+            })
+            .max()
+            .unwrap_or_default();
         let targets = slots.iter().map(|(kind, slot)| match slot {
-            Slot::Requested => DeleteTarget::Tagged { kind: *kind },
+            Slot::Requested { .. } => DeleteTarget::Tagged { kind: *kind },
             Slot::Created { id } => DeleteTarget::Known {
                 kind: *kind,
                 id: id.clone(),
@@ -510,6 +604,7 @@ impl<K: ResourceKind> Holding<K> {
             Some(deletes) => HoldingState::Releasing {
                 reason,
                 since: now,
+                creates_until,
                 deletes,
                 retry: None,
             },
@@ -521,16 +616,21 @@ impl<K: ResourceKind> Holding<K> {
 
     fn after_progress(
         &self,
-        reason: ReleaseReason,
-        since: UnixMillis,
+        ended: Ended,
         remaining: Option<PendingDeletes<K>>,
         now: UnixMillis,
     ) -> Self {
+        let Ended {
+            reason,
+            since,
+            creates_until,
+        } = ended;
         // progress clears the retry, so the next rank starts at once
         let state = match remaining {
             Some(deletes) => HoldingState::Releasing {
                 reason,
                 since,
+                creates_until,
                 deletes,
                 retry: None,
             },
@@ -550,17 +650,22 @@ impl<K: ResourceKind> Holding<K> {
         }
     }
 
-    fn releasing(
-        &self,
-        action: &'static str,
-    ) -> Result<(ReleaseReason, UnixMillis, &PendingDeletes<K>), HoldingError> {
+    fn releasing(&self, action: &'static str) -> Result<(Ended, &PendingDeletes<K>), HoldingError> {
         match &self.state {
             HoldingState::Releasing {
                 reason,
                 since,
+                creates_until,
                 deletes,
                 ..
-            } => Ok((*reason, *since, deletes)),
+            } => Ok((
+                Ended {
+                    reason: *reason,
+                    since: *since,
+                    creates_until: *creates_until,
+                },
+                deletes,
+            )),
             _ => Err(self.invalid(action)),
         }
     }

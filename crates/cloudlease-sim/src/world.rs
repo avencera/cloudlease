@@ -232,7 +232,7 @@ impl World {
                 .and_then(|state| state.memory.holdings.get(&tags.generation))
                 .is_some_and(|holding| match holding.state() {
                     HoldingState::Leased { slots, .. } => {
-                        slots.get(&tags.kind) == Some(&Slot::Requested)
+                        matches!(slots.get(&tags.kind), Some(Slot::Requested { .. }))
                     }
                     _ => false,
                 });

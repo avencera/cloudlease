@@ -38,7 +38,8 @@ interface Permit {
   status: "active" | "suspect";
 }
 
-type Slot = { status: "requested" } | { status: "created"; id: string };
+// a slot seeded without a deadline reads as one saved before creates had deadlines
+type Slot = { status: "requested"; deadline?: number } | { status: "created"; id: string };
 
 const MINUTE = 60_000;
 
@@ -230,7 +231,7 @@ describe("cloudlease sweep in miniflare", () => {
     expect((await creating).status).not.toBe(201);
     const [holding] = await holdings("job_lapsing");
     expect(holding?.state.state).toBe("leased");
-    expect(holding?.state.slots).toEqual({ droplet: { status: "requested" } });
+    expect(holding?.state.slots).toEqual({ droplet: { status: "requested", deadline: expect.any(Number) } });
   });
 
   it("deletes an owned droplet whose lease is past its hard deadline", async () => {
