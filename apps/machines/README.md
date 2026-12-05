@@ -258,6 +258,12 @@ hour needs an hourly cap of at least 502, and a two hour run of it needs a total
 $10.04, from `run_spend_cap_usd` or the run's `spend_cap_cents`; a run whose total covers
 only one hour ends with reason `spend_cap` after about an hour.
 
+A raise to 1200 cents an hour, $120 a run, 12 hour runs and 4 machines a run is pending
+approval, together with the overnight classes (`do-c16`, `do-c32`, `pnap-s3-medium` and
+`pnap-d3-c3-large`, a 12 hour `max_hours` and a 200 GiB AWS root). Both were reverted from
+master before they were deployed; reverting those reverts (`git log --grep overnight`)
+brings them back.
+
 A build refuses a config in another build's form, such as AWS classes that name their own
 zones and launch template or a `class_vars` var left unset: health answers `503`, and
 creating a run or a machine answers `500 internal`, while reads of existing runs still
