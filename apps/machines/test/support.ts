@@ -20,6 +20,11 @@ export const CLIENT = "client-homebased";
 export const OTHER_CLIENT = "client-other";
 export const MINUTE = 60_000;
 export const HOUR = 60 * MINUTE;
+// how long after its request a create gives up (cloudlease-core's CREATE_BUDGET)
+export const CREATE_BUDGET = 90_000;
+// how long after the later of a lease's end and its creates' deadline an empty tag search
+// proves nothing (cloudlease-core's TAG_SEARCH_SETTLE)
+export const TAG_SEARCH_SETTLE = 2 * MINUTE;
 
 export interface ReleaseView {
   reason: string;
@@ -153,7 +158,7 @@ export function generationOf(leaseId: string): number {
 // moves a stored time into the past, as if the run object had slept through it
 export async function editHolding(
   lease: LeaseView,
-  edit: (holding: { state: { lease: Record<string, number>; since: number } }) => void,
+  edit: (holding: { state: { lease: Record<string, number>; since: number; createsUntil: number } }) => void,
 ): Promise<void> {
   await runInDurableObject(runStub(lease.run_id), (_instance, state) => {
     const generation = generationOf(lease.lease_id);
@@ -167,6 +172,15 @@ export async function editHolding(
       JSON.stringify(holding),
       generation,
     );
+  });
+}
+
+// moves a releasing lease's end, and the deadline of any create it still requested, `by` into
+// the past; past CREATE_BUDGET plus TAG_SEARCH_SETTLE an empty tag search proves absence
+export async function backdateRelease(lease: LeaseView, by: number): Promise<void> {
+  await editHolding(lease, (holding) => {
+    holding.state.since -= by;
+    holding.state.createsUntil -= by;
   });
 }
 

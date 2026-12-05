@@ -22,7 +22,10 @@ const FIXED_SEEDS: u64 = 64;
 ///   returning a permit; the batch recording the return then failed and reset the object
 ///   mid-pass, and since Cloudflare may not retry a handler that deleted its own alarm, the
 ///   record waited with no alarm
-const REGRESSIONS: &[u64] = &[66];
+/// - 2782: phoenixNAP's token and tag lookups retried long enough that the create request
+///   went out more than the tag search's settle time after the lease ended, so cleanup found
+///   no server, released the holding and permit, and the server ran untracked
+const REGRESSIONS: &[u64] = &[66, 2782];
 
 fn env_u64(name: &str) -> Option<u64> {
     let value = env::var(name).ok()?;

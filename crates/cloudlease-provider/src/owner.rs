@@ -5,19 +5,20 @@
 //! fires. The Worker glue implements the store over a Durable Object's SQLite storage and
 //! alarm; the simulation in `cloudlease-sim` implements it in memory, so both run this code.
 
-use std::future::Future;
+use std::{future::Future, pin::pin, time::Duration};
 
 use cloudlease_core::{
     alarm::{Backoff, Wake},
-    holding::{Holding, HoldingError},
+    holding::{CreateDeadline, Holding, HoldingError},
     ids::{Generation, ResourceId},
     tags::ResourceKind,
     time::UnixMillis,
 };
+use futures_util::future::{Either, select};
 use thiserror::Error;
 
 use crate::{
-    error::ProviderError,
+    error::{ProviderError, ProviderErrorCode},
     http::Runtime,
     provider::{CloudProvider, CreateSpec},
     reaper::reap,
@@ -121,6 +122,10 @@ where
 /// may have ended the lease meanwhile or it may have expired without one yet; the ID is
 /// then not recorded, the holding error is returned, and cleanup finds the resource by its
 /// tags. A provider error leaves the slot requested for the same reason.
+///
+/// The provider call, with any lookups it makes before the create request, is abandoned at
+/// the slot's [`CreateDeadline`] and answers a timeout, so it sends nothing after the time
+/// cleanup's tag search settles from.
 pub async fn create<K, S, P, R>(
     store: &S,
     provider: &P,
@@ -138,12 +143,12 @@ where
     let kind = spec.kind();
     let holding = load(store, generation)?;
     let tags = holding.owner_tags()?;
-    let requested = holding.request(kind, now)?;
+    let (requested, deadline) = holding.request_create(kind, now)?;
     save(store, &requested, now)
         .await
         .map_err(OwnerError::Store)?;
 
-    let id = provider.create(&tags, spec).await?;
+    let id = within(runtime, deadline, now, provider.create(&tags, spec)).await?;
 
     // a create can take seconds, so `now` from before it is too early to check the lease
     let after = clock(runtime, now);
@@ -250,6 +255,33 @@ pub fn clock<R: Runtime>(runtime: &R, floor: UnixMillis) -> UnixMillis {
     UnixMillis::new(runtime.now_millis())
         .unwrap_or(UnixMillis::EPOCH)
         .max(floor)
+}
+
+/// Runs a create's provider call until it answers or its deadline passes
+///
+/// Dropping the call at the deadline stops its next request, so a request already sent may
+/// still act; cleanup's settle time covers that one.
+async fn within<R: Runtime>(
+    runtime: &R,
+    deadline: CreateDeadline,
+    floor: UnixMillis,
+    call: impl Future<Output = Result<ResourceId, ProviderError>>,
+) -> Result<ResourceId, ProviderError> {
+    let left = deadline
+        .at()
+        .as_millis()
+        .saturating_sub(clock(runtime, floor).as_millis());
+    let call = pin!(call);
+    let timer = pin!(runtime.sleep(Duration::from_millis(left)));
+
+    match select(call, timer).await {
+        Either::Left((answer, _)) => answer,
+        Either::Right(((), _)) => Err(ProviderError::new(
+            ProviderErrorCode::Timeout,
+            false,
+            "the create ran past its deadline",
+        )),
+    }
 }
 
 fn load<K, S>(store: &S, generation: Generation) -> OwnerResult<Holding<K>, S::Error>

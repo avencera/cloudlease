@@ -7,6 +7,7 @@ import { FakeNtfy } from "./fake-ntfy";
 import { FakePhoenixNap } from "./fake-phoenixnap";
 import {
   backdateMachine,
+  backdateRelease,
   call,
   CLIENT,
   createMachine,
@@ -24,8 +25,8 @@ import {
   readLease,
   readRun,
   runBody,
-  type RunView,
   runStub,
+  type RunView,
   scheduled,
   settle,
 } from "./support";
@@ -555,9 +556,7 @@ describe("cloudlease machines in miniflare", () => {
     // an empty tag search right after a lease ends may miss a create still in flight, so the
     // search only confirms absence once the release is old enough
     fake.failCreates = false;
-    await editHolding(lease, (holding) => {
-      holding.state.since -= HOUR;
-    });
+    await backdateRelease(lease, HOUR);
     expect((await settle(lease)).state).toBe("released");
   });
 
