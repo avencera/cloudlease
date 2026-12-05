@@ -247,20 +247,20 @@ and 1d; `cargo test -p cloudlease-machines --test wrangler_config -- --nocapture
 each class's pools. Check the max prices with `aws ec2 describe-spot-price-history` before
 a run.
 
-The committed `HOURLY_SPEND_CAP_CENTS` (1200), `run_spend_cap_usd` ($120),
-`max_run_hours` (12) and `max_machines_per_run` (4) are the live limits, sized for overnight
-pools, and the deploy uses the committed file as is. `HOURLY_SPEND_CAP_CENTS` is a rate, in
-cents per hour, over every machine not yet confirmed gone across all runs, so at 1200 the
-Worker refuses a create that would take the machines held past $12.00 an hour with
-`spend_cap_reached`: one machine of any class fits, including the 192 vCPU classes at $8.03
-and $8.53, as do two `aws-96c` at $5.03. A class above either cap must set
-`needs_raised_cap`, and a run on one first commits higher caps, drops the mark from each class
-the new caps admit, and deploys that commit; a mark left on a class that fits fails the
-config, and health answers `503`. `run_spend_cap_usd` is a total, the most one run may spend,
-and is the run's cap when its create sends no `spend_cap_cents`; a client may ask for less but
-never more, and homebased's `--spend-cap` does. Ten hours of two `aws-64c` at $3.63 need
-$72.60 of it; a run whose total covers less ends with reason `spend_cap` when it runs out.
-AWS class prices are Spot maxima, so a run often accrues about twice what AWS bills.
+The committed `HOURLY_SPEND_CAP_CENTS` (600) and `run_spend_cap_usd` ($12) are the live
+limits, and the deploy uses the committed file as is. `HOURLY_SPEND_CAP_CENTS` is a rate, in
+cents per hour, over every machine not yet confirmed gone, so at 600 the Worker refuses
+every class above $6.00 an hour with `spend_cap_reached`. The four 192 vCPU classes
+(`aws-192c` and `aws-192c-x86` at $8.02, `aws-192c-nvme` and `aws-192c-nvme-x86` at $8.51)
+are above it and set `needs_raised_cap`. A run on one first commits a higher hourly cap,
+and `run_spend_cap_usd` too for more than an hour, drops the mark from each class the new
+caps admit, and deploys that commit; a mark left on a class that fits fails the config, and
+health answers `503`. `run_spend_cap_usd` is a total, the most one run may spend, and is the
+run's cap when its create sends no `spend_cap_cents`; a client may ask for less but never
+more. One `aws-96c` at $5.02 an
+hour needs an hourly cap of at least 502, and a two hour run of it needs a total of at least
+$10.04, from `run_spend_cap_usd` or the run's `spend_cap_cents`; a run whose total covers
+only one hour ends with reason `spend_cap` after about an hour.
 
 A build refuses a config in another build's form, such as AWS classes that name their own
 zones and launch template or a `class_vars` var left unset: health answers `503`, and
