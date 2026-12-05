@@ -255,8 +255,9 @@ The HTTP transport fails requests with 5xx, 429 with `Retry-After`, refused conn
 timeouts before the provider acts, and loses the answer to a reset or timeout after it acts,
 so every adapter meets creates that succeeded upstream with their response lost. A request
 that gets no answer, or is slower than its timeout, fails at the adapter's timeout, while
-the provider acts at its own pace, before or after it. Requests
-that are not creates may be delivered twice. The fake APIs keep new resources out of lists
+the provider acts at its own pace up to that timeout, as `TAG_SEARCH_SETTLE` assumes; a
+create that lands later is the sweep's. Requests that are not creates may be delivered
+twice. The fake APIs keep new resources out of lists
 for up to 85 seconds (inside the 120 second `TAG_SEARCH_SETTLE`), answer lists from a
 snapshot taken any time during the call, page, delete slowly, refuse creates for stock and
 reclaim servers, and the weather goes through spells of degraded service and outage. Calls
