@@ -311,7 +311,7 @@ fixing it.
   as phoenixNAP's token and tag lookups, each wait up to their 30 second timeout and retry, so
   a create can send its request more than `TAG_SEARCH_SETTLE` (120 seconds) after its lease
   ended. Cleanup has by then found no server by tag and released the holding and permit, and
-  the server runs untracked until the tag sweep deletes it. Seed 6831 of `just dst` shows
+  the server runs untracked until the tag sweep deletes it. Seed 2782 of `just dst` shows
   it; bounding a create's total time and waiting out the settle from that bound would close
   it
 - Some live paths. Each provider has run a live machine through the machines Worker, but
