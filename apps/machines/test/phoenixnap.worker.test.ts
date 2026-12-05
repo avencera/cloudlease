@@ -7,8 +7,10 @@ import { FakeNtfy } from "./fake-ntfy";
 import { FakePhoenixNap, pnapTags, type Server } from "./fake-phoenixnap";
 import {
   backdateMachine,
+  backdateRelease,
   call,
   CLIENT,
+  CREATE_BUDGET,
   createMachine,
   createRun,
   editHolding,
@@ -23,6 +25,7 @@ import {
   runStub,
   scheduled,
   settle,
+  TAG_SEARCH_SETTLE,
 } from "./support";
 
 let digitalocean: FakeDigitalOcean;
@@ -221,9 +224,7 @@ describe("phoenixNAP machines in miniflare", () => {
     );
 
     // past the settle window the empty search is proof, and the permit goes back
-    await editHolding(lease, (holding) => {
-      holding.state.since -= 2 * MINUTE;
-    });
+    await backdateRelease(lease, CREATE_BUDGET + TAG_SEARCH_SETTLE);
     expect((await settle(lease)).state).toBe("released");
     expect(await permits()).toEqual([]);
   });

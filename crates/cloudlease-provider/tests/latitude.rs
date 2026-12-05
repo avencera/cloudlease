@@ -12,7 +12,7 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cloudlease_core::{
     alarm::Backoff,
-    holding::{Holding, HoldingState, ReleaseReason},
+    holding::{CREATE_BUDGET, Holding, HoldingState, ReleaseReason, TAG_SEARCH_SETTLE},
     ids::{Generation, LeaseId, OwnerId, ResourceId, TagPrefix},
     lease::{Lease, LeasePolicy},
     sweep::{Inventory, OwnerAnswer, OwnerReply, doom_past_ceiling, doom_unclaimed, plan},
@@ -695,7 +695,9 @@ fn a_server_listed_only_after_its_cleanup_gave_up_is_swept_as_an_orphan_once_set
         .request(LatKind::Server, at(CREATED))
         .unwrap()
         .revoke(at(CREATED));
-    let after_settle = CREATED + 121_000;
+    // the server create was still requested, so the search settles from its deadline
+    let after_settle =
+        CREATED + u64::try_from((CREATE_BUDGET + TAG_SEARCH_SETTLE).as_millis()).unwrap() + 1_000;
     let reaped = block_on(reap(
         &harness.provider,
         &releasing,
