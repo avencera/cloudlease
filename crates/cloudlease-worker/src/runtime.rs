@@ -72,7 +72,7 @@ async fn send(request: HttpRequest) -> Result<HttpResponse, TransportError> {
     };
     let mut exchange = std::pin::pin!(exchange);
     let mut timeout = std::pin::pin!(Delay::from(request.timeout));
-    let mut controller = AbortOnDrop(Some(controller));
+    let mut controller = Some(controller);
     let mut timed_out = false;
 
     // poll the exchange first so a response that is already complete wins over the timeout;
@@ -83,13 +83,14 @@ async fn send(request: HttpRequest) -> Result<HttpResponse, TransportError> {
         }
         if !timed_out && timeout.as_mut().poll(context).is_ready() {
             timed_out = true;
-            controller.abort();
+            if let Some(controller) = controller.take() {
+                controller.abort();
+            }
         }
 
         Poll::Pending
     })
     .await;
-    controller.disarm();
     if timed_out {
         return Err(TransportError::timeout(format!(
             "the request timed out after {}ms",
@@ -98,29 +99,6 @@ async fn send(request: HttpRequest) -> Result<HttpResponse, TransportError> {
     }
 
     result
-}
-
-/// Aborts a fetch whose exchange is dropped before it settles, such as by a create's
-/// deadline, so the fetch cannot outlive its request timeout unobserved
-struct AbortOnDrop(Option<AbortController>);
-
-impl AbortOnDrop {
-    fn abort(&mut self) {
-        if let Some(controller) = self.0.take() {
-            controller.abort();
-        }
-    }
-
-    /// Lets the controller go without aborting, once the exchange has settled
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.abort();
-    }
 }
 
 const fn method(method: HttpMethod) -> Method {

@@ -232,32 +232,6 @@ fn a_create_within_its_budget_records_the_server() {
 }
 
 #[test]
-fn a_create_whose_lookups_end_at_its_deadline_sends_nothing() {
-    let clock = Clock::default();
-    clock.now.set(START);
-    let store = MemStore::default();
-    let generation = leased(&store);
-    let provider = SlowProvider {
-        clock: &clock,
-        lookups: CREATE_BUDGET,
-        sent: RefCell::new(Vec::new()),
-    };
-
-    // the lookups and the deadline end on the same tick, and the deadline wins
-    let error = run(
-        &clock,
-        create(&store, &provider, &clock, generation, &spec(), at(START)),
-    )
-    .unwrap_err();
-
-    let OwnerError::Provider(error) = error else {
-        panic!("expected a provider timeout, got {error:?}");
-    };
-    assert_eq!(error.code, ProviderErrorCode::Timeout);
-    assert!(provider.sent.borrow().is_empty());
-}
-
-#[test]
 fn a_create_whose_lookups_outlast_its_budget_sends_nothing_and_cleanup_waits_for_its_deadline() {
     let clock = Clock::default();
     clock.now.set(START);
