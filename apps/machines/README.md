@@ -262,7 +262,7 @@ A raise to 1200 cents an hour, $120 a run, 12 hour runs and 4 machines a run is 
 approval, together with the overnight classes (`do-c16`, `do-c32`, `pnap-s3-medium` and
 `pnap-d3-c3-large`, a 12 hour `max_hours` and a 200 GiB AWS root). Both were reverted from
 master before they were deployed; reverting those reverts (`git log --grep overnight`)
-brings them back.
+and deleting this paragraph brings them back.
 
 A build refuses a config in another build's form, such as AWS classes that name their own
 zones and launch template or a `class_vars` var left unset: health answers `503`, and
@@ -411,8 +411,8 @@ started billing increment is billed in full:
   alarm and renew applies a saved end to any lease still live, so a shutdown cut short
   partway resumes and no lease of an ended run renews.
 - **Cap versus deadline**: a run is admitted whatever its cap and deadline, so a cap below
-  `price_per_hour` times the time to its deadline ends the run early: $4.50 at $1.96 an hour
-  lasts 137.7 minutes of a 165 minute run. A client that sends `min_runtime_secs` has each
+  `price_per_hour` times the time to its deadline ends the run early: $3.00 at $1.96 an hour
+  lasts 91.8 minutes of a 115 minute run. A client that sends `min_runtime_secs` has each
   create checked against the cap that is left, as above; one that does not learns only from
   the `spend_cap` release.
 - **What a cap covers**: each machine is counted until cleanup confirms it gone, which runs
