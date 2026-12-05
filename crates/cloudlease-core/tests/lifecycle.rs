@@ -344,6 +344,56 @@ fn cleanup_retries_back_off_and_progress_resets_them() {
 }
 
 #[test]
+fn holdings_saved_before_create_deadlines_settle_from_the_lease_end() {
+    // the create is requested 20 seconds before the heartbeat lapses, so its deadline is
+    // well after the lease's end
+    let requested = leased().request(Kind::Machine, at(1_100_000)).unwrap();
+    let since = 1_120_000;
+    let settled = since + u64::try_from(TAG_SEARCH_SETTLE.as_millis()).unwrap();
+    let empty = search(settled, settled);
+
+    // a holding saved now waits out the settle from that deadline
+    let current = requested.expire(at(since)).unwrap();
+    assert_eq!(
+        current
+            .resolve_tagged(Kind::Machine, Vec::new(), empty)
+            .unwrap(),
+        None
+    );
+
+    // a releasing holding saved before deadlines has no createsUntil, and a leased one has a
+    // requested slot with no deadline
+    let mut releasing = serde_json::to_value(&current).unwrap();
+    releasing["state"]
+        .as_object_mut()
+        .unwrap()
+        .remove("createsUntil")
+        .unwrap();
+    let mut leased = serde_json::to_value(&requested).unwrap();
+    leased["state"]["slots"]["machine"] = serde_json::json!({ "status": "requested" });
+
+    for legacy in [releasing, leased] {
+        let holding = serde_json::from_value::<Holding<Kind>>(legacy).unwrap();
+        let ended = match holding.expire(at(since)) {
+            Some(expired) => expired,
+            None => holding,
+        };
+        let released = ended
+            .resolve_tagged(Kind::Machine, Vec::new(), empty)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            released.state(),
+            &HoldingState::Released {
+                reason: ReleaseReason::HeartbeatMissed,
+                at: at(settled),
+            }
+        );
+    }
+}
+
+#[test]
 fn an_owner_alarm_follows_the_earliest_holding() {
     let early = leased();
     let late = Holding::leased(

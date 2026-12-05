@@ -141,6 +141,8 @@ where
     R: Runtime,
 {
     let kind = spec.kind();
+    // the budget starts when the request is saved, not when the caller read its clock
+    let now = clock(runtime, now);
     let holding = load(store, generation)?;
     let tags = holding.owner_tags()?;
     let (requested, deadline) = holding.request_create(kind, now)?;
@@ -260,7 +262,8 @@ pub fn clock<R: Runtime>(runtime: &R, floor: UnixMillis) -> UnixMillis {
 /// Runs a create's provider call until it answers or its deadline passes
 ///
 /// Dropping the call at the deadline stops its next request, so a request already sent may
-/// still act; cleanup's settle time covers that one.
+/// still act; cleanup's settle time covers that one. The timer is polled first, so a call
+/// that becomes ready at or after the deadline never gets to send another request.
 async fn within<R: Runtime>(
     runtime: &R,
     deadline: CreateDeadline,
@@ -271,16 +274,23 @@ async fn within<R: Runtime>(
         .at()
         .as_millis()
         .saturating_sub(clock(runtime, floor).as_millis());
-    let call = pin!(call);
-    let timer = pin!(runtime.sleep(Duration::from_millis(left)));
-
-    match select(call, timer).await {
-        Either::Left((answer, _)) => answer,
-        Either::Right(((), _)) => Err(ProviderError::new(
+    let late = || {
+        ProviderError::new(
             ProviderErrorCode::Timeout,
             false,
             "the create ran past its deadline",
-        )),
+        )
+    };
+    // saving the request may have used the whole budget
+    if left == 0 {
+        return Err(late());
+    }
+    let timer = pin!(runtime.sleep(Duration::from_millis(left)));
+    let call = pin!(call);
+
+    match select(timer, call).await {
+        Either::Left(((), _)) => Err(late()),
+        Either::Right((answer, _)) => answer,
     }
 }
 
