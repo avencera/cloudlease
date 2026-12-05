@@ -248,10 +248,12 @@ impl SimHttp {
             return start(latency, label).await;
         }
         // the provider acts at its own pace while the adapter hears nothing until its
-        // timeout, so a reset, release or alarm may land between the two
+        // timeout, so a reset, release or alarm may land between the two; it still acts by
+        // the timeout, the contract cleanup's settle relies on, and the sweep owns anything
+        // later
         let waited = format!("{label} timeout");
         if fate.acts() {
-            drop(start(latency, label));
+            drop(start(latency.min(timeout), label));
         }
 
         call(&self.sim, timeout, waited, |_| {
