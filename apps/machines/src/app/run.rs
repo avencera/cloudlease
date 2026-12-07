@@ -11,6 +11,7 @@ use cloudlease_machines::{
     alert::Alert,
     config::{MachineClass, MachinesConfig},
     ids::{ClassName, RequestId},
+    inspect::SummaryRequest,
     object::{self, Host, Level, ObjectError, RunObject},
     provider::MachineKind,
     run::{MachineRecord, RunRecord},
@@ -80,12 +81,16 @@ impl DurableObject for Run {
             };
         }
         if request.method() == Method::Post && path == RUN_SUMMARY_PATH {
+            let summary_request: SummaryRequest = match read_json(&mut request).await {
+                Ok(summary_request) => summary_request,
+                Err(error) => return error.into_response(),
+            };
             let stores = Stores::open(&self.state)?;
             let storage = self.state.storage();
             let host = WorkerHost { env: &self.env };
             let alarm = ObjectAlarm(&storage);
             let summary = RunObject::new(&host, &stores, &alarm)
-                .summary()
+                .summary(summary_request)
                 .map_err(raise)?;
             return match summary {
                 Some(summary) => answer(200, &summary).or_else(|error| error_response(&error)),

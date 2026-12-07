@@ -84,13 +84,21 @@ app's classes and runs. `spend` refuses a client-only config before sending anyt
   `error`), plus `origin`, `resolved_path`, `searched_paths`, `context` and
   `available_contexts`
 - `machines`: `unconfigured` (`reason`), `misconfigured` (`error`), `unreachable`,
-  `auth_failed` (`role`), `failing` (a report answered an error) or `ready` (`auth_scope`,
-  `worker_version`, `health`, `caps`, `class_count`, `providers`, `active_run_count` and
-  `runs_complete`). Whenever a URL is set, `health` carries the unauthenticated
-  `GET /v1/health` answer
-- `queue`: `unconfigured`, `misconfigured`, `unreachable`, `auth_failed`, `failing` or
-  `ready` (`ready`, `worker_profile_count`, `worker_profiles_note`, and with the operator
-  token `active_queue_count`, `unreadable_queue_count` and `queues_truncated`)
+  `auth_failed` (`role`), `failing` (a report answered an error), `degraded` or `ready`.
+  `ready` and `degraded` carry `auth_scope`, `worker_version`, `health`, `caps`,
+  `class_count`, `providers`, `active_run_count`, `runs_complete` and `unusable_token`;
+  `degraded` means the reports answered but the health report says a required setting is
+  broken. Whenever a URL is set, `health` carries the unauthenticated `GET /v1/health` answer
+- `queue`: `unconfigured`, `misconfigured`, `unreachable`, `auth_failed`, `failing`,
+  `degraded` (`GET /v1/ready` says the gateway lacks a setting) or `ready`. `ready` and
+  `degraded` carry `role`, `worker_profile_count`, `worker_profiles_note`, `unusable_token`,
+  and with the operator token `active_queue_count`, `unreadable_queue_count` and
+  `queues_truncated`
+
+A token that is set but unusable (malformed, or an unreadable or shared token file) fails
+only the commands that need it while the Worker's other token still works; `status` names it
+in `unusable_token`. Neither the CLI's reads nor its queue commands follow redirects, so a
+bearer token goes only to the configured URL.
 
 Every listing's `--json` carries `scope` (such as `machines_classes`, `machines_runs`,
 `machines_spend`, `queue_worker_profiles`, `queue_workers` or `queue_findings`),
@@ -108,7 +116,7 @@ own `scope` (the token's role) is `auth_scope`.
 | `cloudlease queue findings <queue>` | lists completed retained results |
 | `cloudlease queue export <queue> --output <dir> [--verify]` | exports every retained result, optionally checking each ordinal and digest |
 | `cloudlease queue pause`, `resume`, `cancel --yes <queue>` | stops or resumes new claims, or cancels pending work |
-| `cloudlease queue pools status <pool>`, `queue pools cancel <pool> --yes` | shows or drains a Vast.ai or Modal managed pool |
+| `cloudlease queue pools status <pool>`, `queue pools cancel <pool> --yes` | shows (operator or admin token) or drains (operator token) a Vast.ai or Modal managed pool |
 | `cloudlease queue profiles list [--after <profile>]`, `queue profiles show <profile>` | shows the immutable worker profiles managed pools launch from (operator or admin token) |
 | `cloudlease worker list <queue>`, `worker logs <worker> --queue <queue> [--follow]` | shows workers and their retained log tail |
 | `cloudlease unit inspect <unit> [--queue <queue>]` | shows a unit and its events |

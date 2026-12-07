@@ -206,8 +206,10 @@ pub(crate) struct ConfigLocation {
     /// How the file was chosen
     pub(crate) origin: ConfigOrigin,
     /// The file read, or `None` when the search found none
+    #[serde(serialize_with = "crate::report::lossy_optional_path")]
     pub(crate) resolved_path: Option<PathBuf>,
     /// Every path considered, in order
+    #[serde(serialize_with = "crate::report::lossy_paths")]
     pub(crate) searched_paths: Vec<PathBuf>,
 }
 
@@ -619,21 +621,29 @@ fn location(contents: &str, span: Option<std::ops::Range<usize>>) -> String {
     )
 }
 
-// a schema message may quote a misplaced value, which could be a token
+// a schema message may quote a misplaced value, which could be a token; serde quotes values
+// with Rust escapes, so an escaped quote stays inside the redacted span
 fn redact_quoted(message: &str) -> String {
     let mut redacted = String::with_capacity(message.len());
-    let mut quoted = false;
-    for character in message.chars() {
-        if character == '"' {
-            if !quoted {
-                redacted.push_str("\"…");
-            }
-            if quoted {
-                redacted.push('"');
-            }
-            quoted = !quoted;
-        } else if !quoted {
+    let mut characters = message.chars();
+    while let Some(character) = characters.next() {
+        if character != '"' {
             redacted.push(character);
+            continue;
+        }
+        redacted.push_str("\"…");
+        // drop everything up to the closing quote, or to the end when there is none
+        while let Some(inner) = characters.next() {
+            match inner {
+                '\\' => {
+                    characters.next();
+                }
+                '"' => {
+                    redacted.push('"');
+                    break;
+                }
+                _ => {}
+            }
         }
     }
     redacted
@@ -675,13 +685,43 @@ pub(crate) enum WorkerConfig<T> {
     },
 }
 
+/// Why a Worker has no usable token for one role
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Absent {
+    /// Nothing sets it
+    Unset,
+    /// It is set but unusable: a malformed token or an unreadable or shared token file. The
+    /// other role's token is still used for the commands it serves
+    Broken(String),
+}
+
+impl Absent {
+    /// The error, when the token is set but unusable
+    pub(crate) fn broken(&self) -> Option<&str> {
+        match self {
+            Self::Unset => None,
+            Self::Broken(error) => Some(error),
+        }
+    }
+}
+
 /// The queue Worker's tokens: an operator token, an admin token or both
 #[derive(Clone, Debug)]
 pub(crate) enum QueueTokens {
     /// Only the operator token
-    Operator(Token),
+    Operator {
+        /// The operator token
+        operator: Token,
+        /// Why the admin token is missing
+        admin: Absent,
+    },
     /// Only the admin token
-    Admin(Token),
+    Admin {
+        /// The admin token
+        admin: Token,
+        /// Why the operator token is missing
+        operator: Absent,
+    },
     /// Both
     Both {
         /// The operator token
@@ -692,27 +732,51 @@ pub(crate) enum QueueTokens {
 }
 
 impl QueueTokens {
-    /// The operator token, when set
-    pub(crate) fn operator(&self) -> Option<&Token> {
+    /// The operator token, or why it is missing
+    pub(crate) fn operator(&self) -> Result<&Token, &Absent> {
         match self {
-            Self::Operator(operator) | Self::Both { operator, .. } => Some(operator),
-            Self::Admin(_) => None,
+            Self::Operator { operator, .. } | Self::Both { operator, .. } => Ok(operator),
+            Self::Admin { operator, .. } => Err(operator),
         }
     }
 
-    /// The admin token, when set
-    pub(crate) fn admin(&self) -> Option<&Token> {
+    /// The admin token, or why it is missing
+    pub(crate) fn admin(&self) -> Result<&Token, &Absent> {
         match self {
-            Self::Admin(admin) | Self::Both { admin, .. } => Some(admin),
-            Self::Operator(_) => None,
+            Self::Admin { admin, .. } | Self::Both { admin, .. } => Ok(admin),
+            Self::Operator { admin, .. } => Err(admin),
         }
     }
 
     /// The token for routes either role may read, the operator's first
     pub(crate) fn reader(&self) -> &Token {
         match self {
-            Self::Operator(operator) | Self::Both { operator, .. } => operator,
-            Self::Admin(admin) => admin,
+            Self::Operator { operator, .. } | Self::Both { operator, .. } => operator,
+            Self::Admin { admin, .. } => admin,
+        }
+    }
+
+    /// Every usable token, for redaction
+    pub(crate) fn all(&self) -> Vec<&Token> {
+        match self {
+            Self::Operator {
+                operator: token, ..
+            }
+            | Self::Admin { admin: token, .. } => {
+                vec![token]
+            }
+            Self::Both { operator, admin } => vec![operator, admin],
+        }
+    }
+
+    /// The error of a token that is set but unusable
+    pub(crate) fn broken(&self) -> Option<&str> {
+        match self {
+            Self::Operator { admin: absent, .. }
+            | Self::Admin {
+                operator: absent, ..
+            } => absent.broken(),
+            Self::Both { .. } => None,
         }
     }
 }
@@ -750,9 +814,19 @@ impl MachinesRole {
 #[derive(Clone, Debug)]
 pub(crate) enum MachinesTokens {
     /// Only the operator token
-    Operator(Token),
+    Operator {
+        /// The operator token
+        operator: Token,
+        /// Why the client token is missing
+        client: Absent,
+    },
     /// Only a client token
-    Client(Token),
+    Client {
+        /// The client token
+        client: Token,
+        /// Why the operator token is missing
+        operator: Absent,
+    },
     /// Both
     Both {
         /// The operator token
@@ -763,29 +837,45 @@ pub(crate) enum MachinesTokens {
 }
 
 impl MachinesTokens {
-    /// The operator token, when set
-    pub(crate) fn operator(&self) -> Option<&Token> {
+    /// The operator token, or why it is missing
+    pub(crate) fn operator(&self) -> Result<&Token, &Absent> {
         match self {
-            Self::Operator(operator) | Self::Both { operator, .. } => Some(operator),
-            Self::Client(_) => None,
+            Self::Operator { operator, .. } | Self::Both { operator, .. } => Ok(operator),
+            Self::Client { operator, .. } => Err(operator),
         }
     }
 
     /// The token for routes either role may read, the operator's first since it sees more
     pub(crate) fn reader(&self) -> (MachinesRole, &Token) {
         match self {
-            Self::Operator(operator) | Self::Both { operator, .. } => {
+            Self::Operator { operator, .. } | Self::Both { operator, .. } => {
                 (MachinesRole::Operator, operator)
             }
-            Self::Client(client) => (MachinesRole::Client, client),
+            Self::Client { client, .. } => (MachinesRole::Client, client),
         }
     }
 
-    /// Every configured token, for redaction
+    /// Every usable token, for redaction
     pub(crate) fn all(&self) -> Vec<&Token> {
         match self {
-            Self::Operator(token) | Self::Client(token) => vec![token],
+            Self::Operator {
+                operator: token, ..
+            }
+            | Self::Client { client: token, .. } => {
+                vec![token]
+            }
             Self::Both { operator, client } => vec![operator, client],
+        }
+    }
+
+    /// The error of a token that is set but unusable
+    pub(crate) fn broken(&self) -> Option<&str> {
+        match self {
+            Self::Operator { client: absent, .. }
+            | Self::Client {
+                operator: absent, ..
+            } => absent.broken(),
+            Self::Both { .. } => None,
         }
     }
 }
@@ -827,10 +917,10 @@ const MACHINES_KEYS: WorkerKeys = WorkerKeys {
     worker: "machines Worker",
 };
 
-/// A Worker's first token, its second or both
+/// A Worker's first token, its second or both, with why the other is missing
 enum TokenPair {
-    First(Token),
-    Second(Token),
+    First(Token, Absent),
+    Second(Token, Absent),
     Both(Token, Token),
 }
 
@@ -855,8 +945,8 @@ impl Config {
             WorkerConfig::Ready(resolved) => {
                 let tokens = match resolved.tokens {
                     TokenPair::Both(operator, admin) => QueueTokens::Both { operator, admin },
-                    TokenPair::First(operator) => QueueTokens::Operator(operator),
-                    TokenPair::Second(admin) => QueueTokens::Admin(admin),
+                    TokenPair::First(operator, admin) => QueueTokens::Operator { operator, admin },
+                    TokenPair::Second(admin, operator) => QueueTokens::Admin { admin, operator },
                 };
                 WorkerConfig::Ready(QueueAccess {
                     endpoint: resolved.endpoint,
@@ -876,8 +966,12 @@ impl Config {
             WorkerConfig::Ready(resolved) => {
                 let tokens = match resolved.tokens {
                     TokenPair::Both(operator, client) => MachinesTokens::Both { operator, client },
-                    TokenPair::First(operator) => MachinesTokens::Operator(operator),
-                    TokenPair::Second(client) => MachinesTokens::Client(client),
+                    TokenPair::First(operator, client) => {
+                        MachinesTokens::Operator { operator, client }
+                    }
+                    TokenPair::Second(client, operator) => {
+                        MachinesTokens::Client { client, operator }
+                    }
                 };
                 WorkerConfig::Ready(MachinesAccess {
                     endpoint: resolved.endpoint,
@@ -935,13 +1029,23 @@ impl Config {
         let token = |(setting, role): (EnvSetting, &str), source: Option<&TokenSource>| {
             resolve_token(setting, role, source, &label, lookup)
         };
-        let first = match token(keys.first, section.and_then(|s| s.first.as_ref())) {
-            Ok(token) => token,
-            Err(error) => return WorkerConfig::Invalid { endpoint, error },
+        let first = token(keys.first, section.and_then(|s| s.first.as_ref()));
+        let second = token(keys.second, section.and_then(|s| s.second.as_ref()));
+        // an unusable token fails only when no usable one is left; otherwise it fails just the
+        // commands that need it
+        let absent = |result: Result<Option<Token>, String>| match result {
+            Ok(Some(token)) => Ok(token),
+            Ok(None) => Err(Absent::Unset),
+            Err(error) => Err(Absent::Broken(error)),
         };
-        let second = match token(keys.second, section.and_then(|s| s.second.as_ref())) {
-            Ok(token) => token,
-            Err(error) => return WorkerConfig::Invalid { endpoint, error },
+        let tokens = match (absent(first), absent(second)) {
+            (Ok(first), Ok(second)) => Some(TokenPair::Both(first, second)),
+            (Ok(first), Err(second)) => Some(TokenPair::First(first, second)),
+            (Err(first), Ok(second)) => Some(TokenPair::Second(second, first)),
+            (Err(Absent::Broken(error)), _) | (_, Err(Absent::Broken(error))) => {
+                return WorkerConfig::Invalid { endpoint, error };
+            }
+            (Err(Absent::Unset), Err(Absent::Unset)) => None,
         };
         let (first_env, first_role) = keys.first;
         let (second_env, second_role) = keys.second;
@@ -955,11 +1059,9 @@ impl Config {
                 endpoint: None,
             };
         };
-        let tokens = match (first, second) {
-            (Some(first), Some(second)) => TokenPair::Both(first, second),
-            (Some(first), None) => TokenPair::First(first),
-            (None, Some(second)) => TokenPair::Second(second),
-            (None, None) => {
+        let tokens = match tokens {
+            Some(tokens) => tokens,
+            None => {
                 return WorkerConfig::Unconfigured {
                     reason: format!(
                         "no {} token: set {} or {}, or {first_role}_token_file or \
@@ -1108,6 +1210,16 @@ mod tests {
             redact_quoted("string \"abc\", expected"),
             "string \"…\", expected"
         );
+        assert_eq!(
+            redact_quoted(r#"string "ab\"cd\\", expected "x"#),
+            "string \"…\", expected \"…"
+        );
+        // a token with an embedded quote, misplaced where a table belongs
+        let quoted = "abcdefghij\\\"klmnopqrstuvwxyz0123456789";
+        let error =
+            parse_config(&format!("queue = \"{quoted}\"\n"), Path::new("c.toml")).unwrap_err();
+        assert!(!error.contains("klmnop"), "{error}");
+        assert!(!error.contains("abcdef"), "{error}");
     }
 
     #[test]
@@ -1176,7 +1288,7 @@ admin_token = "{ADMIN}"
             panic!("queue must resolve");
         };
         assert_eq!(queue.endpoint.as_str(), "https://queue.test");
-        assert!(matches!(queue.tokens, QueueTokens::Operator(_)));
+        assert!(matches!(queue.tokens, QueueTokens::Operator { .. }));
 
         let lab = load(ConfigRequest {
             flag_context: Some("lab"),
@@ -1187,7 +1299,7 @@ admin_token = "{ADMIN}"
             panic!("lab queue must resolve");
         };
         assert_eq!(queue.endpoint.as_str(), "https://queue-lab.test");
-        assert!(matches!(queue.tokens, QueueTokens::Admin(_)));
+        assert!(matches!(queue.tokens, QueueTokens::Admin { .. }));
 
         let overridden = env(&[
             ("CLOUDLEASE_CONTEXT", "lab"),

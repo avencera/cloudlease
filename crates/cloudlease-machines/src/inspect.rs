@@ -349,12 +349,14 @@ pub enum RunFilter {
 }
 
 impl RunFilter {
-    /// Reports whether a run in `state` is listed
+    /// Reports whether `run`, as its run object answered, is listed
     #[must_use]
-    pub fn keeps(self, state: RunState) -> bool {
+    pub fn keeps(self, run: &RunSpend) -> bool {
         match self {
-            Self::Active => state != RunState::Released,
-            Self::All { .. } => true,
+            Self::Active => run.state != RunState::Released,
+            // the index lists a run until a report finds it released, so a run that ended
+            // before the window may still be listed; its own answer decides
+            Self::All { since } => run.ended_at.is_none_or(|ended_at| ended_at >= since),
         }
     }
 }
@@ -423,6 +425,14 @@ impl RunQuery {
     pub const fn window(self) -> SpendWindow {
         self.window
     }
+}
+
+/// What the Worker asks a run object to summarize: the moment its runs report describes, so
+/// every run is summarized as of the report's `as_of`
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SummaryRequest {
+    /// The report's `as_of`
+    pub as_of: UnixMillis,
 }
 
 /// A run as its run object summarizes it for the runs report
@@ -521,7 +531,7 @@ impl RunsReport {
                     unanswered.push(UnansweredRun::of(entry, error));
                 }
                 RunAnswer::Answered(summary) => {
-                    if filter.keeps(summary.spend.state) {
+                    if filter.keeps(&summary.spend) {
                         runs.push(summary);
                     }
                 }
@@ -806,6 +816,22 @@ mod tests {
         let all = RunQuery::parse(Some("all"), None, now).unwrap();
         let report = RunsReport::build("v".into(), AccessScope::Operator, all, answers());
         assert_eq!(hours(&report), [50, 30, 20, 10]);
+
+        // but not one that ended before the window, which the index may still list
+        let since = Timestamp(at(25 * HOUR_MS));
+        let all = RunQuery::parse(Some("all"), Some(&since.to_rfc3339()), now).unwrap();
+        let mut answers = answers();
+        for (entry, answer) in &mut answers {
+            if let RunAnswer::Answered(summary) = answer {
+                match entry.run.created_at.as_millis() / HOUR_MS {
+                    10 => summary.spend.ended_at = Some(Timestamp(at(24 * HOUR_MS))),
+                    20 => summary.spend.ended_at = Some(since),
+                    _ => {}
+                }
+            }
+        }
+        let report = RunsReport::build("v".into(), AccessScope::Operator, all, answers);
+        assert_eq!(hours(&report), [50, 30, 20]);
     }
 
     #[test]

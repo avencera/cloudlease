@@ -569,6 +569,9 @@ and each for at most 5 seconds:
 }
 ```
 
+Every run object summarizes its run as of the report's `as_of`, so `state`, `ended_at` and
+`accrued_usd` describe one moment across the report. A run whose answer shows it ended before
+`since` is left out, even while the index has yet to mark it released.
 `accrued_usd` is what the run's machines were billed from its creation until `as_of`.
 `live_machines` counts the machines that take one of the run's `max_machines`: pending
 creates and leases whose resources may still exist. A run that fails or does not answer in

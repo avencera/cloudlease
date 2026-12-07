@@ -5,7 +5,7 @@
 //! The runs report asks only the run objects of runs the caller may see.
 
 use cloudlease_machines::{
-    inspect::{AccessScope, ClassesReport, RunQuery, RunSummary, RunsReport},
+    inspect::{AccessScope, ClassesReport, RunQuery, RunSummary, RunsReport, SummaryRequest},
     wire::{ApiError, ErrorCode},
 };
 use cloudlease_worker::runtime;
@@ -43,7 +43,12 @@ pub async fn runs(request: &Request, env: &Env, scope: AccessScope) -> Result<Re
         // a client's report never asks, or names, another app's runs
         .filter(|entry| scope.sees_app(&entry.run.app))
         .collect();
-    let answers = ask_runs::<(), RunSummary>(env, entries, RUN_SUMMARY_PATH, None).await;
+    // every run object summarizes as of the moment the report describes
+    let summary_request = SummaryRequest {
+        as_of: query.window().until(),
+    };
+    let answers =
+        ask_runs::<_, RunSummary>(env, entries, RUN_SUMMARY_PATH, Some(&summary_request)).await;
     mark_released(env, "runs", &answers).await;
 
     answer(

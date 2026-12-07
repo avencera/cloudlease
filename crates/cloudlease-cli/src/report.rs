@@ -1,9 +1,41 @@
 //! Typed command output: one value printed as JSON with `--json`, or as text otherwise
 
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
 
-use serde::Serialize;
+use serde::{Serialize, Serializer, ser::SerializeSeq as _};
 use serde_json::Value;
+
+/// Serializes a path as text, with any bytes that are not UTF-8 replaced, since JSON cannot
+/// carry them and a report must still print
+pub(crate) fn lossy_path<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&path.to_string_lossy())
+}
+
+/// [`lossy_path`] for an optional path
+pub(crate) fn lossy_optional_path<S: Serializer>(
+    path: &Option<PathBuf>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match path {
+        Some(path) => lossy_path(path, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// [`lossy_path`] for a list of paths
+pub(crate) fn lossy_paths<S: Serializer>(
+    paths: &[PathBuf],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut seq = serializer.serialize_seq(Some(paths.len()))?;
+    for path in paths {
+        seq.serialize_element(&path.to_string_lossy())?;
+    }
+    seq.end()
+}
 
 /// A command result with a text form for people and a JSON form for programs
 pub(crate) trait Report: Serialize {

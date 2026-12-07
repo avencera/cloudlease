@@ -35,8 +35,8 @@ mod status;
 
 pub use build_info::VERSION;
 use config::{
-    ConfigRequest, Endpoint, Platform, QueueAccess, Token, WorkerConfig, ensure_owner_only_file,
-    token_shape_error,
+    Absent, ConfigRequest, Endpoint, Platform, QueueAccess, Token, WorkerConfig,
+    ensure_owner_only_file, token_shape_error,
 };
 use machines::{MachinesCommand, MachinesOutput};
 use report::write_report;
@@ -61,13 +61,13 @@ use std::{
 
 use clap::{Args as ClapArgs, CommandFactory as _, Parser, Subcommand, error::ErrorKind};
 use cloudlease_queue::{
-    CancelQueueRequest, MAX_WORKER_LOG_LINES, ManagedPoolId, MaximumActiveLeases, MutationId,
-    QueueClaimControlRequest, QueueClaimMode, QueueControlsRequest, QueueDefinition, QueueRequest,
-    SetMaxActiveLeasesRequest, SetQueueClaimModeRequest, UnitInspectionRequest, UnitResultsRequest,
-    UnitSummariesRequest, WorkAction, WorkErrorCode, WorkPayloadDigest, WorkProtocolRequest,
-    WorkProtocolResponse, WorkProtocolVersion, WorkQueueId, WorkResult, WorkUnitId, WorkUnitSpec,
-    WorkUnitState, WorkerId, WorkerLogsRequest, WorkerProfileId, WorkerProfilePage,
-    WorkerSummariesRequest,
+    CancelQueueRequest, MAX_WORKER_LOG_LINES, ManagedPoolId, ManagedProvider, MaximumActiveLeases,
+    MutationId, QueueClaimControlRequest, QueueClaimMode, QueueControlsRequest, QueueDefinition,
+    QueueRequest, SetMaxActiveLeasesRequest, SetQueueClaimModeRequest, UnitInspectionRequest,
+    UnitResultsRequest, UnitSummariesRequest, WorkAction, WorkErrorCode, WorkPayloadDigest,
+    WorkProtocolRequest, WorkProtocolResponse, WorkProtocolVersion, WorkQueueId, WorkResult,
+    WorkUnitId, WorkUnitSpec, WorkUnitState, WorkerId, WorkerLogsRequest, WorkerProfileId,
+    WorkerProfilePage, WorkerSummariesRequest,
 };
 use reqwest::blocking::{Client, RequestBuilder};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
@@ -701,11 +701,12 @@ fn sanitize_all(message: &str, secrets: &[&str]) -> String {
 
 /// The token a queue Worker command sends
 fn queue_token<'a>(command: &Command, access: &'a QueueAccess) -> Result<&'a Token, CliError> {
-    let missing = |role: &str, variable: &str| {
-        CliError::usage(format!(
+    let missing = |role: &str, variable: &str, absent: &Absent| match absent {
+        Absent::Unset => CliError::usage(format!(
             "this command needs the queue {role} token: set {variable} or {role}_token_file \
              under [queue] (`cloudlease status` shows the config file and context in use)"
-        ))
+        )),
+        Absent::Broken(error) => CliError::usage(error.clone()),
     };
     match command {
         Command::Queue {
@@ -713,14 +714,19 @@ fn queue_token<'a>(command: &Command, access: &'a QueueAccess) -> Result<&'a Tok
         } => access
             .tokens
             .admin()
-            .ok_or_else(|| missing("admin", EnvSetting::QueueAdminToken.name())),
+            .map_err(|absent| missing("admin", EnvSetting::QueueAdminToken.name(), absent)),
+        // the gateway lets either role read worker profiles and a pool's status
         Command::Queue {
-            command: QueueCommand::Profiles { .. },
+            command:
+                QueueCommand::Profiles { .. }
+                | QueueCommand::Pools {
+                    command: PoolCommand::Status(_),
+                },
         } => Ok(access.tokens.reader()),
         _ => access
             .tokens
             .operator()
-            .ok_or_else(|| missing("operator", EnvSetting::QueueOperatorToken.name())),
+            .map_err(|absent| missing("operator", EnvSetting::QueueOperatorToken.name(), absent)),
     }
 }
 
@@ -1149,12 +1155,12 @@ fn profile_list(client: &ApiClient, args: &ProfileListArgs) -> Result<Outcome, C
         ));
         for stored in &page.profiles {
             let profile = &stored.profile;
-            let provider = serde_json::to_value(&profile.provider)
-                .ok()
-                .and_then(|value| value.as_object()?.keys().next().cloned())
-                .unwrap_or_else(|| "?".to_owned());
+            let provider = match &profile.provider {
+                ManagedProvider::Modal(_) => "modal",
+                ManagedProvider::VastAi(_) => "vast_ai",
+            };
             text.push_str(&format!(
-                "profile {} provider={provider} image={}@{} cpu={}m memory={}MiB \
+                "profile {} provider={provider} image={}@sha256:{} cpu={}m memory={}MiB \
                  capacity={} timeout={}s\n",
                 profile.profile_id.as_str(),
                 profile.image.repository,
@@ -1463,12 +1469,13 @@ fn queue_create(
     // the label is set with the operator token, so check for it before creating anything
     let labeler = match args.label.as_deref() {
         Some(label) => {
-            let operator = access.tokens.operator().ok_or_else(|| {
-                CliError::usage(format!(
+            let operator = access.tokens.operator().map_err(|absent| match absent {
+                Absent::Unset => CliError::usage(format!(
                     "queue create --label needs the queue operator token too: set {} or \
                      operator_token_file under [queue]",
                     EnvSetting::QueueOperatorToken.name()
-                ))
+                )),
+                Absent::Broken(error) => CliError::usage(error.clone()),
             })?;
             Some((label, ApiClient::new(access.endpoint.clone(), operator)?))
         }
@@ -2410,6 +2417,8 @@ impl ApiClient {
     fn new(base_url: Endpoint, token: &Token) -> Result<Self, CliError> {
         let client = Client::builder()
             .timeout(REQUEST_TIMEOUT)
+            // a redirect could carry the bearer token somewhere the config never named
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("cloudlease-cli/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|error| CliError::internal(format!("cannot create HTTP client: {error}")))?;

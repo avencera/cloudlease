@@ -40,6 +40,7 @@ pub(crate) enum Staleness {
         /// The checkout's HEAD
         head_sha: String,
         /// The checkout's top directory
+        #[serde(serialize_with = "crate::report::lossy_path")]
         repo_root: PathBuf,
     },
     /// The checkout's HEAD is another commit: rebuild with
@@ -50,6 +51,7 @@ pub(crate) enum Staleness {
         /// The checkout's HEAD
         head_sha: String,
         /// The checkout's top directory
+        #[serde(serialize_with = "crate::report::lossy_path")]
         repo_root: PathBuf,
     },
     /// The working directory is not inside a cloudlease checkout

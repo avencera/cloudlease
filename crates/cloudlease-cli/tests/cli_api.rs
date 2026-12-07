@@ -19,6 +19,8 @@ const MACHINES_OPERATOR: &str = "machines-operator-token-0123456789abcdef";
 const MACHINES_CLIENT: &str = "machines-client-token-0123456789abcdefgh";
 const QUEUE_OPERATOR: &str = "queue-operator-token-0123456789abcdefghi";
 const RUN_ID: &str = "run_0123456789abcdef01234567";
+/// Whether the binary was built outside a git checkout, so it carries no commit
+const BUILT_OUTSIDE_GIT: bool = env!("CLOUDLEASE_GIT_SHA_SHORT").is_empty();
 
 /// One request a fake Worker saw
 #[derive(Clone, Debug)]
@@ -334,6 +336,14 @@ fn version_names_the_package_and_commit() {
     let output = home.run(&["--version"], &[]);
     assert!(output.status.success());
     let text = stdout(&output);
+    // a build from a source archive, outside git, has no commit to name
+    if BUILT_OUTSIDE_GIT {
+        assert_eq!(
+            text.trim(),
+            format!("cloudlease {}", env!("CARGO_PKG_VERSION"))
+        );
+        return;
+    }
     let version = text.trim().strip_prefix("cloudlease ").unwrap();
     let (package, rest) = version.split_once(' ').unwrap();
     assert_eq!(package, env!("CARGO_PKG_VERSION"));
@@ -386,9 +396,16 @@ fn status_reports_unconfigured_workers_and_exits_zero() {
     assert!(output.status.success(), "{}", stderr(&output));
     let report = json_out(&output);
     assert_eq!(report["config"]["state"], "not_found");
+    // macOS looks in Application Support first, then where Linux looks
+    let first = if cfg!(target_os = "macos") {
+        home.path()
+            .join("Library/Application Support/cloudlease/config.toml")
+    } else {
+        home.config_path()
+    };
     assert_eq!(
         report["config"]["searched_paths"][0],
-        home.config_path().display().to_string()
+        first.display().to_string()
     );
     assert_eq!(report["machines"]["state"], "unconfigured");
     assert!(
@@ -463,7 +480,7 @@ client_token_file = "client.token"
 
     let queue_report = &report["queue"];
     assert_eq!(queue_report["state"], "ready", "{queue_report}");
-    assert_eq!(queue_report["ready"], true);
+    assert!(queue_report.get("ready").is_none());
     assert_eq!(queue_report["role"], "operator");
     assert_eq!(queue_report["worker_profile_count"], 0);
     assert_eq!(queue_report["active_queue_count"], 0);
@@ -585,6 +602,9 @@ fn git(dir: &Path, args: &[&str]) {
 
 #[test]
 fn status_compares_the_binary_with_the_checkout_it_runs_in() {
+    if BUILT_OUTSIDE_GIT {
+        return;
+    }
     let home = Home::new();
     let checkout = tempfile::tempdir().unwrap();
     fs::create_dir_all(checkout.path().join("crates/cloudlease-cli")).unwrap();
@@ -924,4 +944,117 @@ fn empty_worker_list_names_its_queue_and_endpoint() {
     assert_eq!(report["endpoint"], worker.url);
     assert_eq!(report["queue_id"], queue_id);
     assert_eq!(report["workers"], json!([]));
+}
+
+#[test]
+fn queue_profiles_list_rows_and_survive_an_unusable_admin_token() {
+    let profile = json!({
+        "profile": {
+            "profile_id": "modal-cpu",
+            "provider": {"provider": "modal", "app_name": "cloudeck-workers",
+                "runtime": "sandbox", "region": "us-east"},
+            "image": {"repository": "registry.example/worker", "digest": "1".repeat(64)},
+            "command": ["/usr/local/bin/worker"], "cpu_millis": 2000, "memory_mib": 4096,
+            "timeout_seconds": 3600, "network": "egress", "registry_auth_secret": null,
+            "allowed_secrets": [], "capacity_limit": 4, "capability_digest": "07".repeat(32)
+        },
+        "profile_digest": "a".repeat(64),
+        "created_at_unix_seconds": 1_765_000_000
+    });
+    let queue = queue_worker(json!([profile]));
+    let home = Home::new();
+    // the admin token is malformed, but listing profiles needs only the operator token
+    let vars = [
+        ("CLOUDLEASE_QUEUE_URL", queue.url.as_str()),
+        ("CLOUDLEASE_QUEUE_OPERATOR_TOKEN", QUEUE_OPERATOR),
+        ("CLOUDLEASE_QUEUE_ADMIN_TOKEN", "short"),
+    ];
+    let output = home.run(&["queue", "profiles", "list"], &vars);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains(&format!(
+            "profile modal-cpu provider=modal image=registry.example/worker@sha256:{} cpu=2000m",
+            "1".repeat(64)
+        )),
+        "{text}"
+    );
+
+    // status still uses the operator token and names the unusable one
+    let report = json_out(&home.run(&["status", "--json"], &vars));
+    assert_eq!(report["queue"]["state"], "ready", "{report}");
+    assert!(
+        report["queue"]["unusable_token"]
+            .as_str()
+            .unwrap()
+            .contains("CLOUDLEASE_QUEUE_ADMIN_TOKEN"),
+        "{report}"
+    );
+}
+
+#[test]
+fn status_calls_a_worker_with_failing_health_degraded() {
+    let machines = FakeWorker::start(|target, bearer| match path_of(target) {
+        "/v1/health" => {
+            let mut report = health();
+            report["ok"] = json!(false);
+            report["aws"] = json!(false);
+            (503, report)
+        }
+        "/v1/classes" => (200, classes(scope_for(bearer).unwrap(), true)),
+        "/v1/runs" => (
+            200,
+            json!({
+                "version": "0.1.0+0123456789ab", "scope": scope_for(bearer).unwrap(),
+                "filter": {"state": "active"}, "as_of": "2026-12-07T16:00:00Z",
+                "complete": true, "runs": [], "unanswered": []
+            }),
+        ),
+        _ => (404, json!({})),
+    });
+    let queue = FakeWorker::start(|target, _| match path_of(target) {
+        "/v1/ready" => (503, json!({"ready": false})),
+        "/v1/worker-profiles" => (200, json!({"profiles": [], "next_after_profile_id": null})),
+        "/v1/queue-overviews" => (200, json!({"queues": [], "next_before_queue_id": null})),
+        _ => (404, json!({})),
+    });
+    let home = Home::new();
+    let mut vars = machines_env(&machines.url, MACHINES_OPERATOR);
+    vars.extend([
+        ("CLOUDLEASE_QUEUE_URL", queue.url.as_str()),
+        ("CLOUDLEASE_QUEUE_OPERATOR_TOKEN", QUEUE_OPERATOR),
+    ]);
+    let output = home.run(&["status", "--json"], &vars);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report = json_out(&output);
+    assert_eq!(report["machines"]["state"], "degraded", "{report}");
+    assert_eq!(report["machines"]["health"]["http_status"], 503);
+    assert_eq!(report["machines"]["class_count"], 2);
+    assert_eq!(report["queue"]["state"], "degraded", "{report}");
+    let text = stdout(&home.run(&["status"], &vars));
+    assert!(text.contains("machines Worker: DEGRADED at"), "{text}");
+    assert!(text.contains("queue Worker: NOT ready"), "{text}");
+}
+
+#[test]
+fn status_reports_a_config_path_that_is_not_utf8() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+    let home = Home::new();
+    let path = home.path().join(OsStr::from_bytes(b"conf\xffig.toml"));
+    let output = Command::new(env!("CARGO_BIN_EXE_cloudlease"))
+        .arg("--config")
+        .arg(&path)
+        .args(["status", "--json"])
+        .current_dir(home.path())
+        .env_clear()
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report = json_out(&output);
+    assert_eq!(
+        report["config"]["resolved_path"],
+        path.to_string_lossy().as_ref()
+    );
 }

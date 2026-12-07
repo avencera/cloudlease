@@ -7,8 +7,10 @@
 //! - `CLOUDLEASE_GIT_DIRTY`: `true` or `false`, empty outside git
 //!
 //! The build reruns when the checkout moves to another commit or its index changes, and when
-//! this crate's sources change, so the dirty mark follows local edits here. Git paths come
-//! from `git rev-parse --git-path`, so a linked worktree watches its own HEAD and index.
+//! this crate's sources change, so the dirty mark follows local edits here. An unstaged edit
+//! elsewhere, such as in a dependency crate, shows only once the build reruns for one of those
+//! reasons; release builds come from a clean CI checkout, so their stamp is exact. Git paths
+//! come from `git rev-parse --git-path`, so a linked worktree watches its own HEAD and index.
 
 use std::{
     path::{Path, PathBuf},

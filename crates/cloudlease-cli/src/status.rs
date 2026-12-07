@@ -139,18 +139,34 @@ enum MachinesStatus {
         health: HealthCheck,
         error: String,
     },
-    /// Every report answered
-    Ready {
-        endpoint: Endpoint,
-        auth_scope: AccessScope,
-        worker_version: String,
-        health: HealthCheck,
-        caps: CapsView,
-        class_count: usize,
-        providers: Vec<ProviderName>,
-        active_run_count: usize,
-        runs_complete: bool,
-    },
+    /// Every report answered and the health report says every required setting works
+    Ready(MachinesReports),
+    /// Every report answered, but the health report says a required setting is broken, or
+    /// it is unreadable
+    Degraded(MachinesReports),
+}
+
+/// What the machines Worker's reports answered
+#[derive(Debug, Serialize)]
+struct MachinesReports {
+    endpoint: Endpoint,
+    auth_scope: AccessScope,
+    worker_version: String,
+    health: HealthCheck,
+    caps: CapsView,
+    class_count: usize,
+    providers: Vec<ProviderName>,
+    active_run_count: usize,
+    runs_complete: bool,
+    /// Why the other role's token, set but unusable, was not used
+    unusable_token: Option<String>,
+}
+
+impl HealthCheck {
+    /// Whether the Worker says every required setting works
+    fn is_ok(&self) -> bool {
+        matches!(self, Self::Answered { http_status: 200..=299, report } if report.ok)
+    }
 }
 
 /// Which queue token a request carries
@@ -209,17 +225,24 @@ enum QueueStatus {
         role: QueueRole,
         error: String,
     },
-    /// Every read answered
-    Ready {
-        endpoint: Endpoint,
-        role: QueueRole,
-        ready: bool,
-        worker_profile_count: usize,
-        worker_profiles_truncated: bool,
-        worker_profiles_note: &'static str,
-        #[serde(flatten)]
-        queues: QueueCount,
-    },
+    /// Every read answered and `GET /v1/ready` says the gateway is ready
+    Ready(QueueReads),
+    /// Every read answered, but `GET /v1/ready` says the gateway is not ready
+    Degraded(QueueReads),
+}
+
+/// What the queue Worker's reads answered
+#[derive(Debug, Serialize)]
+struct QueueReads {
+    endpoint: Endpoint,
+    role: QueueRole,
+    worker_profile_count: usize,
+    worker_profiles_truncated: bool,
+    worker_profiles_note: &'static str,
+    #[serde(flatten)]
+    queues: QueueCount,
+    /// Why the other role's token, set but unusable, was not used
+    unusable_token: Option<String>,
 }
 
 /// Diagnoses everything, and returns every token it may have sent, for redaction; never
@@ -333,9 +356,10 @@ fn secrets(
     }
     if let WorkerConfig::Ready(access) = queue {
         secrets.extend(
-            [access.tokens.operator(), access.tokens.admin()]
+            access
+                .tokens
+                .all()
                 .into_iter()
-                .flatten()
                 .map(|token| token.expose().to_owned()),
         );
     }
@@ -412,7 +436,8 @@ fn check_machines(reader: &Reader, config: WorkerConfig<MachinesAccess>) -> Mach
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            MachinesStatus::Ready {
+            let healthy = health.is_ok();
+            let reports = MachinesReports {
                 endpoint,
                 auth_scope: classes.scope,
                 worker_version: classes.version,
@@ -422,6 +447,12 @@ fn check_machines(reader: &Reader, config: WorkerConfig<MachinesAccess>) -> Mach
                 providers,
                 active_run_count: runs.runs.len(),
                 runs_complete: runs.complete,
+                unusable_token: access.tokens.broken().map(ToOwned::to_owned),
+            };
+            if healthy {
+                MachinesStatus::Ready(reports)
+            } else {
+                MachinesStatus::Degraded(reports)
             }
         }
         (Err(failure), _) | (Ok(_), Err(failure)) => match failure {
@@ -481,8 +512,8 @@ fn check_queue(reader: &Reader, config: WorkerConfig<QueueAccess>) -> QueueStatu
     };
     let endpoint = access.endpoint;
     let (role, token): (QueueRole, &Token) = match access.tokens.operator() {
-        Some(operator) => (QueueRole::Operator, operator),
-        None => (QueueRole::Admin, access.tokens.reader()),
+        Ok(operator) => (QueueRole::Operator, operator),
+        Err(_) => (QueueRole::Admin, access.tokens.reader()),
     };
     let get = |path: &str| -> Result<crate::http::Answer, ReadFailure> {
         let url = url(&endpoint, path).map_err(ReadFailure::Decode)?;
@@ -530,14 +561,19 @@ fn check_queue(reader: &Reader, config: WorkerConfig<QueueAccess>) -> QueueStatu
             }
         }
     };
-    QueueStatus::Ready {
+    let reads = QueueReads {
         endpoint,
         role,
-        ready,
         worker_profile_count: profiles.profiles.len(),
         worker_profiles_truncated: profiles.next_after_profile_id.is_some(),
         worker_profiles_note: PROFILES_NOTE,
         queues,
+        unusable_token: access.tokens.broken().map(ToOwned::to_owned),
+    };
+    if ready {
+        QueueStatus::Ready(reads)
+    } else {
+        QueueStatus::Degraded(reads)
     }
 }
 
@@ -623,16 +659,22 @@ impl Report for StatusReport {
         }
 
         match &self.machines {
-            MachinesStatus::Ready {
-                endpoint,
-                auth_scope,
-                health,
-                class_count,
-                providers,
-                active_run_count,
-                runs_complete,
-                ..
-            } => {
+            MachinesStatus::Ready(reports) | MachinesStatus::Degraded(reports) => {
+                let MachinesReports {
+                    endpoint,
+                    auth_scope,
+                    health,
+                    class_count,
+                    providers,
+                    active_run_count,
+                    runs_complete,
+                    unusable_token,
+                    ..
+                } = reports;
+                let state = match &self.machines {
+                    MachinesStatus::Ready(_) => "ready",
+                    _ => "DEGRADED",
+                };
                 let scope = match auth_scope {
                     AccessScope::Operator => "operator token".to_owned(),
                     AccessScope::Client { app } => format!("client token of app {}", app.as_str()),
@@ -643,7 +685,7 @@ impl Report for StatusReport {
                     .collect::<Vec<_>>()
                     .join(", ");
                 out.push_str(&format!(
-                    "machines Worker: ready at {endpoint} ({scope}; {})\n  {class_count} \
+                    "machines Worker: {state} at {endpoint} ({scope}; {})\n  {class_count} \
                      classes ({providers}); {active_run_count} active runs{}\n",
                     health_text(health),
                     if *runs_complete {
@@ -652,6 +694,9 @@ impl Report for StatusReport {
                         " (incomplete: some runs did not answer)"
                     }
                 ));
+                if let Some(error) = unusable_token {
+                    out.push_str(&format!("  warning: unused machines token: {error}\n"));
+                }
             }
             MachinesStatus::Unconfigured {
                 reason,
@@ -704,15 +749,17 @@ impl Report for StatusReport {
             QueueRole::Admin => "admin token",
         };
         match &self.queue {
-            QueueStatus::Ready {
-                endpoint,
-                role,
-                ready,
-                worker_profile_count,
-                worker_profiles_truncated,
-                queues,
-                ..
-            } => {
+            QueueStatus::Ready(reads) | QueueStatus::Degraded(reads) => {
+                let QueueReads {
+                    endpoint,
+                    role,
+                    worker_profile_count,
+                    worker_profiles_truncated,
+                    queues,
+                    unusable_token,
+                    ..
+                } = reads;
+                let ready = matches!(self.queue, QueueStatus::Ready(_));
                 let queues = match queues {
                     QueueCount::Counted {
                         active_queue_count,
@@ -732,10 +779,17 @@ impl Report for StatusReport {
                 out.push_str(&format!(
                     "queue Worker: {} at {endpoint} ({})\n  {worker_profile_count}{} worker \
                      profiles (Vast.ai/Modal managed pools); {queues}\n",
-                    if *ready { "ready" } else { "NOT ready" },
+                    if ready {
+                        "ready"
+                    } else {
+                        "NOT ready (GET /v1/ready says the gateway lacks a setting)"
+                    },
                     queue_role(role),
                     if *worker_profiles_truncated { "+" } else { "" }
                 ));
+                if let Some(error) = unusable_token {
+                    out.push_str(&format!("  warning: unused queue token: {error}\n"));
+                }
             }
             QueueStatus::Unconfigured { reason, .. } => {
                 out.push_str(&format!("queue Worker: not configured: {reason}\n"));

@@ -23,7 +23,7 @@ use serde::Serialize;
 
 use crate::{
     CliError,
-    config::{Endpoint, MachinesAccess, MachinesRole, WorkerConfig},
+    config::{Absent, Endpoint, MachinesAccess, MachinesRole, WorkerConfig},
     http::{ReadFailure, Reader},
     report::{Report, table},
 };
@@ -207,14 +207,18 @@ pub(crate) fn run(
             )))
         }
         MachinesCommand::Spend(args) => {
-            let Some(token) = access.tokens.operator() else {
-                return Err(CliError::usage(format!(
-                    "`cloudlease machines spend` reads GET /v1/spend on {endpoint}, which needs \
+            let token = match access.tokens.operator() {
+                Ok(token) => token,
+                Err(Absent::Broken(error)) => return Err(CliError::usage(error.clone())),
+                Err(Absent::Unset) => {
+                    return Err(CliError::usage(format!(
+                        "`cloudlease machines spend` reads GET /v1/spend on {endpoint}, which needs \
                      the machines operator token, and only a client token is configured: set \
                      CLOUDLEASE_MACHINES_OPERATOR_TOKEN or operator_token_file under \
                      [machines]. A client token can still list classes and its own runs \
                      (`cloudlease machines runs --all` shows each run's accrued spend)"
-                )));
+                    )));
+                }
             };
             let since = args.since.unwrap_or(Since::DEFAULT).resolve(now);
             let path = format!("/v1/spend?since={}", since.to_rfc3339());

@@ -7,6 +7,7 @@ use std::time::Duration;
 use reqwest::{
     blocking::Client,
     header::{ACCEPT, AUTHORIZATION},
+    redirect::Policy,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -14,7 +15,9 @@ use url::Url;
 
 use crate::config::Token;
 
-const READ_TIMEOUT: Duration = Duration::from_secs(8);
+// the machines Worker asks its run objects a few at a time, each for up to five seconds, and
+// still answers a partial report when some stall; the CLI must outwait that or lose the report
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Why a read gave no usable answer
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -126,6 +129,8 @@ impl Reader {
     pub(crate) fn new() -> Result<Self, String> {
         Client::builder()
             .timeout(READ_TIMEOUT)
+            // a redirect could carry the bearer token somewhere the config never named
+            .redirect(Policy::none())
             .user_agent(concat!("cloudlease-cli/", env!("CARGO_PKG_VERSION")))
             .build()
             .map(|client| Self { client })
