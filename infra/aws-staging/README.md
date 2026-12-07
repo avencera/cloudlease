@@ -230,9 +230,10 @@ cloudlease stage seal                                  # prints the BLAKE3 hash 
 Names are `/`-separated segments of letters, digits, `.`, `_` and `-`; `BLAKE3SUMS`,
 `ASSEMBLE`, names ending in `.part-NNNN`, `.cloudlease-pull.lock` (where `pull` holds its lock),
 names under `.pull` and names with a segment ending in a download working file's suffix
-(`.blob-beam.part`, `.blob-beam.state.json` or `.blob-beam.partial`) are reserved, the last
-three in any case. Each segment is at most 255 bytes and the last at most 220, so a split
-file's part and its working files still fit in a file name. `put` and `seal` refuse a run
+(`.blob-beam.part`, `.blob-beam.state.json`, `.blob-beam.state.json.tmp` or
+`.blob-beam.partial`) are reserved, the last three in any case. Each segment is at most 255
+bytes and the last at most 220, so a split file's part and its working files still fit in a
+file name. `put` and `seal` refuse a run
 where a name is also another's directory or two names or directories differ only in case,
 since `pull` could not land both. A run's objects live under
 `staging/<run>/<name>`.
@@ -250,8 +251,8 @@ cloudlease pull "$RUN" /data/pmc-pack
 It signs one custom policy covering `https://<domain>/staging/<run>/*` for 6 hours
 (`STAGE_URL_HOURS`) with SHA-256 (CloudFront's signature algorithm), fetches `BLAKE3SUMS`,
 refuses names that would leave the output directory, nest inside one another, differ only in
-case (directories too: `Data/a` and `data/b`), take a reserved name or break the length limit
-above, and
+case (directories too: `Data/a` and `data/b`), take a reserved name, or have a segment over
+255 bytes or a last segment over 230 (room for its working files), and
 caps each manifest at 64 MiB and 500,000 lines. Nothing is written before those checks pass.
 It fetches both manifests on every pull, checks `ASSEMBLE` against its line in `BLAKE3SUMS`
 before it lands, and writes both into the output directory, then downloads 8 large
@@ -272,9 +273,10 @@ one range at a time. An origin that does not serve ranges gets each object whole
 most `STAGE_CONNECTIONS` requests are in flight at once (`STAGE_JOBS` × `STAGE_RANGE_JOBS` by
 default). `--no-verify` skips each file's hash, still checking `BLAKE3SUMS` against
 `STAGE_SUMS_BLAKE3` and `ASSEMBLE` against `BLAKE3SUMS`; a file already at its destination
-is then kept as it is, so add `--force` to replace it. `--keep-parts` keeps the parts of
-each file the pull joins; a file joined by an earlier pull is already in place, so its parts
-come back only with `--force` as well.
+is then kept when its size matches the object's, and a joined file whenever it exists, so
+add `--force` to replace them. `--keep-parts` keeps the parts of each file the pull joins; a
+joined file already in place that checks out is not joined again, so its parts come back
+only with `--force` as well.
 
 To pull on a host without the private key, sign there with `cloudlease pull sign "$RUN"`, copy
 the query it prints, and pull with it in `STAGE_SIGNED_QUERY` or a file named by

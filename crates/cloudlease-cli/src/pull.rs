@@ -18,11 +18,11 @@ pub mod sign;
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, Read, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -281,12 +281,12 @@ fn read_query_file(path: &Path) -> Result<SignedQuery, PullError> {
 /// `pull`'s flags
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PullFlags {
-    /// Skip hashing each file and joined file, so a file already in place is kept as it is;
-    /// `BLAKE3SUMS` is still checked against `STAGE_SUMS_BLAKE3`, and `ASSEMBLE` against
-    /// `BLAKE3SUMS`
+    /// Skip hashing each file and joined file, so a file already in place is kept when its
+    /// size matches the object's, and a joined file whenever it exists; `BLAKE3SUMS` is still
+    /// checked against `STAGE_SUMS_BLAKE3`, and `ASSEMBLE` against `BLAKE3SUMS`
     pub no_verify: bool,
-    /// Keep the `.part-NNNN` files of each file this pull joins; a file joined by an earlier
-    /// pull is already in place, so its parts are not fetched unless `force` is set too
+    /// Keep the `.part-NNNN` files of each file this pull joins; a joined file already in
+    /// place that checks out is not joined again, so its parts come back only with `force`
     pub keep_parts: bool,
     /// Download every file again, even those already in place
     pub force: bool,
@@ -610,14 +610,18 @@ fn lock(root: &Path) -> Result<File, PullError> {
 }
 
 // writes `bytes` to a fresh temporary file in `root`, then renames it over `name`, which
-// replaces a symlink there rather than writing through it
+// replaces a symlink there rather than writing through it; it is created 0666 less the umask,
+// like every downloaded file, not tempfile's owner-only 0600
 fn write_atomic(root: &Path, name: &str, bytes: &[u8]) -> Result<(), PullError> {
     let dest = root.join(name);
     let fail = |what: &str| {
         let what = format!("cannot {what} {}", dest.display());
         move |error: io::Error| PullError::Io(what, error)
     };
-    let mut file = tempfile::NamedTempFile::new_in(root).map_err(fail("write"))?;
+    let mut file = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o666))
+        .tempfile_in(root)
+        .map_err(fail("write"))?;
     file.write_all(bytes)
         .and_then(|()| file.as_file().sync_data())
         .map_err(fail("write"))?;

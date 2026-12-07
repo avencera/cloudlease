@@ -265,7 +265,7 @@ pub enum ObjectNameError {
     PullLock(String),
     /// A segment ending in a suffix of pull's working files, in any case
     #[error(
-        "names ending in .blob-beam.part, .blob-beam.state.json or .blob-beam.partial are reserved for pull's working files: {0}"
+        "names ending in .blob-beam.part, .blob-beam.state.json, .blob-beam.state.json.tmp or .blob-beam.partial are reserved for pull's working files: {0}"
     )]
     WorkingFile(String),
 }
