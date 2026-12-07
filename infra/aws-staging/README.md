@@ -228,11 +228,13 @@ cloudlease stage seal                                  # prints the BLAKE3 hash 
   exits, even with an error, as finished. The replacement skips every shard already staged.
 
 Names are `/`-separated segments of letters, digits, `.`, `_` and `-`; `BLAKE3SUMS`,
-`ASSEMBLE`, names ending in `.part-NNNN`, `.cloudlease-pull.lock` (where `pull` holds its lock)
-and names under `.pull` are reserved, the last two in any case. `put` and `seal` refuse a run
-where a name is also another's directory, two names or directories differ only in case, or a
-name is another's download working file (`<name>.blob-beam.part`, `.blob-beam.state.json` or
-`.blob-beam.partial`), since `pull` could not land both. A run's objects live under
+`ASSEMBLE`, names ending in `.part-NNNN`, `.cloudlease-pull.lock` (where `pull` holds its lock),
+names under `.pull` and names with a segment ending in a download working file's suffix
+(`.blob-beam.part`, `.blob-beam.state.json` or `.blob-beam.partial`) are reserved, the last
+three in any case. Each segment is at most 255 bytes and the last at most 220, so a split
+file's part and its working files still fit in a file name. `put` and `seal` refuse a run
+where a name is also another's directory or two names or directories differ only in case,
+since `pull` could not land both. A run's objects live under
 `staging/<run>/<name>`.
 
 ## Pulling to `code`
@@ -248,9 +250,11 @@ cloudlease pull "$RUN" /data/pmc-pack
 It signs one custom policy covering `https://<domain>/staging/<run>/*` for 6 hours
 (`STAGE_URL_HOURS`) with SHA-256 (CloudFront's signature algorithm), fetches `BLAKE3SUMS`,
 refuses names that would leave the output directory, nest inside one another, differ only in
-case (directories too: `Data/a` and `data/b`) or collide with a download's working files, and
+case (directories too: `Data/a` and `data/b`), take a reserved name or break the length limit
+above, and
 caps each manifest at 64 MiB and 500,000 lines. Nothing is written before those checks pass.
-It writes `BLAKE3SUMS` and `ASSEMBLE` into the output directory, then downloads 8 large
+It fetches both manifests on every pull, checks `ASSEMBLE` against its line in `BLAKE3SUMS`
+before it lands, and writes both into the output directory, then downloads 8 large
 objects at a time (`STAGE_JOBS`) beside 64 small ones (4 MiB or less, `--small-streams`),
 each into `<name>.blob-beam.part` beside its destination, and moves each into place only once
 its BLAKE3 hash matches. A split file is written straight into place from its parts and
@@ -263,11 +267,14 @@ again; `--force` downloads everything again. One pull at a time holds
 CloudFront caps what one connection carries, so each object larger than 4 MiB downloads as
 `STAGE_RANGE_JOBS` (4) byte ranges of up to `STAGE_RANGE_BYTES` (67108864, 64 MiB) at once,
 each written at its offset; `STAGE_RANGE_BYTES` is at least 1024. `<name>.blob-beam.state.json`
-records the finished ranges, so a rerun fetches only the rest. `STAGE_RANGE_JOBS=1` downloads
-each object as one stream. An origin that does not serve ranges gets each object whole. At
+records the finished ranges, so a rerun fetches only the rest. `STAGE_RANGE_JOBS=1` fetches
+one range at a time. An origin that does not serve ranges gets each object whole. At
 most `STAGE_CONNECTIONS` requests are in flight at once (`STAGE_JOBS` × `STAGE_RANGE_JOBS` by
 default). `--no-verify` skips each file's hash, still checking `BLAKE3SUMS` against
-`STAGE_SUMS_BLAKE3` and `ASSEMBLE` against `BLAKE3SUMS`.
+`STAGE_SUMS_BLAKE3` and `ASSEMBLE` against `BLAKE3SUMS`; a file already at its destination
+is then kept as it is, so add `--force` to replace it. `--keep-parts` keeps the parts of
+each file the pull joins; a file joined by an earlier pull is already in place, so its parts
+come back only with `--force` as well.
 
 To pull on a host without the private key, sign there with `cloudlease pull sign "$RUN"`, copy
 the query it prints, and pull with it in `STAGE_SIGNED_QUERY` or a file named by

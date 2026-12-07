@@ -199,11 +199,12 @@ pub struct PullArgs {
     /// The directory to pull it into; safe to rerun after a failure
     #[arg(required = true)]
     pub out: Option<OsString>,
-    /// Skip hashing each file; BLAKE3SUMS is still checked against STAGE_SUMS_BLAKE3, and
-    /// ASSEMBLE against BLAKE3SUMS
+    /// Skip hashing each file, so a file already in place is kept as it is; BLAKE3SUMS is
+    /// still checked against STAGE_SUMS_BLAKE3, and ASSEMBLE against BLAKE3SUMS
     #[arg(long)]
     pub no_verify: bool,
-    /// Keep the .part-NNNN files once their joined file checks out
+    /// Keep the .part-NNNN files of each file this pull joins (one joined earlier stays
+    /// without them unless --force)
     #[arg(long)]
     pub keep_parts: bool,
     /// Download every file again, even those already in place

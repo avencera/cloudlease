@@ -343,12 +343,13 @@ mod tests {
                 .to_string(),
             "Data and data differ only in case"
         );
-        // a name that is another's download working file
+        // a name that is another's download working file never parses, with or without it
+        let working = format!("{}  a\n{}  a.blob-beam.part\n", hex('a'), hex('b'));
         assert!(
-            check(format!("{}  a\n{}  a.blob-beam.part\n", hex('a'), hex('b')))
+            Manifest::parse(working.as_bytes())
                 .unwrap_err()
                 .to_string()
-                .contains("working file of a")
+                .contains("bad BLAKE3SUMS name: a.blob-beam.part")
         );
         // a joined file and another file's parts are checked together
         let sums = format!(
