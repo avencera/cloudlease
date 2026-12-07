@@ -468,6 +468,9 @@ pub struct MachineClass {
     pub heartbeat: Heartbeat,
     /// The longest a machine of this class may live
     pub max_lifetime: Duration,
+    /// Whether the class is above a configured spend cap, so every create of it is refused
+    /// until a deploy raises that cap
+    pub needs_raised_cap: bool,
 }
 
 /// How long a lease lives without a renew, fixed on a run when it is created
@@ -560,6 +563,9 @@ pub struct MachinesConfig {
     pub run_spend_cap: MicroUsd,
     /// The heartbeat window new runs take; each class adds its own boot grace
     pub heartbeat_ttl: Duration,
+    /// The configured `HOURLY_SPEND_CAP_CENTS` the classes were checked against; the gate's
+    /// override may hold it lower
+    pub hourly_spend_cap: CapacityLimit,
     classes: BTreeMap<ClassName, MachineClass>,
     apps: BTreeMap<AppName, BTreeSet<ClassName>>,
 }
@@ -663,6 +669,7 @@ impl MachinesConfig {
             max_machines_per_run: raw.max_machines_per_run,
             run_spend_cap,
             heartbeat_ttl,
+            hourly_spend_cap: hourly_cap,
             classes,
             apps,
         })
@@ -687,6 +694,18 @@ impl MachinesConfig {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Returns every class, by name
+    #[must_use]
+    pub const fn classes(&self) -> &BTreeMap<ClassName, MachineClass> {
+        &self.classes
+    }
+
+    /// Returns the classes each app may use, by app
+    #[must_use]
+    pub const fn apps(&self) -> &BTreeMap<AppName, BTreeSet<ClassName>> {
+        &self.apps
     }
 
     /// Returns the class when `app` may use it
@@ -1006,6 +1025,7 @@ fn machine_class(
         billing,
         heartbeat,
         max_lifetime: hours(&field("max_hours"), common.max_hours)?,
+        needs_raised_cap: common.needs_raised_cap,
     };
     heartbeat
         .lease_policy(class.max_lifetime)

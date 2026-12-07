@@ -34,6 +34,7 @@ use crate::{
         alerts::notify,
         api::CALL_PATH,
         index::record_run,
+        inspect::RUN_SUMMARY_PATH,
         settings::{
             MachineProviders, answer, config, error_response, internal, provider, require_provider,
         },
@@ -75,6 +76,19 @@ impl DurableObject for Run {
                 .map_err(raise)?;
             return match spend {
                 Some(spend) => answer(200, &spend).or_else(|error| error_response(&error)),
+                None => error_response(&ApiError::new(ErrorCode::RunNotFound, "no such run")),
+            };
+        }
+        if request.method() == Method::Post && path == RUN_SUMMARY_PATH {
+            let stores = Stores::open(&self.state)?;
+            let storage = self.state.storage();
+            let host = WorkerHost { env: &self.env };
+            let alarm = ObjectAlarm(&storage);
+            let summary = RunObject::new(&host, &stores, &alarm)
+                .summary()
+                .map_err(raise)?;
+            return match summary {
+                Some(summary) => answer(200, &summary).or_else(|error| error_response(&error)),
                 None => error_response(&ApiError::new(ErrorCode::RunNotFound, "no such run")),
             };
         }

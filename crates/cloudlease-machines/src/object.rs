@@ -48,6 +48,7 @@ use crate::{
         PhoenixNapClass, ProviderClass,
     },
     ids::{AppName, ClassName, RequestId, RunId},
+    inspect::{RunSummary, run_summary},
     money::MicroUsd,
     provider::{LatPlacement, LatitudeSpec, MachineKind, MachineSpec, PnapPlacement},
     run::{
@@ -534,6 +535,15 @@ where
         Ok(self
             .load()?
             .map(|loaded| run_spend_within(&loaded.run, &loaded.entries(), window)))
+    }
+
+    /// Summarizes the run for the runs report, its spend counted from its creation to now,
+    /// or `None` before the run exists
+    pub fn summary(&self) -> ObjectResult<Option<RunSummary>> {
+        let now = self.now();
+        Ok(self
+            .load()?
+            .map(|loaded| run_summary(&loaded.run, &loaded.entries(), now)))
     }
 
     /// Runs the alarm handler, leaving a retry alarm behind when it fails

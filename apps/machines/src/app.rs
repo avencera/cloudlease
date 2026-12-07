@@ -2,7 +2,9 @@
 
 mod alerts;
 mod api;
+mod fanout;
 mod index;
+mod inspect;
 mod monitor;
 mod run;
 mod settings;

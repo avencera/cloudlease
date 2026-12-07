@@ -309,7 +309,8 @@ impl MachineEntry<'_> {
     ///
     /// A create refused for stock left no machine, so it frees its slot at once, though its
     /// holding stays live while it waits out the provider's tag search.
-    fn takes_a_slot(&self) -> bool {
+    #[must_use]
+    pub fn takes_a_slot(&self) -> bool {
         let refused = self
             .record
             .admitted()

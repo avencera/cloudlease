@@ -11,26 +11,35 @@
 //! | `POST /v1/leases/{lease_id}/release` | client or that lease's token |
 //! | `POST /v1/leases/{lease_id}/renew` | that lease's token |
 //! | `GET /v1/spend?since=<RFC 3339>` | operator |
-//! | `GET /v1/health` | none; says only whether each setting works |
+//! | `GET /v1/classes` | operator or client, scoped |
+//! | `GET /v1/runs?state=active\|all&since=<RFC 3339>` | operator or client, scoped |
+//! | `GET /v1/health` | none; says only whether each setting works, and the build version |
 //!
 //! A bearer that is no client token is passed to the run object as a hash, which compares it
 //! with the lease's stored hash; only the run object knows lease tokens. The operator token
-//! only reads the spend report: a client token there answers `403`, any other bearer `401`.
+//! only reads: the spend report, where a client token answers `403` and any other bearer
+//! `401`, and the classes and runs reports, which a client token also reads within its own
+//! app.
 
 use cloudlease_machines::{
     config::MachinesConfig,
     ids::{MachineId, RunId},
+    inspect::AccessScope,
     provider::ProviderName,
     token::TokenHash,
-    wire::{ApiError, Caller, CreateRunRequest, ErrorCode, RenewRequest, RunAction, RunCall},
+    wire::{
+        ApiError, Caller, CreateRunRequest, ErrorCode, HealthChecks, HealthReport, RenewRequest,
+        RunAction, RunCall,
+    },
 };
 use cloudlease_worker::http::{json_response, read_json};
 use serde::de::DeserializeOwned;
 use worker::{Env, Headers, Method, Request, RequestInit, Response};
 
 use crate::{
-    NTFY_URL, RUNS,
+    BUILD_VERSION, NTFY_URL, RUNS,
     app::{
+        inspect,
         settings::{
             aws, client_tokens, config, digitalocean, error_response, internal, latitude,
             operator_token, phoenixnap, secret,
@@ -62,6 +71,16 @@ async fn route(request: &mut Request, env: &Env) -> Result<Response, ApiError> {
     if let (Method::Get, ["v1", "spend"]) = (&method, segments.as_slice()) {
         authorize_operator(request, env)?;
         return spend::serve(request, env).await;
+    }
+
+    if let (Method::Get, ["v1", "classes"]) = (&method, segments.as_slice()) {
+        let scope = authorize_reader(request, env)?;
+        return inspect::classes(env, scope);
+    }
+
+    if let (Method::Get, ["v1", "runs"]) = (&method, segments.as_slice()) {
+        let scope = authorize_reader(request, env)?;
+        return inspect::runs(request, env, scope).await;
     }
 
     let caller = authenticate(request, env)?;
@@ -152,6 +171,26 @@ fn authorize_operator(request: &Request, env: &Env) -> Result<(), ApiError> {
             "the spend report needs the operator token",
         ));
     }
+
+    Err(unauthorized())
+}
+
+/// Establishes whose view a read-only report answers: the operator token sees everything, a
+/// client token its own app
+fn authorize_reader(request: &Request, env: &Env) -> Result<AccessScope, ApiError> {
+    let token = bearer(request)?;
+    let operator = operator_token(env);
+    // without the setting no bearer is the operator's
+    if let Ok(Some(operator)) = &operator
+        && operator.matches(&TokenHash::of(&token))
+    {
+        return Ok(AccessScope::Operator);
+    }
+    if let Some(app) = client_tokens(env)?.app_for(&token) {
+        return Ok(AccessScope::Client { app: app.clone() });
+    }
+    // a broken operator setting fails the operator's call, not a client's
+    operator?;
 
     Err(unauthorized())
 }
@@ -287,25 +326,19 @@ fn health(env: &Env) -> Result<Response, ApiError> {
         Ok(token) => token.map(|_| true),
         Err(error) => Some(check("operator", Err(error.message))),
     };
-    // ntfy is reported but not required: without it alerts still reach the log
-    let ok = config
-        && tokens
-        && digitalocean
-        && phoenixnap != Some(false)
-        && latitude != Some(false)
-        && aws != Some(false)
-        && operator != Some(false);
-    let checks = serde_json::json!({
-        "ok": ok,
-        "config": config,
-        "client_tokens": tokens,
-        "digitalocean": digitalocean,
-        "phoenixnap": phoenixnap,
-        "latitude": latitude,
-        "aws": aws,
-        "ntfy": ntfy,
-        "operator": operator,
-    });
+    let report = HealthReport::new(
+        HealthChecks {
+            config,
+            client_tokens: tokens,
+            digitalocean,
+            phoenixnap,
+            latitude,
+            aws,
+            ntfy,
+            operator,
+        },
+        BUILD_VERSION.to_owned(),
+    );
 
-    json_response(if ok { 200 } else { 503 }, &checks).map_err(internal)
+    json_response(if report.ok { 200 } else { 503 }, &report).map_err(internal)
 }

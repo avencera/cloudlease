@@ -43,6 +43,16 @@ impl SpendWindow {
         Ok(Self { since, until })
     }
 
+    /// Creates the window that ends at `until` and starts at `since`, or at `until` when
+    /// `since` is after it
+    #[must_use]
+    pub fn clamped(since: UnixMillis, until: UnixMillis) -> Self {
+        Self {
+            since: since.min(until),
+            until,
+        }
+    }
+
     /// Returns the start
     #[must_use]
     pub const fn since(self) -> UnixMillis {
@@ -274,13 +284,56 @@ pub struct SpendReport {
     pub unanswered: Vec<UnansweredRun>,
 }
 
-/// What asking one run object gave
+impl AsRef<Self> for RunSpend {
+    fn as_ref(&self) -> &Self {
+        self
+    }
+}
+
+impl UnansweredRun {
+    /// Lists an indexed run whose object gave no answer, with why
+    #[must_use]
+    pub fn of(entry: IndexEntry, error: String) -> Self {
+        let run = entry.run;
+        Self {
+            run_id: run.run_id,
+            app: run.app,
+            name: run.name,
+            class: run.class,
+            provider: run.provider,
+            created_at: Timestamp(run.created_at),
+            error,
+        }
+    }
+}
+
+/// What asking one run object gave: its spend for the spend report, or its summary for the
+/// runs report
 #[derive(Clone, Debug)]
-pub enum RunAnswer {
-    /// It reported its spend
-    Answered(RunSpend),
+pub enum RunAnswer<T = RunSpend> {
+    /// It answered
+    Answered(T),
     /// It failed, timed out, or had no run
     Unanswered(String),
+}
+
+/// Returns each run the answers found released that the index does not yet mark released,
+/// with when it was released, so later listings can skip it
+#[must_use]
+pub fn newly_released<T: AsRef<RunSpend>>(
+    answers: &[(IndexEntry, RunAnswer<T>)],
+) -> Vec<(RunId, UnixMillis)> {
+    answers
+        .iter()
+        .filter(|(entry, _)| entry.ended_at.is_none())
+        .filter_map(|(entry, answer)| match answer {
+            RunAnswer::Answered(answered) => answered
+                .as_ref()
+                .ended_at
+                .map(|at| (entry.run.run_id.clone(), at.0)),
+            RunAnswer::Unanswered(_) => None,
+        })
+        .collect()
 }
 
 impl SpendReport {
@@ -313,16 +366,7 @@ impl SpendReport {
                 RunAnswer::Unanswered(error) => {
                     total.unanswered += 1;
                     total.complete = false;
-                    let run = entry.run;
-                    unanswered.push(UnansweredRun {
-                        run_id: run.run_id,
-                        app: run.app,
-                        name: run.name,
-                        class: run.class,
-                        provider: run.provider,
-                        created_at: Timestamp(run.created_at),
-                        error,
-                    });
+                    unanswered.push(UnansweredRun::of(entry, error));
                 }
             }
         }

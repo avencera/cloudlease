@@ -30,6 +30,8 @@ import {
   settle,
 } from "./support";
 
+const VERSION = /^\d+\.\d+\.\d+(\+[0-9a-f]{12}(-dirty)?)?$/;
+
 let fake: FakeDigitalOcean;
 let ntfy: FakeNtfy;
 
@@ -84,6 +86,8 @@ describe("cloudlease machines in miniflare", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
       ok: true,
+      // the package version and the commit build.rs stamped, dirty or not
+      version: expect.stringMatching(VERSION),
       config: true,
       client_tokens: true,
       digitalocean: true,

@@ -16,8 +16,8 @@ that wires them to the `Run` Durable Object.
 
 Every route but health takes `Authorization: Bearer <token>`. A client token belongs to one
 app and sees only that app's runs; a lease token is written into its machine's
-`/etc/cloudlease/lease.json` and works only on that lease. The operator token reads the spend
-report of every app and nothing else.
+`/etc/cloudlease/lease.json` and works only on that lease. The operator token only reads: the
+spend report, classes and runs of every app (see [Inspection](#inspection)).
 
 | Route | Credential | Answer |
 | --- | --- | --- |
@@ -29,7 +29,9 @@ report of every app and nothing else.
 | `POST /v1/leases/{lease_id}/release` | client, or the lease's token | `202` lease, `200` if it had already ended |
 | `POST /v1/leases/{lease_id}/renew` | the lease's token only | `200` with `heartbeat_deadline_at`, `hard_deadline_at` and `idle_hold_until`; `410` once ended |
 | `GET /v1/spend?since=<RFC 3339>` | operator | `200` spend report (see [Spend report](#spend-report)); a client token answers `403` |
-| `GET /v1/health` | none | `200` or `503` with one boolean per setting; `phoenixnap`, `latitude` and `aws` are `null` when the Worker has no settings for that provider and no class needs them, and `operator` when `OPERATOR_TOKEN_SHA256` is unset |
+| `GET /v1/classes` | operator or client | `200` caps and the classes the caller may see (see [Inspection](#inspection)) |
+| `GET /v1/runs?state=active\|all&since=<RFC 3339>` | operator or client | `200` the runs the caller may see, newest first (see [Inspection](#inspection)) |
+| `GET /v1/health` | none | `200` or `503` with the build `version` and one boolean per setting; `phoenixnap`, `latitude` and `aws` are `null` when the Worker has no settings for that provider and no class needs them, and `operator` when `OPERATOR_TOKEN_SHA256` is unset |
 
 Bodies:
 
@@ -499,6 +501,76 @@ is listed in `unanswered` with the error, its provider's `complete` and the repo
 `false`, and nothing of it is in the totals. A report marks the runs it found released in
 the index, so later windows that start after their end skip them.
 
+## Inspection
+
+`GET /v1/classes` and `GET /v1/runs` take the operator token or a client token. The
+operator sees every class and every run; a client token sees only the classes its app may
+use and its app's own runs, and its runs report never asks, or names, another app's run.
+Both answers, and `GET /v1/health`, carry the Worker's build `version`: the package version
+and the commit `build.rs` stamped at compile time, such as `0.1.0+8fb99fd95616`, with
+`-dirty` when tracked files differed from that commit, or the package version alone when
+built outside a git checkout.
+
+`GET /v1/classes` answers the configured caps and each class, by name:
+
+```json
+{
+  "version": "0.1.0+8fb99fd95616",
+  "api_base": "https://machines.example.com",
+  "scope": {"role": "client", "app": "homebased"},
+  "caps": {"hourly_spend_cap_cents": 2000, "run_spend_cap_usd": "25.000000",
+           "max_run_hours": 24, "max_machines_per_run": 64, "heartbeat_ttl_secs": 180},
+  "classes": [
+    {"name": "do-c16", "provider": "digitalocean",
+     "specs": {"region": "nyc3", "size": "c-16", "image": "ubuntu-24-04-x64"},
+     "price_per_hour_usd": "0.500000", "max_hours": 12, "needs_raised_cap": false,
+     "boot_grace_secs": 480, "apps": ["homebased"]}
+  ]
+}
+```
+
+`scope` is `{"role": "operator"}` for the operator token, whose classes list every app that
+may use each. `hourly_spend_cap_cents` is the configured `HOURLY_SPEND_CAP_CENTS` the classes
+were checked against; the gate's override may hold the live cap lower. `specs` follows
+`provider`: `region`, `size` and `image` for DigitalOcean; `server_type`, `locations` and
+`os` for phoenixNAP; `plan`, `sites` and `operating_system` for Latitude.sh; and for AWS the
+requirements (`architectures`, `vcpus` and `memory_gib` as `{min, max}`, `local_storage` as
+`{"mode": "any" | "excluded" | "required", "min_total_gb"?}`, `min_network_gbps`,
+`allow_burstable`, `allow_bare_metal`, `allow_accelerators`, `exclude_types`) with what they
+expand to (`instance_types`, `zones`, the `pools` count), `root_volume_gib` and
+`spot_max_price_usd`. `boot_grace_secs` is cut to the class's `max_hours`, as a lease's is.
+
+`GET /v1/runs` lists `state=active` runs by default: each the run index does not mark
+released, whose run object says it is `open` or `releasing`. `state=all` lists every run that
+may have had a machine since `since`, released or not; `since` defaults to a day ago, may not
+be in the future, and is refused with `state=active`. Any other `state` answers
+`400 invalid_request`. Each run object is asked as the spend report asks it, six at a time
+and each for at most 5 seconds:
+
+```json
+{
+  "version": "0.1.0+8fb99fd95616",
+  "scope": {"role": "operator"},
+  "filter": {"state": "all", "since": "2026-12-06T16:00:00Z"},
+  "as_of": "2026-12-07T16:00:00.123Z",
+  "complete": true,
+  "runs": [
+    {"run_id": "run_…", "app": "homebased", "name": "blob-beam", "class": "aws-96c-nvme",
+     "provider": "aws", "state": "open", "created_at": "…", "ended_at": null,
+     "accrued_usd": "6.420000", "per_hour_usd": "3.210000", "deadline_at": "…",
+     "max_machines": 4, "live_machines": 2, "spend_cap_usd": "25.000000"}
+  ],
+  "unanswered": []
+}
+```
+
+`accrued_usd` is what the run's machines were billed from its creation until `as_of`.
+`live_machines` counts the machines that take one of the run's `max_machines`: pending
+creates and leases whose resources may still exist. A run that fails or does not answer in
+time is listed in `unanswered` whatever its state, and `complete` is `false`. Like the spend
+report, the listing marks the runs it found released in the index, and it misses runs created
+before the index was deployed.
+
 ## Alerts
 
 Alerts go to the ntfy topic in `NTFY_URL`, with `NTFY_TOKEN` as a bearer when set, and to
@@ -535,7 +607,7 @@ alarm for every priority 5 message.
 | `CLIENT_TOKENS` | secret | JSON `{app: sha256 hex of its client token}` |
 | `NTFY_URL` | secret | the alert topic URL |
 | `NTFY_TOKEN` | secret, optional | an ntfy access token |
-| `OPERATOR_TOKEN_SHA256` | secret, optional | the sha256 hex of the operator token, the bearer of `GET /v1/spend`; without it the route refuses every caller |
+| `OPERATOR_TOKEN_SHA256` | secret, optional | the sha256 hex of the operator token, the read-only bearer of `GET /v1/spend`, `GET /v1/classes` and `GET /v1/runs`; without it the spend report refuses every caller and the other two answer client tokens only |
 | `CLOUDLEASE_TAG_PREFIX` | var | the tag prefix; no other cloudlease app may share it |
 | `HOURLY_SPEND_CAP_CENTS` | var | the hourly cap, default 100 |
 | `MACHINES_CONFIG` | var, JSON | `api_base`, `max_run_hours`, `max_machines_per_run`, `run_spend_cap_usd`, `heartbeat_ttl_secs` (default 180, at least 60), `boot_grace_secs` (the boot grace of DigitalOcean classes, default 480, at least the heartbeat window), `aws_launch` (by region, see AWS), `class_vars`, `classes` and the classes each app may use |
