@@ -470,9 +470,11 @@ create failed to. A create the index does not take answers `500` and is retried 
 client. **Runs created before the index was deployed (2026-12-02) are not in it**; their
 spend is missing until they end, at most `max_run_hours` plus cleanup later.
 
-The route asks each indexed run that was not yet released at `since`, six at a time and
-each for at most 5 seconds, all within 20 seconds; a run not asked by then is listed as
-unanswered, so a partial report still arrives before a 30 second client timeout. A run's spend within the window is the increments of each
+The route asks each indexed run that was not yet released at `since`, newest first, six at a
+time and each for at most 5 seconds, all within 20 seconds (plus at most 5 seconds to mark
+newly released runs in the index); a run not asked by then is listed as unanswered, so a
+partial report still arrives before a 30 second client timeout. A run's spend within the
+window is the increments of each
 machine's billing that started in it: a phoenixNAP server's hour that started before `since`
 is not counted, and a window that starts before the run's create gives the run's whole
 spend. The answer:
@@ -550,8 +552,8 @@ expand to (`instance_types`, `zones`, the `pools` count), `root_volume_gib` and
 released, whose run object says it is `open` or `releasing`. `state=all` lists every run that
 may have had a machine since `since`, released or not; `since` defaults to a day ago, may not
 be in the future, and is refused with `state=active`. Any other `state` answers
-`400 invalid_request`. Each run object is asked as the spend report asks it, six at a time,
-each for at most 5 seconds and all within 20 seconds:
+`400 invalid_request`. Each run object is asked as the spend report asks it, newest first,
+six at a time, each for at most 5 seconds and all within 20 seconds:
 
 ```json
 {
@@ -571,9 +573,10 @@ each for at most 5 seconds and all within 20 seconds:
 ```
 
 Every run object counts `accrued_usd` up to the report's `as_of`, so no charge after it is
-in the report. `state` and `ended_at` are what the run object holds when it answers, a moment
-after `as_of`: a run released while the report is made may show `released` with an
-`ended_at` just past `as_of`, and so drop out of the active list. A run whose answer shows it
+in the report. `state` checks the run's deadline against `as_of` on the record the run object
+holds when it answers, a moment after `as_of`: an explicit release made meanwhile shows
+`released` with an `ended_at` just past `as_of` and drops out of the active list, while a run
+whose deadline passes right after `as_of` still shows `open`. A run whose answer shows it
 ended before `since` is left out, even while the index has yet to mark it released.
 `accrued_usd` is what the run's machines were billed from its creation until `as_of`.
 `live_machines` counts the machines that take one of the run's `max_machines`: pending

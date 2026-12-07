@@ -24,11 +24,11 @@ use crate::{
     app::index::{Ended, end_runs},
 };
 
-/// Asks each listed run object at `path`, with `body` when it is set, and pairs each entry
-/// with its answer
+/// Asks each listed run object at `path`, newest first, with `body` when it is set, and pairs
+/// each entry with its answer
 pub async fn ask_runs<B, T>(
     env: &Env,
-    entries: Vec<IndexEntry>,
+    mut entries: Vec<IndexEntry>,
     path: &str,
     body: Option<&B>,
 ) -> Vec<(IndexEntry, RunAnswer<T>)>
@@ -36,6 +36,14 @@ where
     B: Serialize,
     T: DeserializeOwned,
 {
+    // ask newest runs first so active runs are not starved behind older slow ones when the
+    // fanout budget runs out
+    entries.sort_by(|a, b| {
+        b.run
+            .created_at
+            .cmp(&a.run.created_at)
+            .then_with(|| b.run.run_id.as_str().cmp(a.run.run_id.as_str()))
+    });
     let started = runtime::now();
     stream::iter(entries)
         .map(|entry| async move {
@@ -99,9 +107,20 @@ pub async fn mark_released<T: AsRef<RunSpend>>(
     let ended = Ended {
         runs: newly_released(answers),
     };
-    if !ended.runs.is_empty()
-        && let Err(error) = end_runs(env, &ended).await
-    {
-        worker::console_warn!("{report}: the index did not take the released runs: {error}");
+    if !ended.runs.is_empty() {
+        match within(RUN_ANSWER_TIMEOUT, end_runs(env, &ended)).await {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                worker::console_warn!(
+                    "{report}: the index did not take the released runs: {error}"
+                );
+            }
+            None => {
+                worker::console_warn!(
+                    "{report}: marking released runs in the index timed out after {}s",
+                    RUN_ANSWER_TIMEOUT.as_secs()
+                );
+            }
+        }
     }
 }
