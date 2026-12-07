@@ -192,11 +192,28 @@ bills; the config is refused otherwise. The requirements are:
   instance store of at least that many GB in all; HDD instance store never matches
 - `min_network_gbps`: the least baseline bandwidth of the default network card, which is
   all one network interface can use, optional
+- `allow_burstable`: `false` unless set, so burstable (T) types are left out. When set, the
+  T3, T3a and T4g types that meet the other requirements match, the families whose Linux
+  surplus credit rate the Worker knows ($0.05 per vCPU-hour for T3 and T3a, $0.04 for T4g)
+  and that `infra/aws-machines` grants; T2, T8i, T9g and any other T family never match.
+  Unlimited mode, the default for those families, bills a T type that runs above its
+  baseline after its earned credits run out, so the class's `price_per_hour_usd` must also
+  cover the most any matched type bills in surplus credits with every vCPU busy. AWS does
+  not bill those credits as they accrue: it charges them when the instance stops or ends or
+  leaves unlimited mode, or at the end of an hour once the surplus passes what the type can
+  earn in 24 hours (about six hours of full use on a new `t3.medium`), so one charge can
+  hold several hours of them; the run's spend still counts every hour. The launch template
+  sets no credit mode, so a T instance takes the account's default for its family in the
+  region. If that was changed to `standard`, a new T3, T3a or T4g starts with no credits
+  and runs at its baseline (20% of each vCPU on a `t3.medium`), which can miss the
+  heartbeat deadline on a busy boot; check with `aws ec2 get-default-credit-specification
+  --region us-east-1 --instance-family t3` (and `t3a`, `t4g`) before rolling out a
+  burstable class
 - `allow_bare_metal` and `allow_accelerators`: `false` unless set, so metal types and types
   with GPUs, FPGAs, Inferentia or Trainium are left out
 - `exclude_types`: patterns such as `c5*` or `*.metal*` (`*` is any run of characters)
 
-Burstable (T) and previous-generation types never match. The Worker expands the
+Previous-generation types never match. The Worker expands the
 requirements at config load against the committed catalog of its region,
 `crates/cloudlease-machines/catalog/aws-<region>.tsv`: every current-generation type with
 Spot that meets them, in every zone of the region's `aws_launch` entry that offers it, is
@@ -239,7 +256,11 @@ x86_64 only, named with `-x86`, for jobs that run x86 binaries.
 `MACHINES_CLASSES_AWS_X86_NVME` also holds `aws-96c-nvme-100g-x86`, 96 vCPUs with at least
 30,000 GB of NVMe and 100 Gbps, which is `i3en.24xlarge` (`i7ie` is left out for its price)
 at a Spot max of $3.20. Each of the other classes meets 41 to 285 pools in us-east-1f, 1b
-and 1d; `cargo test -p cloudlease-machines --test wrangler_config -- --nocapture` prints
+and 1d. `MACHINES_CLASSES_AWS` also holds `aws-2c` for tiny and idle jobs: 2 vCPUs with 4
+to 8 GiB, which allows the burstable `t3`, `t3a` and `t4g` types beside the c and m
+larges and others such as `im4gn.large` (193 pools), at a Spot max of $0.06. Its $0.18 price counts both vCPUs at the surplus
+credit rate as well, so the Worker's spend overstates an idle machine's bill several times
+over. `cargo test -p cloudlease-machines --test wrangler_config -- --nocapture` prints
 each class's pools. Check the max prices with `aws ec2 describe-spot-price-history` before
 a run.
 

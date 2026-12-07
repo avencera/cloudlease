@@ -55,10 +55,11 @@ variable "allowed_instance_type_patterns" {
   description = "EC2 instance-type patterns the machines Worker may launch, directly or through a fleet's RunInstances, less denied_instance_type_patterns"
   type        = set(string)
   # every family of the account's Standard Spot quota that a class can match: D and H hold
-  # only HDD instance store and T only burstable types, which no class launches (and t* would
-  # cover Trainium). The quota, each class's max price and the Worker's spend caps bound the
-  # cost rather than a list of types
-  default = ["a*.*", "c*.*", "i*.*", "m*.*", "r*.*", "z*.*"]
+  # only HDD instance store, and of the burstable T families only t3, t3a and t4g, whose
+  # surplus credit rates the Worker prices in (t*.* would also cover Trainium). The quota,
+  # each class's max price and the Worker's spend caps bound the cost rather than a list of
+  # types
+  default = ["a*.*", "c*.*", "i*.*", "m*.*", "r*.*", "z*.*", "t3.*", "t3a.*", "t4g.*"]
 
   validation {
     condition = (
