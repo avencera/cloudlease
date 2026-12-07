@@ -9,7 +9,7 @@ ami_ids = { x86_64 = "ami-0123456789abcdef0", arm64 = "ami-0123456789abcdef1" }
 
 # the Standard Spot quota families a class can match, less Inferentia and Mac hosts; X has
 # no Spot quota in the account, so it is left out here and in aws_launch's exclude_types
-allowed_instance_type_patterns   = ["a*.*", "c*.*", "i*.*", "m*.*", "r*.*", "z*.*"]
+allowed_instance_type_patterns   = ["a*.*", "c*.*", "i*.*", "m*.*", "r*.*", "z*.*", "t3.*", "t3a.*", "t4g.*"]
 denied_instance_type_patterns    = ["inf*.*", "mac*.*"]
 max_root_volume_gib              = 1500
 max_root_volume_iops             = 16000

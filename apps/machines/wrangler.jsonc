@@ -64,8 +64,8 @@
       // region's exclude_types. An AWS class also needs AWS_ACCESS_KEY_ID,
       // AWS_SECRET_ACCESS_KEY and its region in AWS_REGIONS. A class is offered only the
       // zones here that crates/cloudlease-machines/catalog lists for each type, and every type
-      // it matches must fit the applied stack's launch policy: a, c, i, m, r and z types but
-      // not inf or mac, roots up to 1,500 GiB, 16,000 IOPS and 1,000 MiB/s
+      // it matches must fit the applied stack's launch policy: a, c, i, m, r, z, t3, t3a and
+      // t4g types but not inf or mac, roots up to 1,500 GiB, 16,000 IOPS and 1,000 MiB/s
       "aws_launch": {
         "us-east-1": {
           "zones": [
@@ -153,6 +153,7 @@
             "pnap-s2-large",
             "pnap-s2-small",
             "lat-m4-medium",
+            "aws-2c",
             "aws-4c",
             "aws-8c",
             "aws-16c",
@@ -199,6 +200,25 @@
       // wrangler_config -- --nocapture` prints each class's pool count; aws-192c takes 128 to
       // 192 vCPUs and aws-64c-nvme 48 to 64, as few types have exactly 192 or 64 with that
       // much instance store
+      // tiny and idle jobs: 2 vCPUs with 4 to 8 GiB, burstable t3, t3a and t4g types beside
+      // the c and m larges and others such as im4gn.large (other T families never match).
+      // The max price was at or above the Spot price of 177 of its 193 pools on 2026-12-06
+      // (median $0.038, t3a.medium from $0.013). The price counts both vCPUs at the $0.05
+      // surplus credit rate as well, so it is far above what an idle machine bills
+      "aws-2c": {
+        "provider": "aws",
+        "region": "us-east-1",
+        "requirements": {
+          "architectures": ["x86_64", "arm64"],
+          "vcpus": { "min": 2, "max": 2 },
+          "memory_gib": { "min": 4, "max": 8 },
+          "allow_burstable": true
+        },
+        "root_volume_gib": 50,
+        "spot_max_price_usd": "0.06",
+        "price_per_hour_usd": "0.18",
+        "max_hours": 12
+      },
       "aws-4c": {
         "provider": "aws",
         "region": "us-east-1",
