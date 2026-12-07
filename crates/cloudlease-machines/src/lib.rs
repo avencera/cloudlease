@@ -16,6 +16,7 @@
 //! - [`boot`]: validating the client's boot data and rendering the droplet's user data
 //! - [`run`]: run and machine records, admission, release reasons and the wire views
 //! - [`spend`]: accrued spend across runs, for the operator's spend report
+//! - [`inspect`]: the classes and runs reports, scoped to the caller
 //! - [`wire`]: request and response bodies of the HTTP contract and its error codes
 //! - [`time`]: RFC 3339 times on the wire
 
@@ -24,6 +25,7 @@ pub mod boot;
 pub mod catalog;
 pub mod config;
 pub mod ids;
+pub mod inspect;
 pub mod money;
 pub mod object;
 pub mod provider;

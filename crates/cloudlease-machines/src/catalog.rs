@@ -22,6 +22,7 @@ use cloudlease_provider::aws::{
     Architecture, AvailabilityZone, AwsRegion, InstanceType, LaunchImage, MAX_LAUNCH_POOLS,
     SpotPool,
 };
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{money::MicroUsd, provider::AwsZone};
@@ -29,7 +30,7 @@ use crate::{money::MicroUsd, provider::AwsZone};
 const US_EAST_1: &str = include_str!("../catalog/aws-us-east-1.tsv");
 
 /// An inclusive range of whole units with an optional top, such as vCPUs
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct Range {
     min: u32,
     max: Option<u32>,
@@ -62,9 +63,23 @@ impl Range {
     }
 }
 
+impl<'de> Deserialize<'de> for Range {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            min: u32,
+            max: Option<u32>,
+        }
+
+        let raw = Raw::deserialize(deserializer)?;
+        Self::new(raw.min, raw.max).map_err(serde::de::Error::custom)
+    }
+}
+
 /// The instance store a class needs; disks must be SSD wherever a class allows them, since
 /// the boot helper stripes them into build scratch
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
 pub enum LocalStorage {
     /// Only types without instance store
     Excluded,
@@ -220,6 +235,54 @@ impl Requirements {
     #[must_use]
     pub const fn architectures(&self) -> &BTreeSet<Architecture> {
         &self.architectures
+    }
+
+    /// Returns the vCPUs
+    #[must_use]
+    pub const fn vcpus(&self) -> Range {
+        self.vcpus
+    }
+
+    /// Returns the memory, in GiB
+    #[must_use]
+    pub const fn memory_gib(&self) -> Range {
+        self.memory_gib
+    }
+
+    /// Returns the instance store
+    #[must_use]
+    pub const fn local_storage(&self) -> LocalStorage {
+        self.local_storage
+    }
+
+    /// Returns the least baseline network bandwidth, in Gbps
+    #[must_use]
+    pub const fn min_network_gbps(&self) -> Option<NonZeroU32> {
+        self.min_network_gbps
+    }
+
+    /// Reports whether burstable (T) types of a family with a known surplus credit rate match
+    #[must_use]
+    pub const fn burstable(&self) -> bool {
+        self.burstable
+    }
+
+    /// Reports whether bare metal types match
+    #[must_use]
+    pub const fn bare_metal(&self) -> bool {
+        self.bare_metal
+    }
+
+    /// Reports whether types with accelerators match
+    #[must_use]
+    pub const fn accelerators(&self) -> bool {
+        self.accelerators
+    }
+
+    /// Returns the types that never match: the class's own patterns, then its region's
+    #[must_use]
+    pub fn excluded(&self) -> &[TypePattern] {
+        &self.excluded
     }
 
     fn matches(&self, offered: &CatalogType) -> bool {

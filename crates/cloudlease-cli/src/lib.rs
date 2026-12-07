@@ -1,12 +1,13 @@
 //! The `cloudlease` command line as a library
 //!
-//! It has two families of subcommands behind one binary:
+//! It has three families of subcommands behind one binary:
 //!
-//! - the queue operator commands (`cleanup`, `queue`, `worker`, `unit`, `pool` and `profile`),
-//!   which talk to the queue service through a configured profile and exit with an
-//!   [`ExitClass`]. The binary keeps transport and command policy in this crate. Requests use
-//!   the typed core protocol. Result export also reads the raw response bytes so it can write
-//!   each retained JSON value without changing its digest
+//! - `status` and `machines`, which diagnose the CLI, its config and both Workers, and read
+//!   the machines Worker's classes, runs and spend
+//! - the queue operator commands (`cleanup`, `queue`, `worker` and `unit`), which talk to the
+//!   queue Worker and exit with an [`ExitClass`]. The binary keeps transport and command policy
+//!   in this crate. Requests use the typed core protocol. Result export also reads the raw
+//!   response bytes so it can write each retained JSON value without changing its digest
 //! - the operations commands (`stage`, `pull`, `scratch` and `deploy`) in [`ops`], which stage
 //!   and pull runs, mount machine scratch and deploy the machines Worker, and exit 0 or 1 as
 //!   the scripts they replaced did
@@ -15,6 +16,7 @@
 
 pub mod deploy;
 pub mod env;
+pub mod machines;
 pub mod ops;
 pub mod output;
 pub mod pull;
@@ -23,8 +25,21 @@ pub mod scratch;
 pub mod stage;
 pub mod types;
 
+mod build_info;
+mod config;
+mod http;
 mod provider_cleanup;
+mod report;
 mod settings;
+mod status;
+
+pub use build_info::VERSION;
+use config::{
+    Absent, ConfigRequest, Endpoint, Platform, QueueAccess, Token, WorkerConfig,
+    ensure_owner_only_file, token_shape_error,
+};
+use machines::{MachinesCommand, MachinesOutput};
+use report::write_report;
 
 use ops::OpsCommand;
 
@@ -37,10 +52,8 @@ use settings::EnvSetting;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
-    fmt,
     fs::{self, OpenOptions},
     io::{self, Write},
-    net::IpAddr,
     path::{Path, PathBuf},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -48,14 +61,14 @@ use std::{
 
 use clap::{Args as ClapArgs, CommandFactory as _, Parser, Subcommand, error::ErrorKind};
 use cloudlease_queue::{
-    CancelQueueRequest, MAX_WORKER_LOG_LINES, ManagedPoolId, MaximumActiveLeases, MutationId,
-    QueueClaimControlRequest, QueueClaimMode, QueueControlsRequest, QueueDefinition, QueueRequest,
-    SetMaxActiveLeasesRequest, SetQueueClaimModeRequest, UnitInspectionRequest, UnitResultsRequest,
-    UnitSummariesRequest, WorkAction, WorkErrorCode, WorkPayloadDigest, WorkProtocolRequest,
-    WorkProtocolResponse, WorkProtocolVersion, WorkQueueId, WorkResult, WorkUnitId, WorkUnitSpec,
-    WorkUnitState, WorkerId, WorkerLogsRequest, WorkerProfileId, WorkerSummariesRequest,
+    CancelQueueRequest, MAX_WORKER_LOG_LINES, ManagedPoolId, ManagedProvider, MaximumActiveLeases,
+    MutationId, QueueClaimControlRequest, QueueClaimMode, QueueControlsRequest, QueueDefinition,
+    QueueRequest, SetMaxActiveLeasesRequest, SetQueueClaimModeRequest, UnitInspectionRequest,
+    UnitResultsRequest, UnitSummariesRequest, WorkAction, WorkErrorCode, WorkPayloadDigest,
+    WorkProtocolRequest, WorkProtocolResponse, WorkProtocolVersion, WorkQueueId, WorkResult,
+    WorkUnitId, WorkUnitSpec, WorkUnitState, WorkerId, WorkerLogsRequest, WorkerProfileId,
+    WorkerProfilePage, WorkerSummariesRequest,
 };
-use directories::ProjectDirs;
 use reqwest::blocking::{Client, RequestBuilder};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
@@ -66,9 +79,8 @@ use url::Url;
 use uuid::Uuid;
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 
-const DEFAULT_PROFILE: &str = "default";
 const DEFAULT_PAGE_LIMIT: u16 = 256;
 const DEFAULT_EVENT_LIMIT: u16 = 256;
 const DEFAULT_LOG_LIMIT: u16 = MAX_WORKER_LOG_LINES;
@@ -76,8 +88,6 @@ const FOLLOW_POLL_DELAY: Duration = Duration::from_secs(2);
 const MAX_ATTEMPTS: usize = 3;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const RETRY_DELAY: Duration = Duration::from_millis(50);
-const MAX_TOKEN_BYTES: usize = 256;
-const MIN_TOKEN_BYTES: usize = 32;
 const MAX_OPERATION_COUNT: u64 = u32::MAX as u64;
 const MAX_QUEUE_CREATION_DOCUMENT_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -114,20 +124,47 @@ impl ExitClass {
     }
 }
 
+const AFTER_HELP: &str = "\
+Start here:
+  cloudlease status            diagnose this binary, its config and both Workers (exits 0)
+
+Temporary cloud machines (the machines Worker, apps/machines):
+  cloudlease machines classes  classes a token may rent, with prices, caps and specs
+  cloudlease machines runs     active runs, or every run since a time with --all
+  cloudlease machines spend    accrued spend per provider and run (operator token)
+  Rent machines with `homebased pool`; cloudlease only shows what the Worker holds.
+
+Leased-work queues (the queue Worker, apps/queue):
+  cloudlease queue ...         queues, results, controls, and Vast.ai/Modal managed
+                               pools (`queue pools`) and worker profiles (`queue profiles`)
+  cloudlease worker ...        workers of a queue and their logs
+  cloudlease unit inspect      one unit and its events
+  cloudlease cleanup           finish a queue, stop its provider instances, keep results
+
+Operations (exit 1 on any failure; refuse --config, --context and --json):
+  cloudlease stage | pull | scratch | deploy
+
+Config: --config, CLOUDLEASE_CONFIG, else the first existing of
+~/.config/cloudlease/config.toml (on macOS, ~/Library/Application Support/cloudlease
+first), with [queue], [machines] and [contexts.<name>.queue|machines] tables.
+`cloudlease status` shows which file and context apply.";
+
 /// Top-level cloudlease CLI options.
 #[derive(Clone, Debug, Parser)]
 #[command(
     name = "cloudlease",
-    version,
-    about = "Operate cloudlease queues, stage and pull runs, and deploy the machines Worker"
+    version = VERSION,
+    about = "Inspect the cloudlease machines and queue Workers, operate queues, stage and pull \
+             runs, and deploy the machines Worker",
+    after_help = AFTER_HELP
 )]
 pub struct CliArgs {
-    /// TOML configuration file
+    /// TOML configuration file [env: CLOUDLEASE_CONFIG, or CLOUDECK_CONFIG]
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
-    /// Named configuration profile [env: CLOUDLEASE_PROFILE, or CLOUDECK_PROFILE]
+    /// Named configuration context, a [contexts.<NAME>] table [env: CLOUDLEASE_CONTEXT]
     #[arg(long, global = true, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub context: Option<String>,
     /// Emit machine-readable JSON
     #[arg(long, global = true)]
     pub json: bool,
@@ -139,9 +176,18 @@ pub struct CliArgs {
 /// Top-level command groups.
 #[derive(Clone, Debug, Subcommand)]
 pub enum Command {
+    /// Diagnose this binary, its config and both Workers; exits 0 once diagnosed
+    Status,
+    /// Inspect the machines Worker: machine classes, runs and spend (rent with `homebased
+    /// pool`)
+    Machines {
+        /// The machines view
+        #[command(subcommand)]
+        command: MachinesCommand,
+    },
     /// Wait for a queue, stop exact provider instances, and retain successful results
     Cleanup(CleanupArgs),
-    /// Inspect and change queue controls
+    /// Inspect and change queues, their managed pools and worker profiles
     Queue {
         /// The queue operation
         #[command(subcommand)]
@@ -158,18 +204,6 @@ pub enum Command {
         /// The unit operation
         #[command(subcommand)]
         command: UnitCommand,
-    },
-    /// Inspect and drain cloudlease-managed worker pools
-    Pool {
-        /// The pool operation
-        #[command(subcommand)]
-        command: PoolCommand,
-    },
-    /// Inspect immutable managed worker profiles
-    Profile {
-        /// The profile operation
-        #[command(subcommand)]
-        command: ProfileCommand,
     },
     /// Stage, pull, mount scratch or deploy, with their own exit codes
     #[command(flatten)]
@@ -204,6 +238,18 @@ pub enum QueueCommand {
     Resume(MutationArgs),
     /// Cancel pending work and drain active leases
     Cancel(CancelArgs),
+    /// Inspect and drain Vast.ai and Modal managed worker pools of a queue
+    Pools {
+        /// The pool operation
+        #[command(subcommand)]
+        command: PoolCommand,
+    },
+    /// Inspect the immutable worker profiles managed pools launch (not machine classes)
+    Profiles {
+        /// The profile operation
+        #[command(subcommand)]
+        command: ProfileCommand,
+    },
 }
 
 /// Arguments for one typed external-worker queue creation
@@ -269,7 +315,7 @@ pub enum PoolCommand {
 #[derive(Clone, Debug, Subcommand)]
 pub enum ProfileCommand {
     /// List immutable worker profiles
-    List,
+    List(ProfileListArgs),
     /// Show one exact worker profile
     Show(ProfileSelector),
 }
@@ -291,6 +337,14 @@ pub struct PoolCancelArgs {
     /// Required confirmation for worker teardown
     #[arg(long)]
     pub yes: bool,
+}
+
+/// Arguments for listing worker profiles.
+#[derive(Clone, Debug, ClapArgs)]
+pub struct ProfileListArgs {
+    /// Start after this profile id, the `next_after_profile_id` of the previous page
+    #[arg(long, value_name = "PROFILE_ID")]
+    pub after: Option<String>,
 }
 
 /// One immutable worker profile identity.
@@ -431,27 +485,6 @@ pub struct UnitInspectArgs {
     pub event_limit: u16,
 }
 
-/// A resolved local profile with a validated endpoint and credential.
-#[derive(Clone)]
-pub struct Profile {
-    /// Selected profile name
-    pub name: String,
-    /// API endpoint without a trailing slash
-    pub api_base_url: Url,
-    token: String,
-}
-
-impl fmt::Debug for Profile {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Profile")
-            .field("name", &self.name)
-            .field("api_base_url", &self.api_base_url)
-            .field("token", &"<redacted>")
-            .finish()
-    }
-}
-
 /// A local configuration error or a remote operation failure.
 #[derive(Debug, Error)]
 pub enum CliError {
@@ -500,6 +533,33 @@ pub enum CliError {
 }
 
 impl CliError {
+    // rewrites the reader-visible detail, keeping the class
+    fn map_message(self, map: impl FnOnce(&str) -> String) -> Self {
+        match self {
+            Self::Usage { message } => Self::Usage {
+                message: map(&message),
+            },
+            Self::Authentication { message } => Self::Authentication {
+                message: map(&message),
+            },
+            Self::NotFound { message } => Self::NotFound {
+                message: map(&message),
+            },
+            Self::Conflict { message } => Self::Conflict {
+                message: map(&message),
+            },
+            Self::Unavailable { message } => Self::Unavailable {
+                message: map(&message),
+            },
+            Self::Verification { message } => Self::Verification {
+                message: map(&message),
+            },
+            Self::Internal { message } => Self::Internal {
+                message: map(&message),
+            },
+        }
+    }
+
     fn usage(message: impl Into<String>) -> Self {
         Self::Usage {
             message: message.into(),
@@ -534,14 +594,14 @@ impl CliError {
 pub fn run(args: CliArgs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> ExitClass {
     let CliArgs {
         config,
-        profile,
+        context,
         json: json_output,
         command,
     } = args;
     if let Command::Ops(command) = command {
         let operator_flag = [
             (config.is_some(), "--config"),
-            (profile.is_some(), "--profile"),
+            (context.is_some(), "--context"),
             (json_output, "--json"),
         ]
         .into_iter()
@@ -551,44 +611,167 @@ pub fn run(args: CliArgs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> Exi
     if let Command::Cleanup(cleanup) = &command {
         return run_cleanup_command(cleanup, stdout, stderr, json_output);
     }
-    let create_uses_admin_profile = matches!(
-        &command,
-        Command::Queue {
-            command: QueueCommand::Create(CreateQueueArgs { label: None, .. })
+    let lookup = |name: &str| std::env::var_os(name);
+    let request = ConfigRequest {
+        flag_path: config.as_deref(),
+        flag_context: context.as_deref(),
+        lookup: &lookup,
+        platform: Platform::CURRENT,
+    };
+    match command {
+        Command::Status => run_status(request, stdout, stderr, json_output),
+        Command::Machines { command } => {
+            run_machines(&command, request, stdout, stderr, json_output)
         }
-    );
-    let profile = match load_profile(
-        config.as_deref(),
-        profile.as_deref(),
-        create_uses_admin_profile,
-    ) {
-        Ok(profile) => profile,
+        command => run_queue_family(&command, request, stdout, stderr, json_output),
+    }
+}
+
+fn fail(
+    stderr: &mut dyn Write,
+    json_output: bool,
+    error: &CliError,
+    token: Option<&str>,
+) -> ExitClass {
+    write_error(stderr, json_output, error, token);
+    error.exit_class()
+}
+
+fn run_status(
+    request: ConfigRequest<'_>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    json_output: bool,
+) -> ExitClass {
+    let cwd = std::env::current_dir().ok();
+    let (report, secrets) = status::diagnose(config::load(request), request.lookup, cwd.as_deref());
+    let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    match write_report(stdout, json_output, &report, &secrets) {
+        Ok(()) => ExitClass::Success,
+        Err(error) => fail(
+            stderr,
+            json_output,
+            &CliError::internal(format!("cannot write status: {error}")),
+            None,
+        ),
+    }
+}
+
+fn run_machines(
+    command: &MachinesCommand,
+    request: ConfigRequest<'_>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    json_output: bool,
+) -> ExitClass {
+    let access = match config::load(request)
+        .map_err(|failure| CliError::usage(failure.error))
+        .and_then(|config| machines::require(config.machines(request.lookup)))
+    {
+        Ok(access) => access,
+        Err(error) => return fail(stderr, json_output, &error, None),
+    };
+    let secrets: Vec<&str> = access.tokens.all().into_iter().map(Token::expose).collect();
+    let outcome = machines::now().and_then(|now| machines::run(command, &access, now));
+    let written = match outcome {
+        Ok(MachinesOutput::Classes(output)) => write_report(stdout, json_output, &output, &secrets),
+        Ok(MachinesOutput::Runs(output)) => write_report(stdout, json_output, &output, &secrets),
+        Ok(MachinesOutput::Spend(output)) => write_report(stdout, json_output, &output, &secrets),
         Err(error) => {
-            write_error(stderr, json_output, &error, None);
-            return error.exit_class();
+            let error = error.map_message(|message| sanitize_all(message, &secrets));
+            return fail(stderr, json_output, &error, None);
         }
     };
-    let client = match ApiClient::new(profile) {
+    match written {
+        Ok(()) => ExitClass::Success,
+        Err(error) => fail(
+            stderr,
+            json_output,
+            &CliError::internal(error.to_string()),
+            None,
+        ),
+    }
+}
+
+fn sanitize_all(message: &str, secrets: &[&str]) -> String {
+    secrets.iter().fold(message.to_owned(), |message, secret| {
+        sanitize_text(&message, secret)
+    })
+}
+
+/// The token a queue Worker command sends
+fn queue_token<'a>(command: &Command, access: &'a QueueAccess) -> Result<&'a Token, CliError> {
+    let missing = |role: &str, variable: &str, absent: &Absent| match absent {
+        Absent::Unset => CliError::usage(format!(
+            "this command needs the queue {role} token: set {variable} or {role}_token_file \
+             under [queue] (`cloudlease status` shows the config file and context in use)"
+        )),
+        Absent::Broken(error) => CliError::usage(error.clone()),
+    };
+    match command {
+        Command::Queue {
+            command: QueueCommand::Create(_),
+        } => access
+            .tokens
+            .admin()
+            .map_err(|absent| missing("admin", EnvSetting::QueueAdminToken.name(), absent)),
+        // the gateway lets either role read worker profiles and a pool's status
+        Command::Queue {
+            command:
+                QueueCommand::Profiles { .. }
+                | QueueCommand::Pools {
+                    command: PoolCommand::Status(_),
+                },
+        } => Ok(access.tokens.reader()),
+        _ => access
+            .tokens
+            .operator()
+            .map_err(|absent| missing("operator", EnvSetting::QueueOperatorToken.name(), absent)),
+    }
+}
+
+fn run_queue_family(
+    command: &Command,
+    request: ConfigRequest<'_>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    json_output: bool,
+) -> ExitClass {
+    let access = match config::load(request)
+        .map_err(|failure| CliError::usage(failure.error))
+        .and_then(|config| match config.queue(request.lookup) {
+            WorkerConfig::Ready(access) => Ok(access),
+            WorkerConfig::Unconfigured { reason, .. } => Err(CliError::usage(reason)),
+            WorkerConfig::Invalid { error, .. } => Err(CliError::usage(error)),
+        }) {
+        Ok(access) => access,
+        Err(error) => return fail(stderr, json_output, &error, None),
+    };
+    let client = match queue_token(command, &access)
+        .and_then(|token| ApiClient::new(access.endpoint.clone(), token))
+    {
         Ok(client) => client,
-        Err(error) => {
-            write_error(stderr, json_output, &error, None);
-            return error.exit_class();
-        }
+        Err(error) => return fail(stderr, json_output, &error, None),
     };
     if let Command::Worker {
         command: WorkerCommand::Logs(logs),
-    } = &command
+    } = command
         && logs.follow
     {
         return follow_worker_logs(&client, logs, stdout, stderr, json_output);
     }
-    match dispatch(&client, &command) {
+    match dispatch(&client, &access, command) {
         Ok(outcome) => {
             let verification_failed = outcome.verification_failed;
-            if let Err(error) = write_output(stdout, json_output, &outcome.value, &client.token) {
+            let written = match (&outcome.text, json_output) {
+                (Some(text), false) => {
+                    stdout.write_all(sanitize_text(text, &client.token).as_bytes())
+                }
+                _ => write_output(stdout, json_output, &outcome.value, &client.token),
+            };
+            if let Err(error) = written {
                 let error = CliError::internal(error.to_string());
-                write_error(stderr, json_output, &error, Some(&client.token));
-                return error.exit_class();
+                return fail(stderr, json_output, &error, Some(&client.token));
             }
             if verification_failed {
                 ExitClass::Verification
@@ -596,10 +779,7 @@ pub fn run(args: CliArgs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> Exi
                 ExitClass::Success
             }
         }
-        Err(error) => {
-            write_error(stderr, json_output, &error, Some(&client.token));
-            error.exit_class()
-        }
+        Err(error) => fail(stderr, json_output, &error, Some(&client.token)),
     }
 }
 
@@ -643,7 +823,7 @@ fn run_cleanup_command(
                 }
                 CleanupError::MissingOperatorCredential => CliError::usage(format!(
                     "set {} for cleanup",
-                    EnvSetting::OperatorToken.name()
+                    EnvSetting::QueueOperatorToken.name()
                 )),
                 CleanupError::MissingProviderCredential => {
                     CliError::usage("set VAST_API_KEY for cleanup")
@@ -721,23 +901,34 @@ fn names_ops_command(arguments: &[OsString]) -> bool {
 struct Outcome {
     value: Value,
     verification_failed: bool,
+    // replaces the generic text rendering when set
+    text: Option<String>,
 }
 
-fn dispatch(client: &ApiClient, command: &Command) -> Result<Outcome, CliError> {
+fn dispatch(
+    client: &ApiClient,
+    access: &QueueAccess,
+    command: &Command,
+) -> Result<Outcome, CliError> {
     match command {
-        Command::Cleanup(_) => Err(CliError::internal("cleanup command was not dispatched")),
-        Command::Ops(_) => Err(CliError::internal("operations command was not dispatched")),
-        Command::Queue { command } => dispatch_queue(client, command),
+        Command::Status | Command::Machines { .. } | Command::Cleanup(_) | Command::Ops(_) => {
+            Err(CliError::internal("command is not a queue Worker command"))
+        }
+        Command::Queue { command } => dispatch_queue(client, access, command),
         Command::Worker { command } => dispatch_worker(client, command),
         Command::Unit { command } => dispatch_unit(client, command),
-        Command::Pool { command } => dispatch_pool(client, command),
-        Command::Profile { command } => dispatch_profile(client, command),
     }
 }
 
-fn dispatch_queue(client: &ApiClient, command: &QueueCommand) -> Result<Outcome, CliError> {
+fn dispatch_queue(
+    client: &ApiClient,
+    access: &QueueAccess,
+    command: &QueueCommand,
+) -> Result<Outcome, CliError> {
     match command {
-        QueueCommand::Create(args) => queue_create(client, args),
+        QueueCommand::Create(args) => queue_create(client, access, args),
+        QueueCommand::Pools { command } => dispatch_pool(client, command),
+        QueueCommand::Profiles { command } => dispatch_profile(client, command),
         QueueCommand::Status(selector) => queue_status(client, &selector.resolve()?),
         QueueCommand::Scale(args) => {
             let queue = args.queue()?;
@@ -782,9 +973,27 @@ fn dispatch_worker(client: &ApiClient, command: &WorkerCommand) -> Result<Outcom
                     queue_id: parse_queue_id(&queue)?,
                 }))?;
             let payload = protocol_payload(&response, "worker_summaries")?;
-            Ok(Outcome::success(
-                json!({"queue_id": queue, "workers": payload}),
-            ))
+            let empty = payload.as_array().is_some_and(Vec::is_empty);
+            let value = json!({
+                "scope": "queue_workers",
+                "scope_description": WORKERS_SCOPE,
+                "endpoint": client.base_url,
+                "queue_id": queue,
+                "workers": payload,
+            });
+            Ok(if empty {
+                Outcome::with_text(
+                    value,
+                    format!(
+                        "No workers have registered for queue {queue} on queue Worker {} \
+                         (external or Vast.ai/Modal pool workers of this queue; for cloud \
+                         machines run `cloudlease machines runs`).\n",
+                        client.base_url
+                    ),
+                )
+            } else {
+                Outcome::success(value)
+            })
         }
         WorkerCommand::Logs(args) => {
             Ok(Outcome::success(worker_log_page(client, args, args.after)?))
@@ -914,9 +1123,74 @@ fn dispatch_pool(client: &ApiClient, command: &PoolCommand) -> Result<Outcome, C
     }
 }
 
+const PROFILES_SCOPE: &str = "immutable worker profiles that Vast.ai and Modal managed queue \
+                              pools launch from; not machine classes";
+const WORKERS_SCOPE: &str = "workers registered with one queue";
+const FINDINGS_SCOPE: &str = "retained results of one queue's completed units";
+
+fn profile_list(client: &ApiClient, args: &ProfileListArgs) -> Result<Outcome, CliError> {
+    let path = match &args.after {
+        Some(after) => {
+            let after = after
+                .parse::<WorkerProfileId>()
+                .map_err(|_| CliError::usage("--after must be a worker profile id"))?;
+            format!("/v1/worker-profiles?after_profile_id={after}")
+        }
+        None => "/v1/worker-profiles".to_owned(),
+    };
+    let page: WorkerProfilePage = serde_json::from_value(client.get(&path)?)
+        .map_err(|error| CliError::internal(format!("worker profile page is invalid: {error}")))?;
+    let mut text = String::new();
+    if page.profiles.is_empty() {
+        text.push_str(&format!(
+            "No worker profiles on queue Worker {} (these describe Vast.ai/Modal managed queue \
+             pools; for cloud machine classes run `cloudlease machines classes` or `homebased \
+             pool`).\n",
+            client.base_url
+        ));
+    } else {
+        text.push_str(&format!(
+            "Worker profiles on queue Worker {} (Vast.ai/Modal managed queue pools)\n",
+            client.base_url
+        ));
+        for stored in &page.profiles {
+            let profile = &stored.profile;
+            let provider = match &profile.provider {
+                ManagedProvider::Modal(_) => "modal",
+                ManagedProvider::VastAi(_) => "vast_ai",
+            };
+            text.push_str(&format!(
+                "profile {} provider={provider} image={}@sha256:{} cpu={}m memory={}MiB \
+                 capacity={} timeout={}s\n",
+                profile.profile_id.as_str(),
+                profile.image.repository,
+                profile.image.digest,
+                profile.cpu_millis.get(),
+                profile.memory_mib.get(),
+                profile.capacity_limit.get(),
+                profile.timeout_seconds.get(),
+            ));
+        }
+    }
+    if let Some(next) = &page.next_after_profile_id {
+        text.push_str(&format!(
+            "more profiles remain; continue with --after {}\n",
+            next.as_str()
+        ));
+    }
+    let value = json!({
+        "scope": "queue_worker_profiles",
+        "scope_description": PROFILES_SCOPE,
+        "endpoint": client.base_url,
+        "profiles": page.profiles,
+        "next_after_profile_id": page.next_after_profile_id,
+    });
+    Ok(Outcome::with_text(value, text))
+}
+
 fn dispatch_profile(client: &ApiClient, command: &ProfileCommand) -> Result<Outcome, CliError> {
     match command {
-        ProfileCommand::List => Ok(Outcome::success(client.get("/v1/worker-profiles")?)),
+        ProfileCommand::List(args) => profile_list(client, args),
         ProfileCommand::Show(selector) => {
             let profile_id = selector
                 .profile_id
@@ -1004,11 +1278,28 @@ fn queue_findings(client: &ApiClient, queue: &str) -> Result<Outcome, CliError> 
         after_ordinal = next;
     }
     let end_status = client.status(queue)?;
-    Ok(Outcome::success(json!({
+    let partial = capture_is_partial(&start_status, &end_status);
+    let empty = units.is_empty();
+    let value = json!({
+        "scope": "queue_findings",
+        "scope_description": FINDINGS_SCOPE,
+        "endpoint": client.base_url,
         "queue_id": queue,
-        "partial": capture_is_partial(&start_status, &end_status),
+        "partial": partial,
         "findings": units,
-    })))
+    });
+    Ok(if empty {
+        Outcome::with_text(
+            value,
+            format!(
+                "No completed findings in queue {queue} on queue Worker {} (retained results of \
+                 completed units; partial={partial}).\n",
+                client.base_url
+            ),
+        )
+    } else {
+        Outcome::success(value)
+    })
 }
 
 fn inspect_unit(client: &ApiClient, args: &UnitInspectArgs) -> Result<Outcome, CliError> {
@@ -1145,7 +1436,11 @@ struct QueueCreationDocument {
     units: Vec<WorkUnitSpec>,
 }
 
-fn queue_create(client: &ApiClient, args: &CreateQueueArgs) -> Result<Outcome, CliError> {
+fn queue_create(
+    admin: &ApiClient,
+    access: &QueueAccess,
+    args: &CreateQueueArgs,
+) -> Result<Outcome, CliError> {
     let length = fs::metadata(&args.request)
         .map_err(|error| {
             CliError::usage(format!(
@@ -1171,7 +1466,22 @@ fn queue_create(client: &ApiClient, args: &CreateQueueArgs) -> Result<Outcome, C
         .request
         .validate_units(&document.units)
         .map_err(|error| CliError::usage(format!("queue request is invalid: {error}")))?;
-    ensure_owner_only_file(&args.worker_token_file, "worker token")?;
+    // the label is set with the operator token, so check for it before creating anything
+    let labeler = match args.label.as_deref() {
+        Some(label) => {
+            let operator = access.tokens.operator().map_err(|absent| match absent {
+                Absent::Unset => CliError::usage(format!(
+                    "queue create --label needs the queue operator token too: set {} or \
+                     operator_token_file under [queue]",
+                    EnvSetting::QueueOperatorToken.name()
+                )),
+                Absent::Broken(error) => CliError::usage(error.clone()),
+            })?;
+            Some((label, ApiClient::new(access.endpoint.clone(), operator)?))
+        }
+        None => None,
+    };
+    ensure_owner_only_file(&args.worker_token_file, "worker token").map_err(CliError::usage)?;
     let token_text = fs::read_to_string(&args.worker_token_file).map_err(|error| {
         CliError::usage(format!(
             "cannot read worker token {}: {error}",
@@ -1182,17 +1492,14 @@ fn queue_create(client: &ApiClient, args: &CreateQueueArgs) -> Result<Outcome, C
         .strip_suffix("\r\n")
         .or_else(|| token_text.strip_suffix('\n'))
         .unwrap_or(&token_text);
-    validate_token(worker_token)?;
-    let admin_token = EnvSetting::AdminToken
-        .read_string()
-        .ok_or_else(admin_token_missing)?;
-    validate_token(&admin_token)?;
+    if Token::parse(worker_token).is_none() {
+        return Err(CliError::usage(token_shape_error("worker token")));
+    }
     let body = json!({
         "request": document.request,
         "units": document.units,
         "worker_token": worker_token,
     });
-    let admin = client.with_token(admin_token);
     let response = admin.request(
         admin.client.post(admin.endpoint("/v1/queues")?).json(&body),
         true,
@@ -1201,7 +1508,7 @@ fn queue_create(client: &ApiClient, args: &CreateQueueArgs) -> Result<Outcome, C
         CliError::internal(format!("queue creation response is invalid: {error}"))
     })?;
 
-    if let Some(label) = args.label.as_deref() {
+    if let Some((label, client)) = labeler {
         let queue_id = value
             .get("queue_id")
             .and_then(Value::as_str)
@@ -1217,29 +1524,6 @@ fn queue_create(client: &ApiClient, args: &CreateQueueArgs) -> Result<Outcome, C
         value["label"] = json!(label);
     }
     Ok(Outcome::success(value))
-}
-
-fn ensure_owner_only_file(path: &Path, name: &str) -> Result<(), CliError> {
-    let metadata = fs::metadata(path).map_err(|error| {
-        CliError::usage(format!(
-            "cannot inspect {name} file {}: {error}",
-            path.display()
-        ))
-    })?;
-    if !metadata.is_file() {
-        return Err(CliError::usage(format!(
-            "{name} path {} is not a file",
-            path.display()
-        )));
-    }
-    #[cfg(unix)]
-    if metadata.permissions().mode() & 0o077 != 0 {
-        return Err(CliError::usage(format!(
-            "{name} file {} must deny group and other access",
-            path.display()
-        )));
-    }
-    Ok(())
 }
 
 fn queue_export(client: &ApiClient, args: &ExportArgs) -> Result<Outcome, CliError> {
@@ -1445,6 +1729,7 @@ fn queue_export(client: &ApiClient, args: &ExportArgs) -> Result<Outcome, CliErr
     Ok(Outcome {
         value,
         verification_failed: failed,
+        text: None,
     })
 }
 
@@ -2117,269 +2402,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::rename(&temporary, path)
 }
 
-fn load_profile(
-    config: Option<&Path>,
-    selected: Option<&str>,
-    use_admin_token: bool,
-) -> Result<Profile, CliError> {
-    let config_path = config
-        .map(PathBuf::from)
-        .or_else(|| EnvSetting::Config.read().map(PathBuf::from))
-        .unwrap_or_else(default_config_path);
-    let document = if config_path.exists() {
-        let contents = fs::read_to_string(&config_path).map_err(|error| {
-            CliError::usage(format!(
-                "cannot read config {}: {error}",
-                config_path.display()
-            ))
-        })?;
-        let document = parse_config(&contents)?;
-        ensure_config_permissions(&config_path, &document)?;
-        document
-    } else if config.is_some() || EnvSetting::Config.read().is_some() {
-        return Err(CliError::usage(format!(
-            "config file {} does not exist",
-            config_path.display()
-        )));
-    } else {
-        ConfigDocument::default()
-    };
-    let configured_default = document.default_profile.clone();
-    let name = selected
-        .map(ToOwned::to_owned)
-        .or_else(|| EnvSetting::Profile.read_string())
-        .or(configured_default.clone())
-        .unwrap_or_else(|| DEFAULT_PROFILE.to_owned());
-    let profile = match document.profiles.get(&name) {
-        Some(profile) => profile.clone(),
-        None if document.profiles.is_empty()
-            || (name == DEFAULT_PROFILE && configured_default.is_none()) =>
-        {
-            document.root.clone().unwrap_or_default()
-        }
-        None => {
-            return Err(CliError::usage(format!(
-                "config profile {name} does not exist"
-            )));
-        }
-    };
-    let base = EnvSetting::ApiBaseUrl
-        .read_string()
-        .or(profile.api_base_url)
-        .ok_or_else(|| {
-            CliError::usage(format!(
-                "set {} or configure api_base_url",
-                EnvSetting::ApiBaseUrl.name()
-            ))
-        })?;
-    let token = if use_admin_token {
-        EnvSetting::AdminToken
-            .read_string()
-            .ok_or_else(admin_token_missing)?
-    } else {
-        EnvSetting::OperatorToken
-            .read_string()
-            .or(profile.operator_token)
-            .ok_or_else(|| {
-                CliError::usage(format!(
-                    "set {} or configure operator_token",
-                    EnvSetting::OperatorToken.name()
-                ))
-            })?
-    };
-    let api_base_url = validate_base_url(&base)?;
-    validate_token(&token)?;
-    Ok(Profile {
-        name,
-        api_base_url,
-        token,
-    })
-}
-
-#[derive(Clone, Debug, Default)]
-struct ConfigDocument {
-    default_profile: Option<String>,
-    root: Option<ConfigProfile>,
-    profiles: BTreeMap<String, ConfigProfile>,
-}
-
-#[derive(Clone, Debug, Default)]
-struct ConfigProfile {
-    api_base_url: Option<String>,
-    operator_token: Option<String>,
-}
-
-fn parse_config(contents: &str) -> Result<ConfigDocument, CliError> {
-    let normalized = contents.trim();
-    let table = toml::from_str::<toml::Table>(normalized).map_err(|error| {
-        let location = error.span().map_or_else(
-            || "at an unknown location".to_owned(),
-            |span| {
-                let prefix = &contents[..span.start.min(contents.len())];
-                let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
-                let column = prefix
-                    .rsplit_once('\n')
-                    .map_or(prefix.len(), |(_, tail)| tail.len())
-                    + 1;
-                format!("at line {line}, column {column}")
-            },
-        );
-        CliError::usage(format!("config is not valid TOML {location}"))
-    })?;
-    let default_profile = table
-        .get("default_profile")
-        .and_then(toml::Value::as_str)
-        .or_else(|| table.get("profile").and_then(toml::Value::as_str))
-        .map(ToOwned::to_owned);
-    let root = profile_from_table(&table);
-    let profile_tables = table
-        .get("profiles")
-        .or_else(|| table.get("profile"))
-        .and_then(toml::Value::as_table);
-    let profiles = profile_tables
-        .map(|profiles| {
-            profiles
-                .iter()
-                .filter_map(|(name, value)| {
-                    value
-                        .as_table()
-                        .map(|table| (name.clone(), profile_from_table(table)))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(ConfigDocument {
-        default_profile,
-        root: (!root.api_base_url.is_none() || !root.operator_token.is_none()).then_some(root),
-        profiles,
-    })
-}
-
-fn ensure_config_permissions(path: &Path, document: &ConfigDocument) -> Result<(), CliError> {
-    let contains_token = document
-        .root
-        .as_ref()
-        .and_then(|profile| profile.operator_token.as_ref())
-        .is_some()
-        || document
-            .profiles
-            .values()
-            .any(|profile| profile.operator_token.is_some());
-    if !contains_token {
-        return Ok(());
-    }
-
-    #[cfg(unix)]
-    {
-        let mode = fs::metadata(path)
-            .map_err(|error| {
-                CliError::usage(format!(
-                    "cannot inspect config {} permissions: {error}",
-                    path.display()
-                ))
-            })?
-            .permissions()
-            .mode();
-        if mode & 0o077 != 0 {
-            return Err(CliError::usage(format!(
-                "config {} contains an operator token and must deny group and other access",
-                path.display()
-            )));
-        }
-    }
-
-    Ok(())
-}
-
-fn profile_from_table(table: &toml::map::Map<String, toml::Value>) -> ConfigProfile {
-    ConfigProfile {
-        api_base_url: first_string(table, &["api_base_url", "api_url", "base_url"]),
-        operator_token: first_string(table, &["operator_token", "token"]),
-    }
-}
-
-fn first_string(table: &toml::map::Map<String, toml::Value>, keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|key| {
-        table
-            .get(*key)
-            .and_then(toml::Value::as_str)
-            .map(ToOwned::to_owned)
-    })
-}
-
-fn admin_token_missing() -> CliError {
-    CliError::usage(format!(
-        "set {} for queue creation",
-        EnvSetting::AdminToken.name()
-    ))
-}
-
-/// Returns the cloudlease config file, or CloudDeck's while only that one exists
-fn default_config_path() -> PathBuf {
-    let config_file = |application: &str| {
-        ProjectDirs::from("", "", application)
-            .map(|directories| directories.config_dir().join("config.toml"))
-    };
-    let current = config_file("cloudlease");
-    match (current, config_file("cloudeck")) {
-        (Some(current), Some(legacy)) if !current.exists() && legacy.exists() => legacy,
-        (Some(current), _) => current,
-        (None, _) => PathBuf::from("config.toml"),
-    }
-}
-
-fn validate_base_url(value: &str) -> Result<Url, CliError> {
-    let mut url =
-        Url::parse(value).map_err(|_| CliError::usage("API base URL must be a valid HTTP URL"))?;
-    if url.username() != ""
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(CliError::usage(
-            "API base URL must not contain credentials, query, or fragment",
-        ));
-    }
-    let valid_scheme = match url.scheme() {
-        "https" => true,
-        "http" => url.host_str().is_some_and(is_loopback_host),
-        _ => false,
-    };
-    if !valid_scheme {
-        return Err(CliError::usage(
-            "API base URL must use HTTPS; HTTP is allowed only for loopback hosts",
-        ));
-    }
-    if url.host_str().is_none() {
-        return Err(CliError::usage("API base URL must include a host"));
-    }
-    let path = url.path().trim_end_matches('/').to_owned();
-    url.set_path(&path);
-    Ok(url)
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
-}
-
-fn validate_token(token: &str) -> Result<(), CliError> {
-    if !(MIN_TOKEN_BYTES..=MAX_TOKEN_BYTES).contains(&token.len())
-        || token.bytes().any(|byte| !(0x21..=0x7e).contains(&byte))
-    {
-        return Err(CliError::usage(
-            "operator token must contain 32 to 256 visible ASCII bytes",
-        ));
-    }
-    Ok(())
-}
-
 struct ApiClient {
-    base_url: Url,
+    base_url: Endpoint,
     token: String,
     client: Client,
 }
@@ -2390,34 +2414,23 @@ enum WorkResponse {
 }
 
 impl ApiClient {
-    fn new(profile: Profile) -> Result<Self, CliError> {
+    fn new(base_url: Endpoint, token: &Token) -> Result<Self, CliError> {
         let client = Client::builder()
             .timeout(REQUEST_TIMEOUT)
-            .user_agent("cloudlease-cli/0.1")
+            // a redirect could carry the bearer token somewhere the config never named
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("cloudlease-cli/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|error| CliError::internal(format!("cannot create HTTP client: {error}")))?;
         Ok(Self {
-            base_url: profile.api_base_url,
-            token: profile.token,
+            base_url,
+            token: token.expose().to_owned(),
             client,
         })
     }
 
-    fn with_token(&self, token: String) -> Self {
-        Self {
-            base_url: self.base_url.clone(),
-            token,
-            client: self.client.clone(),
-        }
-    }
-
     fn endpoint(&self, path: &str) -> Result<Url, CliError> {
-        let mut base_url = self.base_url.clone();
-        let base_path = format!("{}/", base_url.path().trim_end_matches('/'));
-        base_url.set_path(&base_path);
-        base_url
-            .join(path.trim_start_matches('/'))
-            .map_err(|error| CliError::internal(format!("cannot build API URL: {error}")))
+        self.base_url.join(path).map_err(CliError::internal)
     }
 
     fn get(&self, path: &str) -> Result<Value, CliError> {
@@ -2986,6 +2999,15 @@ impl Outcome {
         Self {
             value,
             verification_failed: false,
+            text: None,
+        }
+    }
+
+    fn with_text(value: Value, text: String) -> Self {
+        Self {
+            value,
+            verification_failed: false,
+            text: Some(text),
         }
     }
 }
@@ -3007,24 +3029,19 @@ impl CliError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io::Read, net::TcpListener};
+    use std::{io::Read, net::TcpListener, os::unix::fs::PermissionsExt as _};
     use tempfile::tempdir;
 
-    #[test]
-    fn loopback_http_is_allowed_but_public_http_is_not() {
-        assert!(validate_base_url("http://127.0.0.1:8787").is_ok());
-        assert!(validate_base_url("http://[::1]:8787").is_ok());
-        assert!(validate_base_url("http://example.test").is_err());
-        assert!(validate_base_url("https://example.test").is_ok());
+    fn token() -> Token {
+        Token::parse(&"x".repeat(32)).expect("token")
     }
 
     #[test]
     fn endpoint_keeps_a_configured_path_prefix() {
-        let client = ApiClient::new(Profile {
-            name: "test".to_owned(),
-            api_base_url: validate_base_url("https://example.test/cloudeck").expect("base URL"),
-            token: "x".repeat(32),
-        })
+        let client = ApiClient::new(
+            Endpoint::parse("https://example.test/cloudeck").expect("base URL"),
+            &token(),
+        )
         .expect("API client");
 
         assert_eq!(
@@ -3091,7 +3108,7 @@ mod tests {
     fn operations_commands_refuse_the_queue_flags() {
         for flags in [
             &["--json"][..],
-            &["--profile", "default"][..],
+            &["--context", "default"][..],
             &["--config", "config.toml"][..],
         ] {
             let mut arguments = vec!["cloudlease"];
@@ -3140,10 +3157,31 @@ mod tests {
             vec!["cloudeck", "queue", "pause", queue],
             vec!["cloudeck", "queue", "resume", queue],
             vec!["cloudeck", "queue", "cancel", queue, "--yes"],
-            vec!["cloudeck", "pool", "status", queue],
-            vec!["cloudeck", "pool", "cancel", queue, "--yes"],
-            vec!["cloudeck", "profile", "list"],
-            vec!["cloudeck", "profile", "show", "modal-cpu"],
+            vec!["cloudlease", "queue", "pools", "status", queue],
+            vec!["cloudlease", "queue", "pools", "cancel", queue, "--yes"],
+            vec!["cloudlease", "queue", "profiles", "list"],
+            vec![
+                "cloudlease",
+                "queue",
+                "profiles",
+                "list",
+                "--after",
+                "modal-cpu",
+            ],
+            vec!["cloudlease", "queue", "profiles", "show", "modal-cpu"],
+            vec!["cloudlease", "status"],
+            vec!["cloudlease", "--context", "lab", "status", "--json"],
+            vec!["cloudlease", "machines", "classes"],
+            vec!["cloudlease", "machines", "classes", "--provider", "aws"],
+            vec!["cloudlease", "machines", "runs"],
+            vec!["cloudlease", "machines", "runs", "--all", "--since", "7d"],
+            vec![
+                "cloudlease",
+                "machines",
+                "spend",
+                "--since",
+                "2026-12-01T00:00:00Z",
+            ],
             vec!["cloudlease", "stage", "put", "out.bin", "runs/out.bin"],
             vec!["cloudlease", "stage", "has", "runs/out.bin"],
             vec!["cloudlease", "stage", "seal"],
@@ -3159,6 +3197,29 @@ mod tests {
 
         for command in commands {
             CliArgs::try_parse_from(command).expect("command must parse");
+        }
+    }
+
+    #[test]
+    fn removed_names_no_longer_parse() {
+        let queue = "00000000-0000-7000-8000-000000000000";
+        for command in [
+            vec!["cloudlease", "--profile", "prod", "queue", "status", queue],
+            vec!["cloudlease", "profile", "list"],
+            vec!["cloudlease", "pool", "status", queue],
+            vec!["cloudlease", "queue", "profile", "list"],
+            vec!["cloudlease", "machines", "classes", "--provider", "vast"],
+            vec!["cloudlease", "machines", "spend", "--since", "yesterday"],
+        ] {
+            let error = CliArgs::try_parse_from(&command).expect_err("removed name must fail");
+            assert_ne!(error.kind(), ErrorKind::DisplayHelp, "{command:?}");
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                run_from(command.iter().copied(), &mut stdout, &mut stderr),
+                ExitClass::Usage,
+                "{command:?}"
+            );
         }
     }
 
@@ -3327,11 +3388,10 @@ mod tests {
             versions
         });
 
-        let client = ApiClient::new(Profile {
-            name: "test".to_owned(),
-            api_base_url: Url::parse(&format!("http://{address}")).expect("base URL"),
-            token: "x".repeat(32),
-        })
+        let client = ApiClient::new(
+            Endpoint::parse(&format!("http://{address}")).expect("base URL"),
+            &token(),
+        )
         .expect("API client");
         let queue_id = "01912345-6789-7abc-8def-0123456789ab"
             .parse()
@@ -3423,50 +3483,6 @@ mod tests {
                 & 0o777,
             0o600
         );
-    }
-
-    #[test]
-    fn config_profiles_accept_named_profiles_and_root_fallback() {
-        let config = parse_config(
-            r#"
-default_profile = "prod"
-[profiles.prod]
-api_base_url = "https://example.test"
-operator_token = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-"#,
-        )
-        .expect("valid config");
-        assert_eq!(config.default_profile.as_deref(), Some("prod"));
-        assert_eq!(
-            config.profiles["prod"].api_base_url.as_deref(),
-            Some("https://example.test")
-        );
-    }
-
-    #[test]
-    fn malformed_config_error_does_not_repeat_source_text() {
-        let secret = "secret-secret-secret-secret-secret-secret";
-        let error =
-            parse_config(&format!("operator_token = \"{secret}\n")).expect_err("invalid config");
-        assert!(!error.to_string().contains(secret));
-        assert!(error.to_string().contains("line"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn token_config_rejects_group_or_other_access() {
-        let directory = tempdir().expect("temp directory");
-        let path = directory.path().join("config.toml");
-        fs::write(
-            &path,
-            "api_base_url = \"https://example.test\"\noperator_token = \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\n",
-        )
-        .expect("config file");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("permissions");
-        let document =
-            parse_config(&fs::read_to_string(&path).expect("read config")).expect("valid config");
-
-        assert!(ensure_config_permissions(&path, &document).is_err());
     }
 
     #[test]
