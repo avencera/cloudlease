@@ -13,21 +13,22 @@ path = "src/main.rs"
 
 [dependencies]
 aws-config = { version = "1.13", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest", "credentials-process", "sso"] }
-aws-sdk-s3 = { version = "1.160", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest"] }
 aws-sdk-sts = { version = "1.128", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest"] }
-base64.workspace = true
-# streaming only: the mmap feature stays off so no hash ever maps a file
-blake3 = { version = "1.8", default-features = false, features = ["std", "rayon"] }
+# blake3 for the stage and pull formats, and the S3 uploads and CloudFront pulls under them;
+# no cli (clap and color-eyre), http2 (every pull range rides its own HTTP/1.1 connection) or
+# mmap (no hash ever maps a file) feature
+blob-beam = { version = "0.5", default-features = false }
+# in-memory hashes only (the seal's manifests); the mmap feature stays off
+blake3 = { version = "1.8", default-features = false, features = ["std"] }
 clap.workspace = true
 cloudlease-queue.workspace = true
 directories.workspace = true
+eyre = "0.6"
 jsonc-parser = "0.34"
-# only for O_NOFOLLOW, which std opens with through OpenOptionsExt::custom_flags
+# only for O_NOFOLLOW, which pull's lock opens with through OpenOptionsExt::custom_flags
 libc = "0.2"
-# http/1.1 only (no http2 feature), so every byte range of a pull rides its own connection
+# http/1.1 only (no http2 feature), so features unify with blob-beam's HTTP/1.1 transport
 reqwest = { workspace = true, features = ["blocking"] }
-# rsa re-exports the sha2 0.11 it signs with; the Workers keep the workspace sha2 0.10
-rsa = { version = "0.10", features = ["pkcs1v15"] }
 serde.workspace = true
 # never preserve_order: features unify across the workspace and would reorder the Workers' JSON
 serde_json.workspace = true
@@ -43,9 +44,12 @@ uuid.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 http-body-util = "0.1.5"
 hyper = { version = "1.12", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
+# the fake CloudFront origin verifies signatures with the ring blob-beam signs through
+ring = "0.17"
 
 [lints]
 workspace = true

@@ -24,7 +24,8 @@ existed, such as leftovers from a crashed create.
 template and IAM user), `aws-operator` (permissions boundaries and the operator's IAM grants)
 and `aws-staging` (a private S3 bucket and a signed CloudFront distribution that machines stage
 outputs through). The `cloudlease` CLI drives the operational side of it: minting a run's
-credentials, staging, pulling and mounting scratch.
+credentials, staging and pulling (through [blob-beam](https://crates.io/crates/blob-beam),
+resumable both ways) and mounting scratch.
 
 The app declares its own Durable Object classes and wraps the handlers in
 `cloudlease-worker`, so it keeps its own class names, bindings and settings.

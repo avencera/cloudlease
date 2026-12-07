@@ -15,7 +15,6 @@
 
 pub mod deploy;
 pub mod env;
-pub mod hash;
 pub mod ops;
 pub mod output;
 pub mod pull;

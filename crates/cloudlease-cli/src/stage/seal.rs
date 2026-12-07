@@ -8,12 +8,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use blob_beam::upload::ObjectMetadata;
 use tokio::task::JoinSet;
 
-use super::s3::{Bucket, Metadata, S3Error};
+use super::bucket::{Bucket, Metadata, S3Error};
 use super::{StageEnv, StageError};
 use crate::types::{
-    ASSEMBLE_NAME, Blake3Hex, ObjectName, PartCount, PartName, SUMS_NAME, check_tree,
+    ASSEMBLE_NAME, Blake3Hex, ObjectName, PartCount, PartName, SUMS_NAME, check_landing,
 };
 
 /// A listed key, as a name `put` writes
@@ -64,7 +65,7 @@ pub(super) async fn seal(stage: &StageEnv, bucket: &Bucket) -> Result<Blake3Hex,
     let metadata = head_all(
         bucket,
         listed.iter().map(|(key, _)| key.clone()).collect(),
-        stage.upload.concurrency.get(),
+        stage.upload.connections.get(),
     )
     .await?;
 
@@ -124,13 +125,15 @@ pub(super) async fn seal(stage: &StageEnv, bucket: &Bucket) -> Result<Blake3Hex,
             return Err(StageError::MissingParts(base.to_string()));
         }
     }
-    // pull lands every whole file, part and joined file in one tree, and refuses a run where
-    // two of them collide, so neither manifest is written for one
+    // pull lands every whole file, part and joined file in one tree beside both manifests,
+    // and refuses a run where two of them collide, so neither manifest is written for one
     let landing = sums
         .iter()
         .map(|(name, _)| name.as_str())
-        .chain(assembly.values().map(|line| line.base.as_str()));
-    check_tree(landing).map_err(StageError::Tree)?;
+        .chain(assembly.values().map(|line| line.base.as_str()))
+        .chain([SUMS_NAME])
+        .chain((!assembly.is_empty()).then_some(ASSEMBLE_NAME));
+    check_landing(landing).map_err(StageError::Tree)?;
 
     if !assembly.is_empty() {
         let bytes: String = assembly.keys().map(|line| format!("{line}\n")).collect();
@@ -138,8 +141,8 @@ pub(super) async fn seal(stage: &StageEnv, bucket: &Bucket) -> Result<Blake3Hex,
         bucket
             .put_bytes(
                 &stage.root.key(ASSEMBLE_NAME),
-                bytes.into_bytes(),
-                blake3_metadata(hash),
+                bytes.as_bytes(),
+                blake3_metadata(hash)?,
             )
             .await?;
         sums.push((ASSEMBLE_NAME.to_owned(), hash));
@@ -154,15 +157,19 @@ pub(super) async fn seal(stage: &StageEnv, bucket: &Bucket) -> Result<Blake3Hex,
     bucket
         .put_bytes(
             &stage.root.key(SUMS_NAME),
-            bytes.into_bytes(),
-            blake3_metadata(hash),
+            bytes.as_bytes(),
+            blake3_metadata(hash)?,
         )
         .await?;
     Ok(hash)
 }
 
-fn blake3_metadata(hash: Blake3Hex) -> HashMap<String, String> {
-    HashMap::from([("blake3".to_owned(), hash.to_string())])
+fn blake3_metadata(hash: Blake3Hex) -> Result<ObjectMetadata, StageError> {
+    let mut metadata = ObjectMetadata::new();
+    metadata
+        .insert("blake3", &hash.to_string())
+        .map_err(|error| StageError::Metadata(format!("{error:#}")))?;
+    Ok(metadata)
 }
 
 // HEADs every key with up to `concurrency` in flight, the results in the keys' order

@@ -1,7 +1,7 @@
 //! `stage has`: whether a name is staged whole, or as every part of one file
 
 use super::StageEnv;
-use super::s3::{Bucket, S3Error};
+use super::bucket::{Bucket, S3Error};
 use crate::types::{Blake3Hex, ObjectName, PartCount, PartIndex};
 
 /// Whether `name` is staged in full; an S3 failure other than "not found" is an error, never
