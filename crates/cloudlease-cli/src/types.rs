@@ -135,27 +135,30 @@ pub enum TreeConflict {
 /// (a case-insensitive file system would land both in whichever spelling came first)
 pub fn check_tree<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<(), TreeConflict> {
     let paths: Vec<&str> = paths.into_iter().collect();
-    let mut folded: HashMap<String, &str> = HashMap::with_capacity(paths.len());
-    for path in &paths {
-        if let Some(other) = folded.insert(path.to_ascii_lowercase(), path)
+    // each path folded once; ASCII folding keeps every byte in place, so each directory below
+    // is a slice of its folded path rather than a copy of its own
+    let lowered: Vec<String> = paths.iter().map(|path| path.to_ascii_lowercase()).collect();
+    let mut folded: HashMap<&str, &str> = HashMap::with_capacity(paths.len());
+    for (path, lower) in paths.iter().zip(&lowered) {
+        if let Some(other) = folded.insert(lower, path)
             && other != *path
         {
             return Err(TreeConflict::Case(other.to_owned(), (*path).to_owned()));
         }
     }
     // in the paths' order, so the same run is always refused with the same message
-    for path in &paths {
-        for (slash, _) in path.match_indices('/') {
-            if let Some(file) = folded.get(&path[..slash].to_ascii_lowercase()) {
+    for lower in &lowered {
+        for (slash, _) in lower.match_indices('/') {
+            if let Some(file) = folded.get(&lower[..slash]) {
                 return Err(TreeConflict::FileAndDirectory((*file).to_owned()));
             }
         }
     }
-    let mut directories: HashMap<String, &str> = HashMap::new();
-    for path in paths {
+    let mut directories: HashMap<&str, &str> = HashMap::new();
+    for (path, lower) in paths.iter().zip(&lowered) {
         for (slash, _) in path.match_indices('/') {
             let directory = &path[..slash];
-            if let Some(other) = directories.insert(directory.to_ascii_lowercase(), directory)
+            if let Some(other) = directories.insert(&lower[..slash], directory)
                 && other != directory
             {
                 return Err(TreeConflict::Case(other.to_owned(), directory.to_owned()));

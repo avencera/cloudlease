@@ -324,11 +324,13 @@ pub enum PullCommand {
 pub struct OutDir(PathBuf);
 
 impl OutDir {
-    /// Parses the argument, refusing `/` and an empty one
+    /// Parses the argument, refusing an empty one and the root however many slashes spell it
     pub fn parse(arg: &std::ffi::OsStr) -> Option<Self> {
         let bytes = arg.as_bytes();
         let stripped = bytes.strip_suffix(b"/").unwrap_or(bytes);
-        (!stripped.is_empty()).then(|| Self(PathBuf::from(OsString::from_vec(stripped.to_vec()))))
+        // `//` and `///` are the root too; an empty argument is all slashes vacuously
+        let root = stripped.iter().all(|byte| *byte == b'/');
+        (!root).then(|| Self(PathBuf::from(OsString::from_vec(stripped.to_vec()))))
     }
 
     /// The directory itself
@@ -429,8 +431,9 @@ async fn pull_run(
         return Err(PullError::SumsMismatch);
     }
     let manifest = Manifest::parse(&sums)?;
-    // nothing is written until every listed name is known to land, and to lead through no
-    // symlink (the joined files are checked again once ASSEMBLE names them)
+    // nothing is written, the manifests included, until every listed name is known to land
+    // and to lead through no symlink (the joined files are checked again once ASSEMBLE names
+    // them), so a refused run never leaves its manifests beside an earlier run's files
     manifest.check_tree(&[])?;
     check_paths(
         root,
@@ -440,7 +443,6 @@ async fn pull_run(
             .map(|entry| entry.name.as_str())
             .chain([SUMS_NAME]),
     )?;
-    write_atomic(root, SUMS_NAME, &sums)?;
 
     let verify = |hash: &Blake3Hex| {
         if flags.no_verify {
@@ -452,7 +454,7 @@ async fn pull_run(
     // ASSEMBLE counts only when this run's BLAKE3SUMS lists it, and is always checked against
     // it, since it decides which files are joined; like BLAKE3SUMS it is capped and checked in
     // memory, so nothing over the cap or unchecked ever lands
-    let joined = match manifest.assemble() {
+    let (joined, assemble) = match manifest.assemble() {
         Some(entry) => {
             let fetched = || format!("cannot fetch {ASSEMBLE_NAME}");
             let assemble = match fetcher
@@ -468,11 +470,9 @@ async fn pull_run(
             if blake3::hash(&assemble) != *entry.hash.hash() {
                 return Err(PullError::AssembleMismatch);
             }
-            let joined = manifest.joined(&assemble)?;
-            write_atomic(root, ASSEMBLE_NAME, &assemble)?;
-            joined
+            (manifest.joined(&assemble)?, Some(assemble))
         }
-        None => Vec::new(),
+        None => (Vec::new(), None),
     };
     manifest.check_tree(&joined)?;
     check_paths(root, joined.iter().map(|whole| whole.base.as_str()))?;
@@ -497,6 +497,10 @@ async fn pull_run(
             verification: verify(&entry.hash),
             size: None,
         });
+    }
+    write_atomic(root, SUMS_NAME, &sums)?;
+    if let Some(assemble) = &assemble {
+        write_atomic(root, ASSEMBLE_NAME, assemble)?;
     }
     let options = BulkOptions {
         file_concurrency: pull.jobs,
@@ -757,6 +761,8 @@ mod tests {
             Some("out/")
         );
         assert!(OutDir::parse(OsStr::new("/")).is_none());
+        assert!(OutDir::parse(OsStr::new("//")).is_none());
+        assert!(OutDir::parse(OsStr::new("///")).is_none());
         assert!(OutDir::parse(OsStr::new("")).is_none());
     }
 }

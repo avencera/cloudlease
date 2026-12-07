@@ -1739,10 +1739,20 @@ fn pull_parses_manifests_strictly() {
             format!("cloudlease pull: {message}\n"),
             "{run}"
         );
+        // the manifests too, even when the refusal comes only once ASSEMBLE is read
         assert!(
-            ["big.bin", "a", "Report.bin", "report.bin", "Dir", "dir"]
-                .iter()
-                .all(|name| !out.join(name).exists()),
+            [
+                "big.bin",
+                "a",
+                "Report.bin",
+                "report.bin",
+                "Dir",
+                "dir",
+                "BLAKE3SUMS",
+                "ASSEMBLE"
+            ]
+            .iter()
+            .all(|name| !out.join(name).exists()),
             "{run}"
         );
     }
@@ -2271,16 +2281,37 @@ fn a_directory_stages_whole_and_pulls_back() {
         ]
     );
 
-    // a tree whose names differ only in case is refused before anything is sent
+    // a tree whose names differ only in case is refused before anything is sent; a
+    // case-insensitive volume keeps one spelling, so there is no such tree to refuse
+    // (check_tree's own tests cover the rule on every host)
     h.write("cased/Data/a", b"a");
     h.write("cased/data/b", b"b");
-    h.fakes.clear_logs();
-    let output = fails(h.stage("run-3", &[OsStr::new("put"), h.path("cased").as_os_str()]));
+    if fs::read_dir(h.path("cased")).unwrap().count() == 2 {
+        let output = fails(h.stage("run-3", &[OsStr::new("put"), h.path("cased").as_os_str()]));
+        assert_eq!(
+            stderr(&output),
+            "cloudlease stage: Data and data differ only in case; stage one of them under another name\n"
+        );
+        assert!(h.fakes.keys("staging/run-3/").is_empty());
+    }
+
+    // so are names seal would refuse once it adds its own: a directory where BLAKE3SUMS goes,
+    // and one where a split file's part goes
+    h.write("sealed/BLAKE3SUMS/child", b"child");
+    let output = fails(h.stage("run-6", &[OsStr::new("put"), h.path("sealed").as_os_str()]));
     assert_eq!(
         stderr(&output),
-        "cloudlease stage: Data and data differ only in case; stage one of them under another name\n"
+        "cloudlease stage: BLAKE3SUMS is both a file and a directory; stage one of them under another name\n"
     );
-    assert!(h.fakes.keys("staging/run-3/").is_empty());
+    assert!(h.fakes.keys("staging/run-6/").is_empty());
+    h.write("parted/data", &bytes("data", 2_500_000));
+    h.write("parted/data.part-0000/child", b"child");
+    let output = fails(h.stage("run-7", &[OsStr::new("put"), h.path("parted").as_os_str()]));
+    assert_eq!(
+        stderr(&output),
+        "cloudlease stage: data.part-0000 is both a file and a directory; stage one of them under another name\n"
+    );
+    assert!(h.fakes.keys("staging/run-7/").is_empty());
 
     // so is a file named like a split part's working file, which a pull would write over
     h.write("working/data", &bytes("data", 2_500_000));
@@ -2351,9 +2382,9 @@ fn put_skips_matching_objects_and_restages_the_rest() {
     );
     assert_eq!(put_count(&h), 0);
 
-    // the same bytes under other metadata go again
-    h.fakes
-        .put("staging/run-1/a.bin", &body, &[("blake3", "other")]);
+    // the same bytes and CRC under other metadata go again
+    assert!(h.fakes.object("staging/run-1/a.bin").unwrap().crc.is_some());
+    h.fakes.set_meta("staging/run-1/a.bin", "blake3", "other");
     assert_eq!(
         stdout(&ok(h.put("run-1", &a, None))),
         "staged: staging/run-1/a.bin\n"

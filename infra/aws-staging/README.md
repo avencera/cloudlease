@@ -69,8 +69,10 @@ over 8 MiB is multipart.
 Reads and listing are there so a replacement Spot machine can see what an interrupted one
 already staged and carry on, listing an upload's parts so a rerun resumes a multipart upload
 instead of sending every part again, and deletes so a restaged file can drop parts it no
-longer has. The lifecycle rule removes everything else, including a multipart upload nobody
-resumed.
+longer has. Resuming a multipart upload needs the journal `put` keeps in `STAGE_STATE_DIR`,
+since the session cannot list a bucket's uploads to find it: a rerun on the same machine
+resumes, while a replacement machine without that journal starts the file's upload over.
+The lifecycle rule removes everything else, including a multipart upload nobody resumed.
 
 A machine of the run can still overwrite that run's objects, so nothing in the bucket is
 trusted on its own: `cloudlease stage seal` prints the BLAKE3 hash of the run's `BLAKE3SUMS`,
@@ -278,10 +280,11 @@ add `--force` to replace them. `--keep-parts` keeps the parts of each file the p
 joined file already in place that checks out is not joined again, so its parts come back
 only with `--force` as well.
 
-To pull on a host without the private key, sign there with `cloudlease pull sign "$RUN"`, copy
-the query it prints, and pull with it in `STAGE_SIGNED_QUERY` or a file named by
-`--signed-query-file`; `STAGE_KEY_PAIR_ID` and `STAGE_PRIVATE_KEY` are then not needed. The
-query expires like any other, after `STAGE_URL_HOURS`.
+To pull on a host without the private key, sign on a host that has it with
+`cloudlease pull sign "$RUN"`, copy the query it prints to the pull host, and pull with it in
+`STAGE_SIGNED_QUERY` or a file named by `--signed-query-file`; `STAGE_KEY_PAIR_ID` and
+`STAGE_PRIVATE_KEY` are then not needed. The query expires like any other, after
+`STAGE_URL_HOURS`.
 
 `cloudlease pull sign <run>` prints the signed query string alone, to append to
 `https://<domain>/staging/<run>/<name>?` for `curl` or a browser.

@@ -13,7 +13,7 @@ use blob_beam::upload::{
 use super::bucket::{Bucket, S3Error};
 use super::{PutOptions, StageEnv, StageError};
 use crate::output;
-use crate::types::{ObjectName, PartCount, PartIndex, check_landing};
+use crate::types::{ASSEMBLE_NAME, ObjectName, PartCount, PartIndex, SUMS_NAME, check_landing};
 
 /// One local file and the name it is staged as
 #[derive(Debug, Clone)]
@@ -53,9 +53,6 @@ pub(super) async fn put(
         Ok(meta) if meta.is_dir() => tree(path, name.as_deref(), &shown)?,
         _ => return Err(StageError::NotAFile(shown)),
     };
-    // a tree whose names cannot all land is refused before anything is sent
-    check_landing(sources.iter().map(|source| source.name.as_str())).map_err(StageError::Tree)?;
-
     let part_bytes = stage.part_bytes.get();
     let overwrite = if options.force {
         Overwrite::Always
@@ -65,6 +62,8 @@ pub(super) async fn put(
     let mut plan = UploadPlan::default();
     let mut keys = Vec::new();
     let mut shapes = Vec::new();
+    // every name seal will list for what this put sends, the manifests included
+    let mut landing = vec![SUMS_NAME.to_owned()];
     for source in &sources {
         let key = stage.root.key(source.name.as_str());
         let shown = source.path.display().to_string();
@@ -78,6 +77,7 @@ pub(super) async fn put(
                 digest: blake3_digest()?,
             });
             keys.push(key);
+            landing.push(source.name.as_str().to_owned());
             shapes.push((source.name.clone(), Shape::Whole));
             continue;
         }
@@ -104,6 +104,7 @@ pub(super) async fn put(
                 digest: blake3_digest()?,
             });
             keys.push(part_key);
+            landing.push(format!("{}{}", source.name, index.suffix()));
         }
         plan.whole_files.push(WholeFileDigest {
             jobs: group,
@@ -111,6 +112,15 @@ pub(super) async fn put(
         });
         shapes.push((source.name.clone(), Shape::Split(parts)));
     }
+    if shapes
+        .iter()
+        .any(|(_, shape)| matches!(shape, Shape::Split(_)))
+    {
+        landing.push(ASSEMBLE_NAME.to_owned());
+    }
+    // a tree whose names cannot all land, or that seal would refuse, is refused before
+    // anything is sent
+    check_landing(landing.iter().map(String::as_str)).map_err(StageError::Tree)?;
     // checked before any old shape goes, so a plan that cannot run changes nothing
     bucket.check_plan(&plan)?;
     // the old shape goes first, so a machine stopped partway leaves a name has refuses, never

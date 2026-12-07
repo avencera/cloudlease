@@ -269,6 +269,15 @@ impl Fakes {
         );
     }
 
+    /// Sets one metadata field of a stored object, keeping its body and CRC
+    pub fn set_meta(&self, key: &str, name: &str, value: &str) {
+        lock(&self.state.bucket)
+            .get_mut(key)
+            .expect("object to change")
+            .meta
+            .insert(name.to_owned(), value.to_owned());
+    }
+
     /// Multipart uploads begun and neither completed nor aborted
     pub fn open_uploads(&self) -> usize {
         lock(&self.state.uploads).len()
@@ -655,8 +664,12 @@ async fn s3(state: &State, request: Request<Incoming>) -> Response<FakeBody> {
             );
             let body: Vec<u8> = upload.parts.into_values().flatten().collect();
             let crc = Crc64Nvme::of(&body);
-            if sent.is_some_and(|sent| sent != crc) {
-                return s3_error(400, "BadDigest");
+            // an upload begun with a full-object CRC must close with it, so a client that
+            // drops it on completion fails here rather than passing on the CRC kept below
+            match sent {
+                Some(sent) if sent != crc => return s3_error(400, "BadDigest"),
+                None if upload.crc => return s3_error(400, "InvalidRequest"),
+                _ => {}
             }
             let checksum = if upload.crc {
                 format!(

@@ -127,7 +127,7 @@ another environment or Worker than `wrangler.jsonc` names.
 | `STAGE_CONCURRENCY` | `stage put`, `has`, `seal` | `32` requests in flight across every object of one command |
 | `STAGE_CHUNK_BYTES` | `stage put` | `134217728` (128 MiB) per multipart part, from 5 MiB to 5 GiB; a huge object takes larger parts to stay within 10,000 |
 | `STAGE_UPLOAD_MEMORY` | `stage put` | `4294967296` (4 GiB) of part buffers |
-| `STAGE_STATE_DIR` | `stage put` | `$XDG_STATE_HOME/cloudlease/stage-uploads`, else `$HOME/.local/state/cloudlease/stage-uploads`: where multipart upload journals live, so a rerun resumes |
+| `STAGE_STATE_DIR` | `stage put` | `$XDG_STATE_HOME/cloudlease/stage-uploads`, else `$HOME/.local/state/cloudlease/stage-uploads`: where multipart upload journals live, so a rerun with the same directory resumes (one without it starts over) |
 | `STAGE_BUCKET`, `STAGE_REGION`, `STAGE_PREFIX`, `STAGE_VPC_ENDPOINT` | `stage mint` | required; Terraform's `mint_env` output |
 | `STAGE_HOURS` | `stage mint` | `12`, from 1 to 36 |
 | `STAGE_DOMAIN`, `STAGE_KEY_PAIR_ID`, `STAGE_PRIVATE_KEY` | `pull`, `pull sign` | required; Terraform's `pull_env` output and the signer's key file. `pull` needs no key pair or key when given a signed query |
