@@ -2,7 +2,9 @@
 //! over one in-memory bucket:
 //!
 //! - S3, path-style: HeadObject, GetObject, PutObject, ListObjectsV2, DeleteObject and the
-//!   multipart calls, refusing any request without the minted session token as S3 would
+//!   multipart calls (ListParts and ListMultipartUploads included), checking and keeping each
+//!   object's full-object CRC-64/NVME as S3 does, and refusing any request without the minted
+//!   session token as S3 would
 //! - STS: GetFederationToken, recording what it was asked
 //! - a CloudFront origin that checks the signed query string against the public key and
 //!   serves byte ranges, with switches to ignore `Range` and to fail, cut or stall responses
@@ -22,6 +24,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use blob_beam::checksum::Crc64Nvme;
+use blob_beam::cloudfront::CloudFrontSigner;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::header::HeaderValue;
@@ -29,10 +33,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use rsa::pkcs1v15::{Signature, VerifyingKey};
-use rsa::pkcs8::DecodePublicKey;
-use rsa::sha2::Sha256;
-use rsa::signature::Verifier;
+use ring::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 
@@ -47,7 +48,13 @@ pub const EXPIRATION: &str = "2026-12-01T06:00:00Z";
 pub struct Object {
     pub body: Vec<u8>,
     pub meta: BTreeMap<String, String>,
+    /// The full-object CRC-64/NVME, when the object was written with one; an object an AWS
+    /// SDK upload left has none
+    pub crc: Option<Crc64Nvme>,
 }
+
+/// The CloudFront public key, as PKCS#1 DER
+type PublicKey = UnparsedPublicKey<Vec<u8>>;
 
 /// How the origin treats `Range`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,8 +70,6 @@ pub enum FaultKind {
     Status(u16),
     /// The headers and this many body bytes, then a broken connection
     Cut(usize),
-    /// The headers, then nothing ever again
-    Stall,
 }
 
 #[derive(Debug, Clone)]
@@ -80,6 +85,8 @@ pub struct Fault {
 /// One request the origin saw
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OriginRequest {
+    /// A HEAD (a size probe) rather than a GET
+    pub head: bool,
     pub key: String,
     pub range: Option<String>,
     pub status: u16,
@@ -90,6 +97,8 @@ struct Upload {
     key: String,
     meta: BTreeMap<String, String>,
     parts: BTreeMap<u32, Vec<u8>>,
+    /// Whether CreateMultipartUpload asked for a full-object CRC-64/NVME
+    crc: bool,
 }
 
 #[derive(Default)]
@@ -107,6 +116,12 @@ pub struct State {
     pub head_missing_forbidden: AtomicBool,
     /// ListObjectsV2 answers 403
     pub deny_lists: AtomicBool,
+    /// UploadPart never answers once this many parts have been let through, so a test can
+    /// kill an upload partway; 0 lets every part through
+    pub stall_parts_after: AtomicUsize,
+    parts_admitted: AtomicUsize,
+    /// Parts stored, across every upload
+    pub parts_stored: AtomicUsize,
     part_delay: Mutex<Duration>,
     parts_in_flight: AtomicUsize,
     pub max_parts_in_flight: AtomicUsize,
@@ -115,9 +130,6 @@ pub struct State {
     pub origin_mode: Mutex<Option<OriginMode>>,
     pub faults: Mutex<Vec<Fault>>,
     pub origin_log: Mutex<Vec<OriginRequest>>,
-    origin_delay: Mutex<Duration>,
-    origin_in_flight: AtomicUsize,
-    pub max_origin_in_flight: AtomicUsize,
     /// The statuses `spot/instance-action` answers in turn, then 404
     pub imds_script: Mutex<VecDeque<u16>>,
     pub imds_tokens_issued: AtomicUsize,
@@ -159,11 +171,15 @@ impl Fakes {
             .build()
             .unwrap();
         let state = Arc::new(State::default());
-        let public = VerifyingKey::<Sha256>::new(
-            rsa::PublicKey::from_public_key_pem(include_str!("../fixtures/signer.pub.pem"))
-                .unwrap(),
-        );
-        let public = Arc::new(public);
+        let signer = CloudFrontSigner::from_pem(
+            include_str!("../fixtures/signer.pem"),
+            KEY_PAIR_ID.parse().unwrap(),
+        )
+        .unwrap();
+        let public = Arc::new(UnparsedPublicKey::new(
+            &RSA_PKCS1_2048_8192_SHA256,
+            signer.public_key_der().to_vec(),
+        ));
         let mut urls = Vec::new();
         for role in [Role::S3, Role::Sts, Role::Origin, Role::Imds] {
             let listener = runtime
@@ -214,6 +230,13 @@ impl Fakes {
         lock(&self.state.bucket).get(key).cloned()
     }
 
+    /// An object's user metadata without the write ID blob-beam tags every write with
+    pub fn meta(&self, key: &str) -> Option<BTreeMap<String, String>> {
+        let mut meta = self.object(key)?.meta;
+        meta.remove("blob-beam-write");
+        Some(meta)
+    }
+
     pub fn body(&self, key: &str) -> Option<Vec<u8>> {
         self.object(key).map(|object| object.body)
     }
@@ -230,6 +253,7 @@ impl Fakes {
             .collect()
     }
 
+    /// Stores an object without a CRC-64/NVME, as an AWS SDK upload with CRC32 parts left it
     pub fn put(&self, key: &str, body: &[u8], meta: &[(&str, &str)]) {
         let meta = meta
             .iter()
@@ -240,8 +264,14 @@ impl Fakes {
             Object {
                 body: body.to_vec(),
                 meta,
+                crc: None,
             },
         );
+    }
+
+    /// Multipart uploads begun and neither completed nor aborted
+    pub fn open_uploads(&self) -> usize {
+        lock(&self.state.uploads).len()
     }
 
     /// Copies every object under `from` to the same name under `to`
@@ -261,10 +291,6 @@ impl Fakes {
         *lock(&self.state.part_delay) = delay;
     }
 
-    pub fn set_origin_delay(&self, delay: Duration) {
-        *lock(&self.state.origin_delay) = delay;
-    }
-
     pub fn set_origin_mode(&self, mode: OriginMode) {
         *lock(&self.state.origin_mode) = Some(mode);
     }
@@ -273,12 +299,15 @@ impl Fakes {
         lock(&self.state.faults).push(fault);
     }
 
-    pub fn clear_faults(&self) {
-        lock(&self.state.faults).clear();
-    }
-
     pub fn s3_log(&self) -> Vec<String> {
         lock(&self.state.s3_log).clone()
+    }
+
+    /// The origin's GETs, without the HEADs that probe a size
+    pub fn origin_gets(&self) -> Vec<OriginRequest> {
+        let mut gets = self.origin_log();
+        gets.retain(|request| !request.head);
+        gets
     }
 
     pub fn origin_log(&self) -> Vec<OriginRequest> {
@@ -304,7 +333,6 @@ pub enum FakeBody {
     Full(Option<Bytes>),
     /// Some bytes, then a pause so hyper flushes them, then a failure that drops the connection
     Cut(Option<Bytes>, Pin<Box<tokio::time::Sleep>>),
-    Stall,
 }
 
 impl Body for FakeBody {
@@ -324,7 +352,6 @@ impl Body for FakeBody {
                     .poll(context)
                     .map(|()| Some(Err(io::Error::other("cut")))),
             },
-            Self::Stall => Poll::Pending,
         }
     }
 
@@ -332,7 +359,7 @@ impl Body for FakeBody {
         match self {
             Self::Full(Some(bytes)) => SizeHint::with_exact(bytes.len() as u64),
             Self::Full(None) => SizeHint::with_exact(0),
-            Self::Cut(..) | Self::Stall => SizeHint::default(),
+            Self::Cut(..) => SizeHint::default(),
         }
     }
 }
@@ -480,7 +507,15 @@ async fn s3(state: &State, request: Request<Incoming>) -> Response<FakeBody> {
                 "content-length",
                 &object.body.len().to_string(),
             );
-            header(&mut response, "etag", "\"etag\"");
+            header(&mut response, "etag", &etag(&object.body));
+            let checksum_mode = request
+                .headers()
+                .get("x-amz-checksum-mode")
+                .is_some_and(|value| value == "ENABLED");
+            if let (true, Some(crc)) = (checksum_mode, object.crc) {
+                header(&mut response, "x-amz-checksum-crc64nvme", &crc.to_base64());
+                header(&mut response, "x-amz-checksum-type", "FULL_OBJECT");
+            }
             for (name, value) in &object.meta {
                 response.headers_mut().insert(
                     hyper::header::HeaderName::from_bytes(format!("x-amz-meta-{name}").as_bytes())
@@ -489,6 +524,14 @@ async fn s3(state: &State, request: Request<Incoming>) -> Response<FakeBody> {
                 );
             }
             response
+        }
+        Method::GET if key.is_empty() && params.contains_key("uploads") => {
+            lock(&state.s3_log).push("LISTUPLOADS".to_owned());
+            list_uploads(state, &params)
+        }
+        Method::GET if params.contains_key("uploadId") => {
+            op("LISTPARTS");
+            list_parts(state, &params["uploadId"])
         }
         Method::GET if key.is_empty() => {
             let prefix = params.get("prefix").cloned().unwrap_or_default();
@@ -508,20 +551,31 @@ async fn s3(state: &State, request: Request<Incoming>) -> Response<FakeBody> {
         Method::PUT if params.contains_key("uploadId") => {
             let number: u32 = params["partNumber"].parse().unwrap();
             op(&format!("PART{number}"));
+            let limit = state.stall_parts_after.load(Ordering::SeqCst);
+            if limit > 0 && state.parts_admitted.fetch_add(1, Ordering::SeqCst) >= limit {
+                std::future::pending::<()>().await;
+            }
             let in_flight = state.parts_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             state
                 .max_parts_in_flight
                 .fetch_max(in_flight, Ordering::SeqCst);
             let delay = *lock(&state.part_delay);
             let id = params["uploadId"].clone();
+            let sent = crc_header(&request);
             let body = read_body(request).await;
             tokio::time::sleep(delay).await;
             state.parts_in_flight.fetch_sub(1, Ordering::SeqCst);
+            let crc = Crc64Nvme::of(&body);
+            if sent.is_some_and(|sent| sent != crc) {
+                return s3_error(400, "BadDigest");
+            }
             match lock(&state.uploads).get_mut(&id) {
                 Some(upload) => {
-                    upload.parts.insert(number, body);
                     let mut response = respond(200, "");
-                    header(&mut response, "etag", &format!("\"etag-{number}\""));
+                    header(&mut response, "etag", &etag(&body));
+                    header(&mut response, "x-amz-checksum-crc64nvme", &crc.to_base64());
+                    upload.parts.insert(number, body);
+                    state.parts_stored.fetch_add(1, Ordering::SeqCst);
                     response
                 }
                 None => s3_error(404, "NoSuchUpload"),
@@ -530,10 +584,26 @@ async fn s3(state: &State, request: Request<Incoming>) -> Response<FakeBody> {
         Method::PUT => {
             op("PUT");
             let meta = user_meta(&request);
+            let sent = crc_header(&request);
             let body = read_body(request).await;
-            lock(&state.bucket).insert(key, Object { body, meta });
+            let crc = Crc64Nvme::of(&body);
+            if sent.is_some_and(|sent| sent != crc) {
+                return s3_error(400, "BadDigest");
+            }
             let mut response = respond(200, "");
-            header(&mut response, "etag", "\"etag\"");
+            header(&mut response, "etag", &etag(&body));
+            if sent.is_some() {
+                header(&mut response, "x-amz-checksum-crc64nvme", &crc.to_base64());
+                header(&mut response, "x-amz-checksum-type", "FULL_OBJECT");
+            }
+            lock(&state.bucket).insert(
+                key,
+                Object {
+                    body,
+                    meta,
+                    crc: sent,
+                },
+            );
             response
         }
         Method::POST if params.contains_key("uploads") => {
@@ -543,12 +613,17 @@ async fn s3(state: &State, request: Request<Incoming>) -> Response<FakeBody> {
                 state.next_upload.fetch_add(1, Ordering::SeqCst)
             );
             let meta = user_meta(&request);
+            let crc = request
+                .headers()
+                .get("x-amz-checksum-algorithm")
+                .is_some_and(|value| value == "CRC64NVME");
             lock(&state.uploads).insert(
                 id.clone(),
                 Upload {
                     key: key.clone(),
                     meta,
                     parts: BTreeMap::new(),
+                    crc,
                 },
             );
             respond(
@@ -562,6 +637,7 @@ async fn s3(state: &State, request: Request<Incoming>) -> Response<FakeBody> {
         Method::POST if params.contains_key("uploadId") => {
             op("COMPLETE");
             let id = params["uploadId"].clone();
+            let sent = crc_header(&request);
             let listed = String::from_utf8(read_body(request).await).unwrap();
             let numbers: Vec<u32> = listed
                 .split("<PartNumber>")
@@ -577,19 +653,34 @@ async fn s3(state: &State, request: Request<Incoming>) -> Response<FakeBody> {
                 upload.parts.keys().copied().collect::<Vec<_>>(),
                 "complete must list every part in order"
             );
-            let body = upload.parts.into_values().flatten().collect();
+            let body: Vec<u8> = upload.parts.into_values().flatten().collect();
+            let crc = Crc64Nvme::of(&body);
+            if sent.is_some_and(|sent| sent != crc) {
+                return s3_error(400, "BadDigest");
+            }
+            let checksum = if upload.crc {
+                format!(
+                    "<ChecksumCRC64NVME>{}</ChecksumCRC64NVME><ChecksumType>FULL_OBJECT</ChecksumType>",
+                    crc.to_base64()
+                )
+            } else {
+                String::new()
+            };
+            let tag = etag(&body);
             lock(&state.bucket).insert(
                 key.clone(),
                 Object {
                     body,
                     meta: upload.meta,
+                    crc: upload.crc.then_some(crc),
                 },
             );
             respond(
                 200,
                 format!(
-                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CompleteMultipartUploadResult><Bucket>{BUCKET}</Bucket><Key>{}</Key><ETag>\"etag\"</ETag></CompleteMultipartUploadResult>",
-                    xml_escape(&key)
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CompleteMultipartUploadResult><Bucket>{BUCKET}</Bucket><Key>{}</Key><ETag>{}</ETag>{checksum}</CompleteMultipartUploadResult>",
+                    xml_escape(&key),
+                    xml_escape(&tag)
                 ),
             )
         }
@@ -609,6 +700,67 @@ async fn s3(state: &State, request: Request<Incoming>) -> Response<FakeBody> {
         }
         _ => s3_error(405, "MethodNotAllowed"),
     }
+}
+
+// an ETag that changes with the bytes, as S3's do
+fn etag(body: &[u8]) -> String {
+    format!("\"{}\"", &blake3::hash(body).to_hex()[..32])
+}
+
+fn crc_header(request: &Request<Incoming>) -> Option<Crc64Nvme> {
+    let value = request.headers().get("x-amz-checksum-crc64nvme")?;
+    Some(Crc64Nvme::from_base64(value.to_str().unwrap()).unwrap())
+}
+
+fn list_parts(state: &State, id: &str) -> Response<FakeBody> {
+    let uploads = lock(&state.uploads);
+    let Some(upload) = uploads.get(id) else {
+        return s3_error(404, "NoSuchUpload");
+    };
+    let parts: String = upload
+        .parts
+        .iter()
+        .map(|(number, body)| {
+            format!(
+                "<Part><PartNumber>{number}</PartNumber><ETag>{}</ETag><Size>{}</Size><ChecksumCRC64NVME>{}</ChecksumCRC64NVME></Part>",
+                xml_escape(&etag(body)),
+                body.len(),
+                Crc64Nvme::of(body).to_base64()
+            )
+        })
+        .collect();
+    respond(
+        200,
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListPartsResult><Bucket>{BUCKET}</Bucket><Key>{}</Key><UploadId>{id}</UploadId><IsTruncated>false</IsTruncated>{parts}</ListPartsResult>",
+            xml_escape(&upload.key)
+        ),
+    )
+}
+
+fn list_uploads(state: &State, params: &HashMap<String, String>) -> Response<FakeBody> {
+    let prefix = params.get("prefix").cloned().unwrap_or_default();
+    let uploads = lock(&state.uploads);
+    let mut listed: Vec<(&String, &Upload)> = uploads
+        .iter()
+        .filter(|(_, upload)| upload.key.starts_with(&prefix))
+        .collect();
+    listed.sort_by(|a, b| (&a.1.key, a.0).cmp(&(&b.1.key, b.0)));
+    let body: String = listed
+        .iter()
+        .map(|(id, upload)| {
+            format!(
+                "<Upload><Key>{}</Key><UploadId>{id}</UploadId><Initiated>2026-12-01T00:00:00.000Z</Initiated></Upload>",
+                xml_escape(&upload.key)
+            )
+        })
+        .collect();
+    respond(
+        200,
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListMultipartUploadsResult><Bucket>{BUCKET}</Bucket><IsTruncated>false</IsTruncated>{body}</ListMultipartUploadsResult>"
+        ),
+    )
 }
 
 // three keys a page, or fewer when max-keys asks, so every listing pages
@@ -689,7 +841,7 @@ fn cloudfront_decode(text: &str) -> Option<Vec<u8>> {
 }
 
 // whether the query opens `key`, as CloudFront would check it
-fn signed(public: &VerifyingKey<Sha256>, key: &str, params: &HashMap<String, String>) -> bool {
+fn signed(public: &PublicKey, key: &str, params: &HashMap<String, String>) -> bool {
     if params.get("Key-Pair-Id").map(String::as_str) != Some(KEY_PAIR_ID)
         || params.get("Hash-Algorithm").map(String::as_str) != Some("SHA256")
     {
@@ -699,9 +851,6 @@ fn signed(public: &VerifyingKey<Sha256>, key: &str, params: &HashMap<String, Str
         params.get("Policy").and_then(|p| cloudfront_decode(p)),
         params.get("Signature").and_then(|s| cloudfront_decode(s)),
     ) else {
-        return false;
-    };
-    let Ok(signature) = Signature::try_from(signature.as_slice()) else {
         return false;
     };
     if public.verify(&policy, &signature).is_err() {
@@ -740,7 +889,7 @@ fn requested_range(range: Option<&str>, len: u64) -> Option<Result<(u64, u64), (
 
 async fn origin(
     state: &State,
-    public: &VerifyingKey<Sha256>,
+    public: &PublicKey,
     request: Request<Incoming>,
 ) -> Response<FakeBody> {
     let key = percent_decode(request.uri().path().trim_start_matches('/'));
@@ -749,8 +898,10 @@ async fn origin(
         .get("range")
         .map(|value| value.to_str().unwrap().to_owned());
     let params = query(&request);
+    let is_head = request.method() == Method::HEAD;
     let log = |status: u16| {
         lock(&state.origin_log).push(OriginRequest {
+            head: is_head,
             key: key.clone(),
             range: range.clone(),
             status,
@@ -764,14 +915,6 @@ async fn origin(
         log(404);
         return respond(404, "NoSuchKey");
     };
-    let in_flight = state.origin_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-    state
-        .max_origin_in_flight
-        .fetch_max(in_flight, Ordering::SeqCst);
-    let delay = *lock(&state.origin_delay);
-    tokio::time::sleep(delay).await;
-    state.origin_in_flight.fetch_sub(1, Ordering::SeqCst);
-
     let len = object.body.len() as u64;
     let mode = lock(&state.origin_mode).unwrap_or(OriginMode::Ranges);
     let span = match mode {
@@ -785,7 +928,8 @@ async fn origin(
     let fault = {
         let mut faults = lock(&state.faults);
         let hit = faults.iter_mut().find(|fault| {
-            fault.key == key
+            !is_head
+                && fault.key == key
                 && fault.offset.is_none_or(|offset| offset == start)
                 && fault.times != Some(0)
         });
@@ -823,19 +967,12 @@ async fn origin(
     if mode == OriginMode::Ranges {
         header(&mut response, "accept-ranges", "bytes");
     }
-    match fault {
-        Some(FaultKind::Cut(sent)) => {
-            header(&mut response, "content-length", &declared.to_string());
-            *response.body_mut() = FakeBody::Cut(
-                Some(Bytes::from(body[..sent.min(declared)].to_vec())),
-                Box::pin(tokio::time::sleep(Duration::from_millis(50))),
-            );
-        }
-        Some(FaultKind::Stall) => {
-            header(&mut response, "content-length", &declared.to_string());
-            *response.body_mut() = FakeBody::Stall;
-        }
-        _ => {}
+    if let Some(FaultKind::Cut(sent)) = fault {
+        header(&mut response, "content-length", &declared.to_string());
+        *response.body_mut() = FakeBody::Cut(
+            Some(Bytes::from(body[..sent.min(declared)].to_vec())),
+            Box::pin(tokio::time::sleep(Duration::from_millis(50))),
+        );
     }
     response
 }

@@ -1,16 +1,13 @@
 //! CloudFront signed URLs: one custom policy covers every object of a run, so a single
 //! signature opens them all
+//!
+//! blob-beam signs; cloudlease keeps its own stricter rules for the domain, the key pair ID and
+//! the key file, so a value blob-beam would take but CloudFront never issues is refused
 
 use std::path::Path;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
-use rsa::PrivateKey;
-use rsa::pkcs1::DecodeRsaPrivateKey;
-use rsa::pkcs1v15::SigningKey;
-use rsa::pkcs8::DecodePrivateKey;
-use rsa::sha2::Sha256;
-use rsa::signature::{SignatureEncoding, Signer};
+use blob_beam::cloudfront::{CloudFrontSigner, SignedQuery};
+use blob_beam::stage::{StageDomain, StagePrefix as BeamPrefix, StageRun, run_resource};
 use thiserror::Error;
 
 use crate::types::{RunName, StagePrefix};
@@ -83,12 +80,17 @@ pub struct KeyError {
     pub reason: String,
 }
 
-/// What signs a run's policy: the RSA key, its CloudFront ID and the distribution's domain
-#[derive(Debug, Clone)]
+/// A policy blob-beam could not sign
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("cannot sign the policy: {0}")]
+pub struct SignError(pub String);
+
+/// What signs a run's policy: the RSA key with its CloudFront ID, and the distribution's
+/// domain
+#[derive(Debug)]
 pub struct UrlSigner {
-    key: SigningKey<Sha256>,
-    key_pair_id: KeyPairId,
-    domain: Domain,
+    signer: CloudFrontSigner,
+    domain: StageDomain,
 }
 
 impl UrlSigner {
@@ -102,21 +104,25 @@ impl UrlSigner {
         key_pair_id: KeyPairId,
         domain: Domain,
     ) -> Result<Self, KeyError> {
-        let fail = |reason: &str| KeyError {
+        let fail = |reason: String| KeyError {
             path: path.display().to_string(),
-            reason: reason.to_owned(),
+            reason,
         };
         if pem.contains("ENCRYPTED") {
-            return Err(fail("it is encrypted"));
+            return Err(fail("it is encrypted".to_owned()));
         }
-        let key = PrivateKey::from_pkcs8_pem(pem)
-            .or_else(|_| PrivateKey::from_pkcs1_pem(pem))
-            .map_err(|error| fail(&error.to_string()))?;
-        Ok(Self {
-            key: SigningKey::new(key),
-            key_pair_id,
-            domain,
-        })
+        // both parse: ours are stricter than blob-beam's rules
+        let key_pair_id = key_pair_id
+            .as_str()
+            .parse()
+            .map_err(|error| fail(format!("{error:#}")))?;
+        let domain = domain
+            .as_str()
+            .parse()
+            .map_err(|error| fail(format!("{error:#}")))?;
+        let signer = CloudFrontSigner::from_pem(pem, key_pair_id)
+            .map_err(|error| fail(format!("{error:#}")))?;
+        Ok(Self { signer, domain })
     }
 
     /// The query string that opens every object of `run` until `expires` (Unix seconds):
@@ -124,46 +130,24 @@ impl UrlSigner {
     ///
     /// The signature is RSASSA-PKCS1-v1_5 with SHA-256 over the policy's bytes, as
     /// `openssl dgst -sha256 -sign` makes it
-    pub fn query(&self, prefix: &StagePrefix, run: &RunName, expires: u64) -> String {
-        let policy = format!(
-            r#"{{"Statement":[{{"Resource":"https://{}/{prefix}{run}/*","Condition":{{"DateLessThan":{{"AWS:EpochTime":{expires}}}}}}}]}}"#,
-            self.domain.as_str()
-        );
-        let signature = self.key.sign(policy.as_bytes()).to_bytes();
-        format!(
-            "Policy={}&Signature={}&Key-Pair-Id={}&Hash-Algorithm=SHA256",
-            cloudfront_base64(policy.as_bytes()),
-            cloudfront_base64(&signature),
-            self.key_pair_id.as_str()
-        )
+    pub fn query(
+        &self,
+        prefix: &StagePrefix,
+        run: &RunName,
+        expires: u64,
+    ) -> Result<SignedQuery, SignError> {
+        let fail = |error: eyre::Report| SignError(format!("{error:#}"));
+        let prefix: BeamPrefix = prefix.as_str().parse().map_err(fail)?;
+        let run: StageRun = run.as_str().parse().map_err(fail)?;
+        self.signer
+            .sign_query(&run_resource(&self.domain, &prefix, &run), expires)
+            .map_err(fail)
     }
-}
-
-/// CloudFront's URL-safe base64: standard base64 with padding, then `+` → `-`, `=` → `_` and
-/// `/` → `~`
-pub fn cloudfront_base64(bytes: &[u8]) -> String {
-    STANDARD
-        .encode(bytes)
-        .chars()
-        .map(|c| match c {
-            '+' => '-',
-            '=' => '_',
-            '/' => '~',
-            other => other,
-        })
-        .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Domain, KeyPairId, cloudfront_base64};
-
-    #[test]
-    fn base64_swaps_the_three_url_unsafe_characters() {
-        // 0xfb 0xff encodes as "+/8=" in standard base64
-        assert_eq!(cloudfront_base64(&[0xfb, 0xff]), "-~8_");
-        assert_eq!(cloudfront_base64(b"abc"), "YWJj");
-    }
+    use super::{Domain, KeyPairId};
 
     #[test]
     fn domains_and_key_ids_stay_plain() {

@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
 
+use blob_beam::SafeRelPath;
+use blob_beam::bulk::check_layout;
 use thiserror::Error;
 
 /// The manifest `seal` writes, which no staged name may take
@@ -15,8 +17,12 @@ pub const SUMS_NAME: &str = "BLAKE3SUMS";
 /// The manifest of split files `seal` writes, which no staged name may take
 pub const ASSEMBLE_NAME: &str = "ASSEMBLE";
 
-/// The directory `pull` keeps partial downloads in, inside its output tree
+/// The directory older pulls kept partial downloads in, still reserved so a run never lands
+/// files among an old pull's leftovers
 pub const PULL_STATE_DIR: &str = ".pull";
+
+/// The lock file a pull holds in its output directory, which no staged name may take
+pub const PULL_LOCK_NAME: &str = ".cloudlease-pull.lock";
 
 /// The largest part index and part count a split file can have, set by its 4-digit suffix
 pub const MAX_PART_INDEX: u16 = 9999;
@@ -38,12 +44,19 @@ fn has_dot_segment(raw: &str) -> bool {
         .any(|segment| segment == "." || segment == "..")
 }
 
-// any case of `.pull` counts, since a case-insensitive file system makes `.PULL` the same
-// directory
-fn is_pull_state(raw: &str) -> bool {
+// any case counts, since a case-insensitive file system makes `.PULL` the same directory
+fn first_segment_is(raw: &str, reserved: &str) -> bool {
     raw.split('/')
         .next()
-        .is_some_and(|first| first.eq_ignore_ascii_case(PULL_STATE_DIR))
+        .is_some_and(|first| first.eq_ignore_ascii_case(reserved))
+}
+
+fn is_pull_state(raw: &str) -> bool {
+    first_segment_is(raw, PULL_STATE_DIR)
+}
+
+fn is_pull_lock(raw: &str) -> bool {
+    first_segment_is(raw, PULL_LOCK_NAME)
 }
 
 // splits `<base>.part-NNNN` at the last suffix, as `\.part-([0-9]{4})$` matches; the base may be
@@ -63,15 +76,19 @@ pub enum TreeConflict {
     /// A file is also another path's directory, so one would land inside the other
     #[error("{0} is both a file and a directory")]
     FileAndDirectory(String),
-    /// Two paths differ only in the case of their letters, so a case-insensitive file system
-    /// lands both in one place
+    /// Two paths, or two of their directories, differ only in the case of their letters, so
+    /// a case-insensitive file system lands both in one place
     #[error("{0} and {1} differ only in case")]
     Case(String, String),
+    /// A path is the working file blob-beam keeps beside another while downloading it
+    #[error("{0}")]
+    Layout(String),
 }
 
 /// Refuses paths that would collide once they land: a path that is also a directory of
-/// another, or two paths equal but for ASCII case, ancestors included, so `Dir` and
-/// `dir/file` collide as well
+/// another, two paths equal but for ASCII case, ancestors included, so `Dir` and `dir/file`
+/// collide as well, and two spellings of one directory, so `Data/a` and `data/b` collide too
+/// (a case-insensitive file system would land both in whichever spelling came first)
 pub fn check_tree<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<(), TreeConflict> {
     let paths: Vec<&str> = paths.into_iter().collect();
     let mut folded: HashMap<String, &str> = HashMap::with_capacity(paths.len());
@@ -83,14 +100,42 @@ pub fn check_tree<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<(), Tr
         }
     }
     // in the paths' order, so the same run is always refused with the same message
-    for path in paths {
+    for path in &paths {
         for (slash, _) in path.match_indices('/') {
             if let Some(file) = folded.get(&path[..slash].to_ascii_lowercase()) {
                 return Err(TreeConflict::FileAndDirectory((*file).to_owned()));
             }
         }
     }
+    let mut directories: HashMap<String, &str> = HashMap::new();
+    for path in paths {
+        for (slash, _) in path.match_indices('/') {
+            let directory = &path[..slash];
+            if let Some(other) = directories.insert(directory.to_ascii_lowercase(), directory)
+                && other != directory
+            {
+                return Err(TreeConflict::Case(other.to_owned(), directory.to_owned()));
+            }
+        }
+    }
     Ok(())
+}
+
+/// [`check_tree`], then blob-beam's own layout check, which also refuses a path that is
+/// another's working file (`<path>.blob-beam.part` and the like), so every run `seal` writes
+/// is one `pull` lands
+///
+/// Every staged and manifest name is a [`SafeRelPath`] already; one that somehow is not is
+/// refused as a layout conflict rather than skipped
+pub fn check_landing<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<(), TreeConflict> {
+    let paths: Vec<&str> = paths.into_iter().collect();
+    check_tree(paths.iter().copied())?;
+    let safe = paths
+        .iter()
+        .map(|path| path.parse::<SafeRelPath>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| TreeConflict::Layout(format!("{error:#}")))?;
+    check_layout(&safe).map_err(|error| TreeConflict::Layout(format!("{error:#}")))
 }
 
 /// A staging run: letters, digits, '.', '_' and '-', not starting with '.'
@@ -162,10 +207,13 @@ pub enum ObjectNameError {
     /// Ending in `.part-NNNN`, which split files' parts use
     #[error("names ending in .part-NNNN are reserved for split files: {0}")]
     PartSuffix(String),
-    /// `.pull` or under `.pull/` in any case, where pull keeps partial downloads and so
-    /// refuses the run
+    /// `.pull` or under `.pull/` in any case, where older pulls kept partial downloads and
+    /// so pull refuses the run
     #[error("names under .pull are reserved for pull's partial downloads: {0}")]
     PullState(String),
+    /// `.cloudlease-pull.lock` or under it in any case, the lock pull holds in its output
+    #[error("{PULL_LOCK_NAME} is reserved for pull's lock: {0}")]
+    PullLock(String),
 }
 
 impl ObjectName {
@@ -185,6 +233,9 @@ impl ObjectName {
         }
         if is_pull_state(raw) {
             return Err(ObjectNameError::PullState(raw.to_owned()));
+        }
+        if is_pull_lock(raw) {
+            return Err(ObjectNameError::PullLock(raw.to_owned()));
         }
         Ok(Self(raw.to_owned()))
     }
@@ -210,7 +261,7 @@ impl Display for ObjectName {
 }
 
 /// A name a pulled `BLAKE3SUMS` line may carry: a path that stays inside the output tree
-/// and out of pull's own `.pull` state
+/// and off the names pull reserves (`.pull` and its lock)
 ///
 /// Unlike [`ObjectName`] it allows `ASSEMBLE` and `.part-NNNN` names, which a sealed run
 /// lists, and refuses `BLAKE3SUMS`, which no run lists
@@ -225,7 +276,12 @@ pub struct ManifestNameError(pub String);
 impl ManifestName {
     /// Parses a manifest name
     pub fn parse(raw: &str) -> Result<Self, ManifestNameError> {
-        if is_segmented(raw) && !has_dot_segment(raw) && !is_pull_state(raw) && raw != SUMS_NAME {
+        let valid = is_segmented(raw)
+            && !has_dot_segment(raw)
+            && !is_pull_state(raw)
+            && !is_pull_lock(raw)
+            && raw != SUMS_NAME;
+        if valid {
             Ok(Self(raw.to_owned()))
         } else {
             Err(ManifestNameError(raw.to_owned()))
@@ -642,6 +698,14 @@ mod tests {
             (".pull/x", ObjectNameError::PullState(".pull/x".into())),
             (".PULL", ObjectNameError::PullState(".PULL".into())),
             (".Pull/foo", ObjectNameError::PullState(".Pull/foo".into())),
+            (
+                ".cloudlease-pull.lock",
+                ObjectNameError::PullLock(".cloudlease-pull.lock".into()),
+            ),
+            (
+                ".CloudLease-Pull.LOCK/x",
+                ObjectNameError::PullLock(".CloudLease-Pull.LOCK/x".into()),
+            ),
         ];
         for (raw, expected) in cases {
             assert_eq!(ObjectName::parse(raw).unwrap_err(), expected, "{raw:?}");
@@ -682,6 +746,8 @@ mod tests {
             ".pull/x",
             ".PULL",
             ".Pull/foo",
+            ".cloudlease-pull.lock",
+            ".CLOUDLEASE-PULL.LOCK",
             "BLAKE3SUMS",
             "a//b",
             "a/./b",
@@ -698,9 +764,13 @@ mod tests {
     fn trees_refuse_nesting_and_case_collisions() {
         use super::{TreeConflict, check_tree};
 
-        assert_eq!(check_tree(["a/b", "a/c", "b", "A/d"]), Ok(()));
+        assert_eq!(
+            check_tree(["a/b", "a/c", "b", "C/d", "c/e.bin"]),
+            Err(TreeConflict::Case("C".into(), "c".into()))
+        );
+        assert_eq!(check_tree(["a/b", "a/c", "B", "c/d"]), Ok(()));
         assert_eq!(check_tree([]), Ok(()));
-        let cases: [(&[&str], TreeConflict); 5] = [
+        let cases: [(&[&str], TreeConflict); 7] = [
             (&["a", "a/b"], TreeConflict::FileAndDirectory("a".into())),
             (
                 &["a/b/c", "a/b"],
@@ -718,6 +788,15 @@ mod tests {
                 &["x/Dir", "X/dir/f"],
                 TreeConflict::FileAndDirectory("x/Dir".into()),
             ),
+            // two spellings of one directory land in whichever came first
+            (
+                &["Data/a", "data/b"],
+                TreeConflict::Case("Data".into(), "data".into()),
+            ),
+            (
+                &["a/Sub/x", "a/sub/y"],
+                TreeConflict::Case("a/Sub".into(), "a/sub".into()),
+            ),
         ];
         for (paths, expected) in cases {
             assert_eq!(
@@ -731,6 +810,22 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "Report.bin and report.bin differ only in case"
+        );
+    }
+
+    #[test]
+    fn landing_also_refuses_download_working_files() {
+        use super::{TreeConflict, check_landing};
+
+        assert_eq!(check_landing(["a", "a.part", "b/c"]), Ok(()));
+        let Err(TreeConflict::Layout(message)) = check_landing(["big", "BIG.blob-beam.partial"])
+        else {
+            panic!("a working file in another case must collide");
+        };
+        assert!(message.contains("working file of big"), "{message}");
+        assert_eq!(
+            check_landing(["Data/a", "data/b"]),
+            Err(TreeConflict::Case("Data".into(), "data".into()))
         );
     }
 

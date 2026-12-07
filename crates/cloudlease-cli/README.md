@@ -9,8 +9,9 @@ The `cloudlease` binary has two families of commands:
 - the operations commands (`stage`, `pull`, `scratch` and `deploy`) stage a run's outputs
   from an AWS machine into the staging bucket, pull a sealed run through CloudFront, mount
   build scratch on a machine and deploy the machines Worker behind a config guard. They need
-  no other tool for staging or pulling: S3, STS, the instance metadata service and BLAKE3
-  hashing are all built in
+  no other tool for staging or pulling: STS and the instance metadata service are built in,
+  and [blob-beam](https://crates.io/crates/blob-beam) does the S3 uploads, the CloudFront
+  downloads, the URL signature and the BLAKE3 hashing
 
 ## Install
 
@@ -83,12 +84,12 @@ access. They exit with a stable class: 0 success, 2 usage, 3 authentication, 4 n
 
 | Command | Runs on | Does |
 |---|---|---|
-| `cloudlease stage put <file> [<name>]` | machine | uploads a finished output with its BLAKE3 hash, skipping one already staged unchanged; over 24 GiB it goes up as parts |
+| `cloudlease stage put <file-or-dir> [<name>]` | machine | uploads a finished file, or every file of a directory, with its BLAKE3 hash, skipping each object already staged unchanged and resuming an interrupted multipart upload; over 24 GiB a file goes up as parts |
 | `cloudlease stage has <name>` | machine | exits 0 when the name is staged in full, 1 when not |
 | `cloudlease stage seal` | machine | writes the run's `BLAKE3SUMS` (and `ASSEMBLE`) and prints the manifest's BLAKE3 hash |
 | `cloudlease stage watch [<flag>]` | machine | waits for EC2's Spot interruption notice, then creates the flag file |
 | `cloudlease stage mint <run> <env-file>` | operator | writes one run's temporary staging credentials as an env file (mode 600; `-` for stdout) |
-| `cloudlease pull <run> <out-dir>` | operator | pulls a sealed run, checking every file; rerun it to finish a failed pull |
+| `cloudlease pull <run> <out-dir>` | operator or pull host | pulls a sealed run, checking every file; rerun it to finish a failed pull |
 | `cloudlease pull sign <run>` | operator | prints the signed query string that opens every object of the run |
 | `cloudlease scratch [<mount>]` | machine, as root | stripes instance store into RAID 0, formats it ext4 and mounts it (default `/scratch`), or makes a directory on the root volume when there is none |
 | `cloudlease deploy check <dir>` | operator | refuses a deploy directory Wrangler would read another config from |
@@ -99,6 +100,13 @@ access. They exit with a stable class: 0 success, 2 usage, 3 authentication, 4 n
 a usage error included, exits 1 with one line on stderr, as the scripts they replaced did, and
 `stage has` exits 1 for a name not staged in full. They refuse `--config`, `--profile` and
 `--json`, which only the queue operator commands read.
+
+`stage put` takes `--force` (upload even objects that match), `--concurrency`, `--part-size`,
+`--upload-memory`, `--max-open-uploads`, `--small-streams`, `--hash-ahead` and
+`--state-dir`. `pull` takes `--no-verify` (skip each file's hash; the manifests are still
+checked), `--keep-parts` (keep a split file's parts beside it), `--force` (download every file
+again), `--small-streams`, `--connections`, `--signed-query-file` (a query `pull sign`
+printed, so the pull host needs no private key) and `--write-mode direct|buffered`.
 
 `deploy` also refuses a shell that sets `CLOUDFLARE_ENV` or `WRANGLER_CI_OVERRIDE_NAME`, or a
 `.env` or `.env.local` in the working directory that sets one, since Wrangler would then deploy
@@ -113,15 +121,21 @@ another environment or Worker than `wrangler.jsonc` names.
 | `STAGE_BUCKET`, `STAGE_RUN` and the `AWS_*` credentials | `stage put`, `has`, `seal` | required; `stage mint` writes them with `STAGE_REGION` and `STAGE_PREFIX` |
 | `STAGE_REGION` | `stage put`, `has`, `seal` | `us-east-1` |
 | `STAGE_PREFIX` | `stage`, `pull`, `pull sign` | `staging/` |
-| `STAGE_CONCURRENCY` | `stage put` | `32` multipart uploads in flight per object |
+| `STAGE_PART_BYTES` | `stage put`, `has`, `seal` | `25769803776` (24 GiB): a larger file is staged as `<name>.part-NNNN` objects of this size |
+| `STAGE_CONCURRENCY` | `stage put`, `has`, `seal` | `32` requests in flight across every object of one command |
+| `STAGE_CHUNK_BYTES` | `stage put` | `134217728` (128 MiB) per multipart part, from 5 MiB to 5 GiB; a huge object takes larger parts to stay within 10,000 |
+| `STAGE_UPLOAD_MEMORY` | `stage put` | `4294967296` (4 GiB) of part buffers |
+| `STAGE_STATE_DIR` | `stage put` | `$XDG_STATE_HOME/cloudlease/stage-uploads`, else `$HOME/.local/state/cloudlease/stage-uploads`: where multipart upload journals live, so a rerun resumes |
 | `STAGE_BUCKET`, `STAGE_REGION`, `STAGE_PREFIX`, `STAGE_VPC_ENDPOINT` | `stage mint` | required; Terraform's `mint_env` output |
 | `STAGE_HOURS` | `stage mint` | `12`, from 1 to 36 |
-| `STAGE_DOMAIN`, `STAGE_KEY_PAIR_ID`, `STAGE_PRIVATE_KEY` | `pull`, `pull sign` | required; Terraform's `pull_env` output and the signer's key file |
+| `STAGE_DOMAIN`, `STAGE_KEY_PAIR_ID`, `STAGE_PRIVATE_KEY` | `pull`, `pull sign` | required; Terraform's `pull_env` output and the signer's key file. `pull` needs no key pair or key when given a signed query |
+| `STAGE_SIGNED_QUERY` | `pull` | unset; a query `pull sign` printed, used instead of signing (`--signed-query-file` reads one from a file) |
 | `STAGE_SUMS_BLAKE3` | `pull` | unset; the hash `stage seal` printed, checked against the manifest |
 | `STAGE_URL_HOURS` | `pull`, `pull sign` | `6`, from 1 to 168 |
 | `STAGE_JOBS` | `pull` | `8` objects at once |
 | `STAGE_RANGE_JOBS` | `pull` | `4` byte ranges of one object at once; `1` downloads each object as one stream |
 | `STAGE_RANGE_BYTES` | `pull` | `67108864` (64 MiB) per range, at least `1024` |
+| `STAGE_CONNECTIONS` | `pull` | `STAGE_JOBS` × `STAGE_RANGE_JOBS` requests in flight at once |
 | `WRANGLER` | `deploy` | `npx wrangler` |
 
 An empty variable counts as unset.
@@ -138,7 +152,8 @@ uploads them as workflow artifacts, but checks no tag and publishes nothing.
 ## Tests
 
 `just test` runs the queue operator commands' unit tests in `src/lib.rs`, `tests/staging.rs`
-(mint, stage and pull against a fake STS, S3 and CloudFront origin), `tests/deploy.rs` (the
+(mint, stage and pull against a fake STS, a fake S3 that checks CRC-64/NVME and lists
+multipart parts, and a fake CloudFront origin that checks the signature), `tests/deploy.rs` (the
 deploy guard against a fake Wrangler) and `tests/scratch.rs` (the disk choice, and the mount
 against fake `lsblk`, `mdadm` and `mkfs.ext4`). None touches an AWS or Cloudflare account or
 needs root.
