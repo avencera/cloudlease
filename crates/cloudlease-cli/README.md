@@ -104,8 +104,9 @@ a usage error included, exits 1 with one line on stderr, as the scripts they rep
 `stage put` takes `--force` (upload even objects that match), `--concurrency`, `--part-size`,
 `--upload-memory`, `--max-open-uploads`, `--small-streams`, `--hash-ahead` and
 `--state-dir`. `pull` takes `--no-verify` (skip each file's hash, so a file already in place
-is kept as it is; the manifests are still checked), `--keep-parts` (keep the parts of each
-file this pull joins; add `--force` for one joined earlier), `--force` (download every file
+is kept when its size matches, and a joined file whenever it exists; the manifests are still
+checked), `--keep-parts` (keep the parts of each file this pull joins; a joined file already
+in place that checks out needs `--force` to get them back), `--force` (download every file
 again), `--small-streams`, `--connections`, `--signed-query-file` (a query `pull sign`
 printed, so the pull host needs no private key) and `--write-mode direct|buffered`.
 

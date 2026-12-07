@@ -1280,6 +1280,10 @@ fn pull_checks_joins_and_repairs_a_run() {
                 "sub"
             ]
         );
+        // the manifests are as readable as the files they list, under whatever umask
+        let mode = |name: &str| fs::metadata(out.join(name)).unwrap().permissions().mode();
+        assert_eq!(mode("ASSEMBLE"), mode("a.bin"));
+        assert_eq!(mode("BLAKE3SUMS"), mode("a.bin"));
 
         // T-P04, T-P05: a rerun repairs a damaged file and a damaged joined file
         for name in ["a.bin", "big.bin"] {
@@ -2284,7 +2288,7 @@ fn a_directory_stages_whole_and_pulls_back() {
     let output = fails(h.stage("run-4", &[OsStr::new("put"), h.path("working").as_os_str()]));
     assert_eq!(
         stderr(&output),
-        "cloudlease stage: names ending in .blob-beam.part, .blob-beam.state.json or .blob-beam.partial are reserved for pull's working files: data.part-0000.blob-beam.part\n"
+        "cloudlease stage: names ending in .blob-beam.part, .blob-beam.state.json, .blob-beam.state.json.tmp or .blob-beam.partial are reserved for pull's working files: data.part-0000.blob-beam.part\n"
     );
     assert!(h.fakes.keys("staging/run-4/").is_empty());
 
