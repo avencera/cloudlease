@@ -632,8 +632,8 @@ fn an_interrupted_restage_leaves_the_old_shape_whole() {
     let fetched: Vec<String> = h.fakes.origin_log().into_iter().map(|r| r.key).collect();
     assert_eq!(
         fetched,
-        ["staging/run-4/BLAKE3SUMS"],
-        "a joined file that checks out needs no parts and no ASSEMBLE download"
+        ["staging/run-4/BLAKE3SUMS", "staging/run-4/ASSEMBLE"],
+        "a joined file that checks out needs only the manifests, not its parts"
     );
 }
 
@@ -1465,6 +1465,38 @@ fn an_oversized_manifest_is_refused() {
     assert!(!out.join("BLAKE3SUMS").exists());
     // it is not retried
     assert_eq!(h.fakes.origin_log().len(), 1);
+
+    // an ASSEMBLE over the cap is refused the same way, and never lands
+    let huge = vec![b'a'; 64 * 1024 * 1024 + 1];
+    h.publish(
+        "huge-assemble",
+        &[("ASSEMBLE", &huge)],
+        &line_for("ASSEMBLE", &huge),
+    );
+    let out = h.path("huge-assemble");
+    let output = fails(h.pull("huge-assemble", &out, &[]));
+    assert!(
+        stderr(&output).starts_with("cloudlease pull: cannot fetch ASSEMBLE: ")
+            && stderr(&output).ends_with(" exceeds 67108864 bytes\n"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!out.join("ASSEMBLE").exists());
+
+    // so is one that does not match its line in BLAKE3SUMS
+    let text = b"0000  big.bin  2\n";
+    h.publish(
+        "wrong-assemble",
+        &[("ASSEMBLE", text)],
+        &line_for("ASSEMBLE", b"another ASSEMBLE"),
+    );
+    let out = h.path("wrong-assemble");
+    let output = fails(h.pull("wrong-assemble", &out, &[]));
+    assert_eq!(
+        stderr(&output),
+        "cloudlease pull: ASSEMBLE does not match its hash in BLAKE3SUMS\n"
+    );
+    assert!(!out.join("ASSEMBLE").exists());
 }
 
 // T-P08: a destination that cannot be replaced fails the pull rather than going missing
@@ -1631,6 +1663,18 @@ fn pull_parses_manifests_strictly() {
             vec![],
             line_for(".Pull/foo", a),
             "bad BLAKE3SUMS name: .Pull/foo".into(),
+        ),
+        (
+            "working",
+            vec![],
+            line_for("report.blob-beam.part", a),
+            "bad BLAKE3SUMS name: report.blob-beam.part".into(),
+        ),
+        (
+            "long",
+            vec![],
+            line_for(&"l".repeat(231), a),
+            format!("bad BLAKE3SUMS name: {}", "l".repeat(231)),
         ),
         (
             "case",
@@ -2026,7 +2070,7 @@ fn pull_flags_keep_parts_force_and_skip_checks() {
         assert!(out.join(part).is_file(), "{part}");
     }
 
-    // a rerun fetches nothing it has; --force fetches everything again
+    // a rerun fetches only the manifests; --force fetches everything again
     let out = h.path("forced");
     ok(h.pull("run-1", &out, &pinned));
     h.fakes.clear_logs();
@@ -2036,7 +2080,13 @@ fn pull_flags_keep_parts_force_and_skip_checks() {
         format!("run run-1 pulled to {}\n", out.display())
     );
     let fetched: BTreeSet<String> = h.fakes.origin_gets().into_iter().map(|r| r.key).collect();
-    assert_eq!(fetched, BTreeSet::from(["staging/run-1/BLAKE3SUMS".into()]));
+    assert_eq!(
+        fetched,
+        BTreeSet::from([
+            "staging/run-1/ASSEMBLE".into(),
+            "staging/run-1/BLAKE3SUMS".into()
+        ])
+    );
     h.fakes.clear_logs();
     let output = ok(h
         .pull_command(&pinned)
@@ -2227,6 +2277,28 @@ fn a_directory_stages_whole_and_pulls_back() {
         "cloudlease stage: Data and data differ only in case; stage one of them under another name\n"
     );
     assert!(h.fakes.keys("staging/run-3/").is_empty());
+
+    // so is a file named like a split part's working file, which a pull would write over
+    h.write("working/data", &bytes("data", 2_500_000));
+    h.write("working/data.part-0000.blob-beam.part", b"mine");
+    let output = fails(h.stage("run-4", &[OsStr::new("put"), h.path("working").as_os_str()]));
+    assert_eq!(
+        stderr(&output),
+        "cloudlease stage: names ending in .blob-beam.part, .blob-beam.state.json or .blob-beam.partial are reserved for pull's working files: data.part-0000.blob-beam.part\n"
+    );
+    assert!(h.fakes.keys("staging/run-4/").is_empty());
+
+    // and a name too long to land with its working files beside it
+    let long = "l".repeat(221);
+    h.write(&format!("long/{long}"), b"long");
+    let output = fails(h.stage("run-5", &[OsStr::new("put"), h.path("long").as_os_str()]));
+    assert_eq!(
+        stderr(&output),
+        format!(
+            "cloudlease stage: name segments must be at most 255 bytes, the last at most 220: {long}\n"
+        )
+    );
+    assert!(h.fakes.keys("staging/run-5/").is_empty());
 }
 
 // put skips an object whose size, CRC-64/NVME and metadata match, uploads again one an older

@@ -9,6 +9,7 @@ use std::str::FromStr;
 
 use blob_beam::SafeRelPath;
 use blob_beam::bulk::check_layout;
+use blob_beam::engine::WORKING_SUFFIXES;
 use thiserror::Error;
 
 /// The manifest `seal` writes, which no staged name may take
@@ -26,6 +27,29 @@ pub const PULL_LOCK_NAME: &str = ".cloudlease-pull.lock";
 
 /// The largest part index and part count a split file can have, set by its 4-digit suffix
 pub const MAX_PART_INDEX: u16 = 9999;
+
+/// The longest file name, in bytes, ext4, XFS and APFS store
+pub const MAX_SEGMENT_BYTES: usize = 255;
+
+/// The longest last segment a pulled name may have, so its longest working file
+/// (`<name>.blob-beam.state.json.tmp`) still fits in one file name
+pub const MAX_PULLED_LAST_BYTES: usize = MAX_SEGMENT_BYTES - longest(&WORKING_SUFFIXES);
+
+/// The longest last segment a staged name may have, so a split file's part
+/// (`<name>.part-NNNN`) still has room for its working files
+pub const MAX_STAGED_LAST_BYTES: usize = MAX_PULLED_LAST_BYTES - ".part-0000".len();
+
+const fn longest(suffixes: &[&str]) -> usize {
+    let mut longest = 0;
+    let mut index = 0;
+    while index < suffixes.len() {
+        if suffixes[index].len() > longest {
+            longest = suffixes[index].len();
+        }
+        index += 1;
+    }
+    longest
+}
 
 fn is_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
@@ -57,6 +81,26 @@ fn is_pull_state(raw: &str) -> bool {
 
 fn is_pull_lock(raw: &str) -> bool {
     first_segment_is(raw, PULL_LOCK_NAME)
+}
+
+// any segment, in any case, since a later pull of `<name>` would take a file or directory named
+// `<name>.blob-beam.part` for its own working file
+fn is_working_file(raw: &str) -> bool {
+    raw.split('/').any(|segment| {
+        let segment = segment.to_ascii_lowercase();
+        WORKING_SUFFIXES
+            .iter()
+            .any(|suffix| segment.ends_with(suffix))
+    })
+}
+
+// every directory segment fits one file name, and the last one leaves `last_max` room
+fn fits(raw: &str, last_max: usize) -> bool {
+    let (directories, last) = raw.rsplit_once('/').unwrap_or(("", raw));
+    last.len() <= last_max
+        && directories
+            .split('/')
+            .all(|segment| segment.len() <= MAX_SEGMENT_BYTES)
 }
 
 // splits `<base>.part-NNNN` at the last suffix, as `\.part-([0-9]{4})$` matches; the base may be
@@ -201,6 +245,11 @@ pub enum ObjectNameError {
     /// A `.` or `..` segment, which would resolve outside the name
     #[error("name must not have a '.' or '..' segment: {0}")]
     DotSegment(String),
+    /// A segment too long to land with its working files beside it
+    #[error(
+        "name segments must be at most {MAX_SEGMENT_BYTES} bytes, the last at most {MAX_STAGED_LAST_BYTES}: {0}"
+    )]
+    TooLong(String),
     /// Exactly `BLAKE3SUMS` or `ASSEMBLE`
     #[error("{0} is reserved for the seal")]
     Reserved(String),
@@ -214,6 +263,11 @@ pub enum ObjectNameError {
     /// `.cloudlease-pull.lock` or under it in any case, the lock pull holds in its output
     #[error("{PULL_LOCK_NAME} is reserved for pull's lock: {0}")]
     PullLock(String),
+    /// A segment ending in a suffix of pull's working files, in any case
+    #[error(
+        "names ending in .blob-beam.part, .blob-beam.state.json or .blob-beam.partial are reserved for pull's working files: {0}"
+    )]
+    WorkingFile(String),
 }
 
 impl ObjectName {
@@ -224,6 +278,9 @@ impl ObjectName {
         }
         if has_dot_segment(raw) {
             return Err(ObjectNameError::DotSegment(raw.to_owned()));
+        }
+        if !fits(raw, MAX_STAGED_LAST_BYTES) {
+            return Err(ObjectNameError::TooLong(raw.to_owned()));
         }
         if raw == SUMS_NAME || raw == ASSEMBLE_NAME {
             return Err(ObjectNameError::Reserved(raw.to_owned()));
@@ -236,6 +293,9 @@ impl ObjectName {
         }
         if is_pull_lock(raw) {
             return Err(ObjectNameError::PullLock(raw.to_owned()));
+        }
+        if is_working_file(raw) {
+            return Err(ObjectNameError::WorkingFile(raw.to_owned()));
         }
         Ok(Self(raw.to_owned()))
     }
@@ -260,8 +320,9 @@ impl Display for ObjectName {
     }
 }
 
-/// A name a pulled `BLAKE3SUMS` line may carry: a path that stays inside the output tree
-/// and off the names pull reserves (`.pull` and its lock)
+/// A name a pulled `BLAKE3SUMS` line may carry: a path that stays inside the output tree,
+/// off the names pull reserves (`.pull`, its lock and its working files) and short enough to
+/// land with its working files beside it
 ///
 /// Unlike [`ObjectName`] it allows `ASSEMBLE` and `.part-NNNN` names, which a sealed run
 /// lists, and refuses `BLAKE3SUMS`, which no run lists
@@ -280,6 +341,8 @@ impl ManifestName {
             && !has_dot_segment(raw)
             && !is_pull_state(raw)
             && !is_pull_lock(raw)
+            && !is_working_file(raw)
+            && fits(raw, MAX_PULLED_LAST_BYTES)
             && raw != SUMS_NAME;
         if valid {
             Ok(Self(raw.to_owned()))
@@ -641,8 +704,9 @@ impl Display for AwsRegion {
 #[cfg(test)]
 mod tests {
     use super::{
-        AwsRegion, Blake3Hex, BucketName, ManifestName, ObjectName, ObjectNameError, PartCount,
-        PartIndex, PartName, RunName, StagePrefix,
+        AwsRegion, Blake3Hex, BucketName, MAX_PULLED_LAST_BYTES, MAX_STAGED_LAST_BYTES,
+        ManifestName, ObjectName, ObjectNameError, PartCount, PartIndex, PartName, RunName,
+        StagePrefix,
     };
 
     #[test]
@@ -706,6 +770,18 @@ mod tests {
                 ".CloudLease-Pull.LOCK/x",
                 ObjectNameError::PullLock(".CloudLease-Pull.LOCK/x".into()),
             ),
+            (
+                "data.part-0000.blob-beam.part",
+                ObjectNameError::WorkingFile("data.part-0000.blob-beam.part".into()),
+            ),
+            (
+                "report.BLOB-BEAM.Partial",
+                ObjectNameError::WorkingFile("report.BLOB-BEAM.Partial".into()),
+            ),
+            (
+                "a.blob-beam.state.json/b",
+                ObjectNameError::WorkingFile("a.blob-beam.state.json/b".into()),
+            ),
         ];
         for (raw, expected) in cases {
             assert_eq!(ObjectName::parse(raw).unwrap_err(), expected, "{raw:?}");
@@ -718,6 +794,44 @@ mod tests {
             ObjectName::parse("BLAKE3SUMS").unwrap_err().to_string(),
             "BLAKE3SUMS is reserved for the seal"
         );
+    }
+
+    #[test]
+    fn names_leave_room_for_their_working_files() {
+        // a split part's working file is `<name>.part-NNNN.blob-beam.state.json.tmp`
+        assert_eq!(MAX_STAGED_LAST_BYTES, 220);
+        assert_eq!(MAX_PULLED_LAST_BYTES, 230);
+        let staged = "a".repeat(220);
+        assert_eq!(ObjectName::parse(&staged).unwrap().as_str(), staged);
+        let long = "a".repeat(221);
+        assert_eq!(
+            ObjectName::parse(&long).unwrap_err(),
+            ObjectNameError::TooLong(long.clone())
+        );
+        assert_eq!(
+            ObjectName::parse(&format!("{long}/x")).unwrap().as_str(),
+            format!("{long}/x")
+        );
+        let directory = "d".repeat(256);
+        assert!(ObjectName::parse(&format!("{directory}/x")).is_err());
+        assert!(
+            ObjectName::parse(&long)
+                .unwrap_err()
+                .to_string()
+                .starts_with("name segments must be at most 255 bytes, the last at most 220: ")
+        );
+
+        let pulled = format!("{}.part-0000", "a".repeat(220));
+        assert_eq!(ManifestName::parse(&pulled).unwrap().as_str(), pulled);
+        assert!(ManifestName::parse(&"a".repeat(231)).is_err());
+        assert!(ManifestName::parse(&format!("{directory}/x")).is_err());
+        for working in [
+            "report.blob-beam.part",
+            "x/a.BLOB-BEAM.state.json.tmp",
+            "a.blob-beam.partial/b",
+        ] {
+            assert!(ManifestName::parse(working).is_err(), "{working}");
+        }
     }
 
     #[test]

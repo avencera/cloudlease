@@ -36,8 +36,8 @@ use blob_beam::engine::{DownloadOutcome, EventSink, FetchEvent};
 use blob_beam::retry::RetryPolicy;
 use blob_beam::transport::ObjectReply;
 use blob_beam::{
-    DownloadJob, ExpectedDigest, FetchConfig, Fetcher, RedactedUrl, RemoteObject, SafeRelPath,
-    Transport, TransportConfig, Verification, WriteMode,
+    ExpectedDigest, FetchConfig, Fetcher, RedactedUrl, RemoteObject, SafeRelPath, Transport,
+    TransportConfig, Verification, WriteMode,
 };
 use thiserror::Error;
 
@@ -112,7 +112,7 @@ pub struct PullEnv {
     pub origin: String,
     /// `STAGE_SUMS_BLAKE3`, the hash `stage seal` printed, so `BLAKE3SUMS` itself is checked
     pub sums_blake3: Option<Blake3Hex>,
-    /// `STAGE_RANGE_JOBS`, default 4; 1 downloads each object as one stream
+    /// `STAGE_RANGE_JOBS`, default 4; 1 fetches one range of an object at a time
     pub range_jobs: NonZeroUsize,
     /// `STAGE_RANGE_BYTES`, default 64 MiB, at least 1024: the largest range one request
     /// covers, rounded down to a power of two (blob-beam scales it down to 2 MiB for an object
@@ -281,10 +281,12 @@ fn read_query_file(path: &Path) -> Result<SignedQuery, PullError> {
 /// `pull`'s flags
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PullFlags {
-    /// Skip hashing each file and joined file; `BLAKE3SUMS` is still checked against
-    /// `STAGE_SUMS_BLAKE3`, and `ASSEMBLE` against `BLAKE3SUMS`
+    /// Skip hashing each file and joined file, so a file already in place is kept as it is;
+    /// `BLAKE3SUMS` is still checked against `STAGE_SUMS_BLAKE3`, and `ASSEMBLE` against
+    /// `BLAKE3SUMS`
     pub no_verify: bool,
-    /// Keep the `.part-NNNN` files once their joined file checks out
+    /// Keep the `.part-NNNN` files of each file this pull joins; a file joined by an earlier
+    /// pull is already in place, so its parts are not fetched unless `force` is set too
     pub keep_parts: bool,
     /// Download every file again, even those already in place
     pub force: bool,
@@ -448,25 +450,27 @@ async fn pull_run(
         }
     };
     // ASSEMBLE counts only when this run's BLAKE3SUMS lists it, and is always checked against
-    // it, since it decides which files are joined
+    // it, since it decides which files are joined; like BLAKE3SUMS it is capped and checked in
+    // memory, so nothing over the cap or unchecked ever lands
     let joined = match manifest.assemble() {
         Some(entry) => {
-            let dest = root.join(ASSEMBLE_NAME);
-            fetcher
-                .download(&DownloadJob {
-                    object: origin.object(ASSEMBLE_NAME)?,
-                    dest: dest.clone(),
-                    verification: Verification::Digest(ExpectedDigest::Blake3(beam_hash(
-                        &entry.hash,
-                    ))),
-                    size: None,
-                    force: flags.force,
-                })
+            let fetched = || format!("cannot fetch {ASSEMBLE_NAME}");
+            let assemble = match fetcher
+                .fetch_bytes(&origin.object(ASSEMBLE_NAME)?, limit)
                 .await
-                .map_err(|error| {
-                    PullError::Fetch(format!("cannot fetch {ASSEMBLE_NAME}: {error:#}"))
-                })?;
-            manifest.joined(&read_manifest(&dest, ASSEMBLE_NAME)?)?
+            {
+                Ok(ObjectReply::Found(bytes)) => bytes,
+                Ok(ObjectReply::Missing(status) | ObjectReply::Forbidden(status)) => {
+                    return Err(PullError::Fetch(format!("{}: {status}", fetched())));
+                }
+                Err(error) => return Err(PullError::Fetch(format!("{}: {error:#}", fetched()))),
+            };
+            if blake3::hash(&assemble) != *entry.hash.hash() {
+                return Err(PullError::AssembleMismatch);
+            }
+            let joined = manifest.joined(&assemble)?;
+            write_atomic(root, ASSEMBLE_NAME, &assemble)?;
+            joined
         }
         None => Vec::new(),
     };
@@ -622,20 +626,6 @@ fn write_atomic(root: &Path, name: &str, bytes: &[u8]) -> Result<(), PullError> 
     Ok(())
 }
 
-// reads a manifest pull downloaded, refusing more than MAX_MANIFEST_BYTES
-fn read_manifest(path: &Path, name: &str) -> Result<Vec<u8>, PullError> {
-    let mut bytes = Vec::new();
-    no_follow()
-        .read(true)
-        .open(path)
-        .and_then(|file| file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut bytes))
-        .map_err(|error| PullError::Io(format!("cannot read {}", path.display()), error))?;
-    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
-        return Err(PullError::TooLarge(name.to_owned()));
-    }
-    Ok(bytes)
-}
-
 // retries, resumes and restarts go to stderr
 fn events() -> EventSink {
     Arc::new(|event: &FetchEvent| eprintln!("cloudlease pull: {event}"))
@@ -713,9 +703,9 @@ pub enum PullError {
     /// A manifest is malformed or unsafe
     #[error(transparent)]
     Manifest(#[from] ManifestError),
-    /// A downloaded manifest is over [`MAX_MANIFEST_BYTES`]
-    #[error("{0} is over {MAX_MANIFEST_BYTES} bytes")]
-    TooLarge(String),
+    /// `ASSEMBLE` is not the one `BLAKE3SUMS` lists
+    #[error("ASSEMBLE does not match its hash in BLAKE3SUMS")]
+    AssembleMismatch,
     /// A manifest could not be fetched
     #[error("{0}")]
     Fetch(String),

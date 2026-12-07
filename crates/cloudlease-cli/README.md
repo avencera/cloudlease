@@ -103,8 +103,9 @@ a usage error included, exits 1 with one line on stderr, as the scripts they rep
 
 `stage put` takes `--force` (upload even objects that match), `--concurrency`, `--part-size`,
 `--upload-memory`, `--max-open-uploads`, `--small-streams`, `--hash-ahead` and
-`--state-dir`. `pull` takes `--no-verify` (skip each file's hash; the manifests are still
-checked), `--keep-parts` (keep a split file's parts beside it), `--force` (download every file
+`--state-dir`. `pull` takes `--no-verify` (skip each file's hash, so a file already in place
+is kept as it is; the manifests are still checked), `--keep-parts` (keep the parts of each
+file this pull joins; add `--force` for one joined earlier), `--force` (download every file
 again), `--small-streams`, `--connections`, `--signed-query-file` (a query `pull sign`
 printed, so the pull host needs no private key) and `--write-mode direct|buffered`.
 
@@ -133,7 +134,7 @@ another environment or Worker than `wrangler.jsonc` names.
 | `STAGE_SUMS_BLAKE3` | `pull` | unset; the hash `stage seal` printed, checked against the manifest |
 | `STAGE_URL_HOURS` | `pull`, `pull sign` | `6`, from 1 to 168 |
 | `STAGE_JOBS` | `pull` | `8` objects at once |
-| `STAGE_RANGE_JOBS` | `pull` | `4` byte ranges of one object at once; `1` downloads each object as one stream |
+| `STAGE_RANGE_JOBS` | `pull` | `4` byte ranges of one object at once; `1` fetches one range at a time |
 | `STAGE_RANGE_BYTES` | `pull` | `67108864` (64 MiB) per range, at least `1024` |
 | `STAGE_CONNECTIONS` | `pull` | `STAGE_JOBS` × `STAGE_RANGE_JOBS` requests in flight at once |
 | `WRANGLER` | `deploy` | `npx wrangler` |
