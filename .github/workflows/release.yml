@@ -56,7 +56,14 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/cli-v')
         run: |
           version=$(./cloudlease-${{ matrix.target }} --version)
-          if [ "$version" != "cloudlease ${GITHUB_REF_NAME#cli-v}" ]; then
+          # the version carries the commit it was built from, never a dirty tree
+          expected="cloudlease ${GITHUB_REF_NAME#cli-v} ("
+          sha=${version#"$expected"}
+          sha=${sha%)}
+          if [ "${version#"$expected"}" = "$version" ] \
+            || ! printf '%s' "$sha" | grep -Eqx '[0-9a-f]{12}' \
+            || [ "$version" != "$expected$sha)" ] \
+            || [ "$sha" != "$(printf '%.12s' "$GITHUB_SHA")" ]; then
             echo "tag $GITHUB_REF_NAME does not match $version" >&2
             exit 1
           fi

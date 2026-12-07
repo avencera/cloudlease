@@ -460,8 +460,8 @@ client starts a new run.
 ## Spend report
 
 `GET /v1/spend?since=<RFC 3339>` reports what every run's machines accrued from `since` to
-now, as the caps count it, so it covers machines already gone and leads the providers' own
-billing by hours. It counts what the class price includes (the AWS root volume and IPv4
+now, as the caps count it (`cloudlease machines spend [--since <time>]` prints it), so it
+covers machines already gone and leads the providers' own billing by hours. It counts what the class price includes (the AWS root volume and IPv4
 address among it) and nothing else, such as egress. `since` may not be in the future.
 
 Run objects cannot be listed, so the `RunIndex` object records each run before it admits a
@@ -510,6 +510,11 @@ Both answers, and `GET /v1/health`, carry the Worker's build `version`: the pack
 and the commit `build.rs` stamped at compile time, such as `0.1.0+8fb99fd95616`, with
 `-dirty` when tracked files differed from that commit, or the package version alone when
 built outside a git checkout.
+
+From a shell, `cloudlease machines classes` and `cloudlease machines runs [--all] [--since
+<time>]` read these routes with the token in `[machines]` of the CLI's config, and
+`cloudlease status` checks `GET /v1/health` and both reports at once
+(`crates/cloudlease-cli/README.md`).
 
 `GET /v1/classes` answers the configured caps and each class, by name:
 

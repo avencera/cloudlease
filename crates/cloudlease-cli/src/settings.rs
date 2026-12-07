@@ -1,7 +1,8 @@
 //! Settings the CLI reads from the environment
 //!
-//! Each setting has a `CLOUDLEASE_*` name and the `CLOUDECK_*` name CloudDeck used, so
-//! existing shells and scripts keep working. The cloudlease name wins when both are set.
+//! Each setting has one current `CLOUDLEASE_*` name, which messages point to, and the older
+//! names read when it is unset, so existing shells and scripts keep working. An empty
+//! variable counts as unset.
 
 use std::{env, ffi::OsString};
 
@@ -10,41 +11,69 @@ use std::{env, ffi::OsString};
 pub(crate) enum EnvSetting {
     /// The TOML configuration file
     Config,
-    /// The named configuration profile
-    Profile,
-    /// The control-plane origin
-    ApiBaseUrl,
-    /// The administrator bearer token, for queue creation
-    AdminToken,
-    /// The operator bearer token
-    OperatorToken,
+    /// The named configuration context
+    Context,
     /// The provider cleanup plan
     CleanupConfig,
+    /// The queue Worker origin
+    QueueUrl,
+    /// The queue Worker operator bearer token
+    QueueOperatorToken,
+    /// The queue Worker administrator bearer token, for queue creation
+    QueueAdminToken,
+    /// The machines Worker origin
+    MachinesUrl,
+    /// The machines Worker operator bearer token
+    MachinesOperatorToken,
+    /// A machines Worker client bearer token
+    MachinesClientToken,
 }
 
 impl EnvSetting {
-    /// Returns the cloudlease name, which error messages point to
-    pub(crate) const fn name(self) -> &'static str {
+    /// Every setting, for tests and documentation
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 9] = [
+        Self::Config,
+        Self::Context,
+        Self::CleanupConfig,
+        Self::QueueUrl,
+        Self::QueueOperatorToken,
+        Self::QueueAdminToken,
+        Self::MachinesUrl,
+        Self::MachinesOperatorToken,
+        Self::MachinesClientToken,
+    ];
+
+    /// Returns the names read, the current one first
+    pub(crate) const fn names(self) -> &'static [&'static str] {
         match self {
-            Self::Config => "CLOUDLEASE_CONFIG",
-            Self::Profile => "CLOUDLEASE_PROFILE",
-            Self::ApiBaseUrl => "CLOUDLEASE_API_BASE_URL",
-            Self::AdminToken => "CLOUDLEASE_ADMIN_TOKEN",
-            Self::OperatorToken => "CLOUDLEASE_OPERATOR_TOKEN",
-            Self::CleanupConfig => "CLOUDLEASE_CLEANUP_CONFIG",
+            Self::Config => &["CLOUDLEASE_CONFIG", "CLOUDECK_CONFIG"],
+            Self::Context => &["CLOUDLEASE_CONTEXT"],
+            Self::CleanupConfig => &["CLOUDLEASE_CLEANUP_CONFIG", "CLOUDECK_CLEANUP_CONFIG"],
+            Self::QueueUrl => &[
+                "CLOUDLEASE_QUEUE_URL",
+                "CLOUDLEASE_API_BASE_URL",
+                "CLOUDECK_API_BASE_URL",
+            ],
+            Self::QueueOperatorToken => &[
+                "CLOUDLEASE_QUEUE_OPERATOR_TOKEN",
+                "CLOUDLEASE_OPERATOR_TOKEN",
+                "CLOUDECK_OPERATOR_TOKEN",
+            ],
+            Self::QueueAdminToken => &[
+                "CLOUDLEASE_QUEUE_ADMIN_TOKEN",
+                "CLOUDLEASE_ADMIN_TOKEN",
+                "CLOUDECK_ADMIN_TOKEN",
+            ],
+            Self::MachinesUrl => &["CLOUDLEASE_MACHINES_URL"],
+            Self::MachinesOperatorToken => &["CLOUDLEASE_MACHINES_OPERATOR_TOKEN"],
+            Self::MachinesClientToken => &["CLOUDLEASE_MACHINES_CLIENT_TOKEN"],
         }
     }
 
-    /// Returns the CloudDeck name read when the cloudlease one is unset
-    pub(crate) const fn legacy_name(self) -> &'static str {
-        match self {
-            Self::Config => "CLOUDECK_CONFIG",
-            Self::Profile => "CLOUDECK_PROFILE",
-            Self::ApiBaseUrl => "CLOUDECK_API_BASE_URL",
-            Self::AdminToken => "CLOUDECK_ADMIN_TOKEN",
-            Self::OperatorToken => "CLOUDECK_OPERATOR_TOKEN",
-            Self::CleanupConfig => "CLOUDECK_CLEANUP_CONFIG",
-        }
+    /// Returns the current name, which messages point to
+    pub(crate) const fn name(self) -> &'static str {
+        self.names()[0]
     }
 
     /// Reads the setting from the process environment
@@ -57,9 +86,22 @@ impl EnvSetting {
         self.read().and_then(|value| value.into_string().ok())
     }
 
-    /// Reads the setting through `lookup`, preferring the cloudlease name
+    /// Reads the setting through `lookup`, taking the first name set to a non-empty value,
+    /// along with that name
+    pub(crate) fn read_named_from(
+        self,
+        lookup: impl Fn(&str) -> Option<OsString>,
+    ) -> Option<(&'static str, OsString)> {
+        self.names().iter().find_map(|name| {
+            lookup(name)
+                .filter(|value| !value.is_empty())
+                .map(|value| (*name, value))
+        })
+    }
+
+    /// Reads the setting through `lookup`
     pub(crate) fn read_from(self, lookup: impl Fn(&str) -> Option<OsString>) -> Option<OsString> {
-        lookup(self.name()).or_else(|| lookup(self.legacy_name()))
+        self.read_named_from(lookup).map(|(_, value)| value)
     }
 }
 
@@ -78,36 +120,59 @@ mod tests {
     }
 
     #[test]
-    fn the_cloudlease_name_wins_over_the_cloudeck_fallback() {
-        let both = lookup(&[
-            ("CLOUDLEASE_OPERATOR_TOKEN", "new"),
-            ("CLOUDECK_OPERATOR_TOKEN", "old"),
+    fn the_current_name_wins_and_older_names_fall_back_in_order() {
+        let all = lookup(&[
+            ("CLOUDLEASE_QUEUE_OPERATOR_TOKEN", "newest"),
+            ("CLOUDLEASE_OPERATOR_TOKEN", "older"),
+            ("CLOUDECK_OPERATOR_TOKEN", "oldest"),
         ]);
         assert_eq!(
-            EnvSetting::OperatorToken.read_from(&both),
-            Some(OsString::from("new"))
+            EnvSetting::QueueOperatorToken.read_from(&all),
+            Some(OsString::from("newest"))
+        );
+
+        let older = lookup(&[
+            ("CLOUDLEASE_OPERATOR_TOKEN", "older"),
+            ("CLOUDECK_OPERATOR_TOKEN", "oldest"),
+        ]);
+        assert_eq!(
+            EnvSetting::QueueOperatorToken.read_named_from(&older),
+            Some(("CLOUDLEASE_OPERATOR_TOKEN", OsString::from("older")))
         );
 
         let legacy = lookup(&[("CLOUDECK_API_BASE_URL", "https://queue.example")]);
         assert_eq!(
-            EnvSetting::ApiBaseUrl.read_from(&legacy),
+            EnvSetting::QueueUrl.read_from(&legacy),
             Some(OsString::from("https://queue.example"))
         );
-        assert_eq!(EnvSetting::AdminToken.read_from(&legacy), None);
+        assert_eq!(EnvSetting::QueueAdminToken.read_from(&legacy), None);
     }
 
     #[test]
-    fn every_setting_pairs_a_cloudlease_name_with_its_cloudeck_name() {
-        for setting in [
-            EnvSetting::Config,
-            EnvSetting::Profile,
-            EnvSetting::ApiBaseUrl,
-            EnvSetting::AdminToken,
-            EnvSetting::OperatorToken,
-            EnvSetting::CleanupConfig,
-        ] {
-            let suffix = setting.name().strip_prefix("CLOUDLEASE_").unwrap();
-            assert_eq!(setting.legacy_name(), format!("CLOUDECK_{suffix}"));
+    fn empty_values_count_as_unset() {
+        let vars = lookup(&[
+            ("CLOUDLEASE_QUEUE_URL", ""),
+            ("CLOUDLEASE_API_BASE_URL", "https://queue.example"),
+        ]);
+        assert_eq!(
+            EnvSetting::QueueUrl.read_from(&vars),
+            Some(OsString::from("https://queue.example"))
+        );
+    }
+
+    #[test]
+    fn removed_profile_variables_are_not_read() {
+        let vars = lookup(&[("CLOUDLEASE_PROFILE", "prod"), ("CLOUDECK_PROFILE", "prod")]);
+        assert_eq!(EnvSetting::Context.read_from(&vars), None);
+        for setting in EnvSetting::ALL {
+            assert!(
+                setting
+                    .names()
+                    .iter()
+                    .all(|name| !name.ends_with("PROFILE")),
+                "{setting:?}"
+            );
+            assert!(setting.name().starts_with("CLOUDLEASE_"), "{setting:?}");
         }
     }
 }

@@ -344,7 +344,7 @@ pub fn run_cleanup(config_path: &Path) -> Result<CleanupReport, CleanupError> {
         api_key: provider_key,
     };
     let operator_token = match Secret::parse(
-        EnvSetting::OperatorToken.read_string(),
+        EnvSetting::QueueOperatorToken.read_string(),
         CleanupError::MissingOperatorCredential,
     ) {
         Ok(token) => token,

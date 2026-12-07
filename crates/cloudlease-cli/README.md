@@ -1,11 +1,15 @@
 # cloudlease-cli
 
-The `cloudlease` binary has two families of commands:
+The `cloudlease` binary has three families of commands:
 
-- the queue operator commands (`cleanup`, `queue`, `worker`, `unit`, `pool` and `profile`)
-  inspect and steer `apps/queue`: queue progress and controls, result export, workers and
-  their logs, unit history, managed pools and worker profiles, and resumable provider
-  cleanup
+- `status` diagnoses the binary, its config and both Workers, and `machines` reads the
+  machines Worker (`apps/machines`): the classes a token may rent, its runs and, for the
+  operator, accrued spend. Renting machines goes through `homebased pool`; cloudlease only
+  shows what the Worker holds
+- the queue operator commands (`cleanup`, `queue`, `worker` and `unit`) inspect and steer
+  `apps/queue`: queue progress and controls, result export, workers and their logs, unit
+  history, Vast.ai and Modal managed pools (`queue pools`) and their worker profiles
+  (`queue profiles`), and resumable provider cleanup
 - the operations commands (`stage`, `pull`, `scratch` and `deploy`) stage a run's outputs
   from an AWS machine into the staging bucket, pull a sealed run through CloudFront, mount
   build scratch on a machine and deploy the machines Worker behind a config guard. They need
@@ -55,30 +59,124 @@ the binary, so a replaced release asset cannot swap what runs. A machine's boot 
 with its own embedded helper before this binary is installed (`infra/aws-machines/README.md`,
 "Large scratch").
 
+## Status and machines
+
+| Command | Does |
+|---|---|
+| `cloudlease status` | diagnoses the binary (version, commit, and whether the cloudlease checkout it runs in has moved past it), the config file and context, and both Workers; exits 0 whenever the diagnosis completes |
+| `cloudlease machines classes [--provider <name>]` | lists the classes the token may rent: price per hour, `max_hours`, whether the class needs a raised hourly cap, its specs, and (for the operator) the apps that may use it, under the Worker's caps |
+| `cloudlease machines runs [--all] [--since <time>]` | lists active runs, or with `--all` every run that may have had a machine since `<time>` (default 24h ago), with a warning naming any run that did not answer |
+| `cloudlease machines spend [--since <time>]` | shows accrued spend per provider and per run since `<time>` (default 24h ago); needs the machines operator token |
+
+`<time>` is an RFC 3339 time such as `2026-12-07T15:00:00Z` or a duration ago such as `90m`,
+`24h`, `7d` or `2w`. `--provider` is `digitalocean`, `phoenixnap`, `latitude` or `aws`.
+
+`classes` and `runs` take the machines operator token or a client token; with both
+configured the operator's is sent, since it sees every app. A client token sees only its
+app's classes and runs. `spend` refuses a client-only config before sending anything.
+
+`status --json` answers one object whose sections are tagged by `state`:
+
+- `cli`: `version`, `git_sha`, `dirty`, and `staleness`: `current`, `stale` (with
+  `binary_sha`, `head_sha` and `repo_root`), `not_in_repo` or `unknown`. A stale binary is
+  rebuilt with `cargo install --locked --path crates/cloudlease-cli`
+- `config`: `loaded`, `not_found` (only the environment applies) or `invalid` (with
+  `error`), plus `origin`, `resolved_path`, `searched_paths`, `context` and
+  `available_contexts`
+- `machines`: `unconfigured` (`reason`), `misconfigured` (`error`), `unreachable`,
+  `auth_failed` (`role`), `failing` (a report answered an error) or `ready` (`auth_scope`,
+  `worker_version`, `health`, `caps`, `class_count`, `providers`, `active_run_count` and
+  `runs_complete`). Whenever a URL is set, `health` carries the unauthenticated
+  `GET /v1/health` answer
+- `queue`: `unconfigured`, `misconfigured`, `unreachable`, `auth_failed`, `failing` or
+  `ready` (`ready`, `worker_profile_count`, `worker_profiles_note`, and with the operator
+  token `active_queue_count`, `unreadable_queue_count` and `queues_truncated`)
+
+Every listing's `--json` carries `scope` (such as `machines_classes`, `machines_runs`,
+`machines_spend`, `queue_worker_profiles`, `queue_workers` or `queue_findings`),
+`scope_description` and `endpoint`, and an empty listing's text says which Worker and scope
+it covered. The machines listings keep the Worker's report fields, except that the report's
+own `scope` (the token's role) is `auth_scope`.
+
 ## Queue operator commands
 
 | Command | Does |
 |---|---|
-| `cloudlease queue create --request <json> --worker-token-file <file> [--label <text>]` | creates or confirms one external-worker queue |
+| `cloudlease queue create --request <json> --worker-token-file <file> [--label <text>]` | creates or confirms one external-worker queue with the admin token (`--label` also needs the operator token) |
 | `cloudlease queue status <queue>` | shows progress and the queue's controls |
 | `cloudlease queue scale <queue> --leases <count>` | sets the maximum number of active leases |
 | `cloudlease queue findings <queue>` | lists completed retained results |
 | `cloudlease queue export <queue> --output <dir> [--verify]` | exports every retained result, optionally checking each ordinal and digest |
 | `cloudlease queue pause`, `resume`, `cancel --yes <queue>` | stops or resumes new claims, or cancels pending work |
+| `cloudlease queue pools status <pool>`, `queue pools cancel <pool> --yes` | shows or drains a Vast.ai or Modal managed pool |
+| `cloudlease queue profiles list [--after <profile>]`, `queue profiles show <profile>` | shows the immutable worker profiles managed pools launch from (operator or admin token) |
 | `cloudlease worker list <queue>`, `worker logs <worker> --queue <queue> [--follow]` | shows workers and their retained log tail |
 | `cloudlease unit inspect <unit> [--queue <queue>]` | shows a unit and its events |
-| `cloudlease pool status <pool>`, `pool cancel <pool> --yes` | shows or drains a managed pool |
-| `cloudlease profile list`, `profile show <profile>` | shows the immutable worker profiles |
 | `cloudlease cleanup --plan <toml>` | waits for a queue, stops its exact provider instances and keeps its results |
 
-They take `--config <path>`, `--profile <name>` and `--json` anywhere on the command line.
-The profile comes from `config.toml` in the `cloudlease` config directory
-(`~/.config/cloudlease/config.toml` on Linux), with `api_base_url` and `operator_token` per
-`[profiles.<name>]` table, or from `CLOUDLEASE_CONFIG`, `CLOUDLEASE_PROFILE`,
-`CLOUDLEASE_API_BASE_URL`, `CLOUDLEASE_ADMIN_TOKEN` and `CLOUDLEASE_OPERATOR_TOKEN`; each
-falls back to its `CLOUDECK_*` name. A config holding a token must deny group and other
-access. They exit with a stable class: 0 success, 2 usage, 3 authentication, 4 not found,
-5 conflict, 6 unavailable, 7 export verification and 8 internal.
+They exit with a stable class: 0 success, 2 usage, 3 authentication, 4 not found,
+5 conflict, 6 unavailable, 7 export verification and 8 internal; `machines` uses the same
+classes.
+
+## Configuration
+
+`status`, `machines`, `queue`, `worker` and `unit` take `--config <path>`,
+`--context <name>` and `--json` anywhere on the command line. The config file is
+`--config`, else `CLOUDLEASE_CONFIG` (or `CLOUDECK_CONFIG`), else the first existing file of:
+
+- Linux: `$XDG_CONFIG_HOME/cloudlease/config.toml` (`~/.config/cloudlease/config.toml` when
+  `XDG_CONFIG_HOME` is unset), then `cloudeck/config.toml` beside it
+- macOS: `~/Library/Application Support/cloudlease/config.toml`, then
+  `$XDG_CONFIG_HOME/cloudlease/config.toml`, then `~/.config/cloudlease/config.toml`, then
+  `~/Library/Application Support/cloudeck/config.toml`
+
+No file is fine when the environment sets everything. Each Worker has its own table:
+
+```toml
+default_context = "lab"              # optional; --context or CLOUDLEASE_CONTEXT overrides it
+
+[queue]                              # the queue Worker, apps/queue
+api_base_url = "https://queue.example"
+operator_token_file = "queue-operator.token"
+admin_token_file = "queue-admin.token"     # only queue create needs it
+
+[machines]                           # the machines Worker, apps/machines
+api_base_url = "https://machines.example"
+operator_token_file = "machines-operator.token"
+client_token_file = "machines-client.token"
+
+[contexts.lab.machines]              # replaces [machines] whole under context lab
+api_base_url = "https://machines-lab.example"
+client_token_file = "lab-client.token"
+```
+
+Each token is inline (`operator_token = "..."`) or in a file (`operator_token_file`,
+relative to the config's directory), never both. A token file must be a regular file that
+denies group and other access (mode 600); its surrounding whitespace is trimmed, and every
+token is 32 to 256 visible ASCII bytes. A config holding any inline token must itself deny
+group and other access. A context's `queue` or `machines` table replaces the top-level
+table whole, and a context without one uses the top-level table. Unknown keys are refused,
+and so is the old layout (`default_profile`, `[profiles.<name>]`, or a top-level
+`api_base_url` or `operator_token`), with a message naming the new tables.
+
+The environment overrides single values; an empty variable counts as unset:
+
+| Variable | Overrides | Also read, in order |
+|---|---|---|
+| `CLOUDLEASE_CONFIG` | the config file | `CLOUDECK_CONFIG` |
+| `CLOUDLEASE_CONTEXT` | `default_context` | |
+| `CLOUDLEASE_QUEUE_URL` | `[queue] api_base_url` | `CLOUDLEASE_API_BASE_URL`, `CLOUDECK_API_BASE_URL` |
+| `CLOUDLEASE_QUEUE_OPERATOR_TOKEN` | `[queue]` operator token | `CLOUDLEASE_OPERATOR_TOKEN`, `CLOUDECK_OPERATOR_TOKEN` |
+| `CLOUDLEASE_QUEUE_ADMIN_TOKEN` | `[queue]` admin token | `CLOUDLEASE_ADMIN_TOKEN`, `CLOUDECK_ADMIN_TOKEN` |
+| `CLOUDLEASE_MACHINES_URL` | `[machines] api_base_url` | |
+| `CLOUDLEASE_MACHINES_OPERATOR_TOKEN` | `[machines]` operator token | |
+| `CLOUDLEASE_MACHINES_CLIENT_TOKEN` | `[machines]` client token | |
+| `CLOUDLEASE_CLEANUP_CONFIG` | `cleanup --plan` | `CLOUDECK_CLEANUP_CONFIG` |
+
+`cleanup` reads its queue Worker URL from the plan and the operator token from
+`CLOUDLEASE_QUEUE_OPERATOR_TOKEN` (or its older names). `--profile`, `CLOUDLEASE_PROFILE`,
+`CLOUDECK_PROFILE` and the top-level `profile` and `pool` commands are gone: use
+`--context`, `CLOUDLEASE_CONTEXT`, `queue profiles` and `queue pools`.
 
 ## Operations commands
 
@@ -98,8 +196,8 @@ access. They exit with a stable class: 0 success, 2 usage, 3 authentication, 4 n
 
 `cloudlease <command> --help` lists each command's arguments and environment. Every failure,
 a usage error included, exits 1 with one line on stderr, as the scripts they replaced did, and
-`stage has` exits 1 for a name not staged in full. They refuse `--config`, `--profile` and
-`--json`, which only the queue operator commands read.
+`stage has` exits 1 for a name not staged in full. They refuse `--config`, `--context` and
+`--json`, which only the Worker commands read.
 
 `stage put` takes `--force` (upload even objects that match), `--concurrency`, `--part-size`,
 `--upload-memory`, `--max-open-uploads`, `--small-streams`, `--hash-ahead` and
@@ -146,14 +244,18 @@ An empty variable counts as unset.
 
 Pushing a `cli-vX.Y.Z` tag runs `.github/workflows/release.yml`: it builds both musl targets
 on native runners with the `dist` profile, checks each binary is static and reports the
-tag's version, and publishes them with `SHA256SUMS`. Bump `version` in the workspace
+tag's version and commit (`cloudlease X.Y.Z (<12-hex commit>)`, never `-dirty`), and
+publishes them with `SHA256SUMS`. Bump `version` in the workspace
 `Cargo.toml` to match before tagging. To try the builds first, run the workflow by hand on a
 branch (`gh workflow run release.yml --ref <branch>`): it builds and checks both binaries and
 uploads them as workflow artifacts, but checks no tag and publishes nothing.
 
 ## Tests
 
-`just test` runs the queue operator commands' unit tests in `src/lib.rs`, `tests/staging.rs`
+`just test` runs the unit tests in `src/` (the queue operator commands, the config layout
+and search order, macOS's included), `tests/cli_api.rs` (`status`, `machines`,
+`queue profiles`, contexts, token files and `--version` against fake Workers),
+`tests/staging.rs`
 (mint, stage and pull against a fake STS, a fake S3 that checks CRC-64/NVME and lists
 multipart parts, and a fake CloudFront origin that checks the signature), `tests/deploy.rs` (the
 deploy guard against a fake Wrangler) and `tests/scratch.rs` (the disk choice, and the mount
