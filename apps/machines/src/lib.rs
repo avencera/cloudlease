@@ -133,6 +133,11 @@ pub const SWEEP: SweepConfig<'static> = SweepConfig {
 /// stalled.
 pub const RUN_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The longest the spend and runs reports spend asking run objects; a run not asked or not
+/// answered by then is listed as unanswered, so a partial report still reaches a client whose
+/// read gives up after 30 seconds, as `cloudlease` does
+pub const RUN_FANOUT_BUDGET: Duration = Duration::from_secs(20);
+
 /// How many run objects the spend and runs reports ask at once, the Workers limit on
 /// simultaneous open connections, so a call waiting for a connection never runs down its own
 /// timeout

@@ -498,7 +498,7 @@ fn parse_config(contents: &str, path: &Path) -> Result<ConfigFile, String> {
             "config {} is invalid {}: {}",
             path.display(),
             location(contents, error.span()),
-            redact_quoted(error.message())
+            redact_schema_message(error.message())
         )
     })?;
     let base = path.parent().unwrap_or_else(|| Path::new("."));
@@ -619,6 +619,19 @@ fn location(contents: &str, span: Option<std::ops::Range<usize>>) -> String {
             format!("at line {line}, column {column}")
         },
     )
+}
+
+// serde names an unknown key in backticks, and a token pasted as a key would be echoed; the
+// keys it expects come from the schema, so only they are kept
+fn redact_schema_message(message: &str) -> String {
+    const HIDDEN: &str = "unknown key (not shown, since it may be a token)";
+    if message.starts_with("unknown field") {
+        return message.rsplit_once(", expected ").map_or_else(
+            || HIDDEN.to_owned(),
+            |(_, expected)| format!("{HIDDEN}, expected {expected}"),
+        );
+    }
+    redact_quoted(message)
 }
 
 // a schema message may quote a misplaced value, which could be a token; serde quotes values
@@ -1192,7 +1205,8 @@ mod tests {
             Path::new("config.toml"),
         )
         .unwrap_err();
-        assert!(error.contains("unknown field `secret`"), "{error}");
+        assert!(error.contains("unknown key (not shown"), "{error}");
+        assert!(error.contains("expected one of `api_base_url`"), "{error}");
         assert!(error.contains("line 3"), "{error}");
 
         let error = parse_config(
@@ -1214,6 +1228,15 @@ mod tests {
             redact_quoted(r#"string "ab\"cd\\", expected "x"#),
             "string \"…\", expected \"…"
         );
+        // a token pasted as a quoted key
+        let error = parse_config(
+            &format!("[queue]\n\"{OPERATOR}\" = 1\n"),
+            Path::new("c.toml"),
+        )
+        .unwrap_err();
+        assert!(!error.contains(OPERATOR), "{error}");
+        assert!(error.contains("unknown key (not shown"), "{error}");
+        assert!(error.contains("`operator_token_file`"), "{error}");
         // a token with an embedded quote, misplaced where a table belongs
         let quoted = "abcdefghij\\\"klmnopqrstuvwxyz0123456789";
         let error =

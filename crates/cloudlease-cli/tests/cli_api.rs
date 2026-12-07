@@ -1014,9 +1014,11 @@ fn status_calls_a_worker_with_failing_health_degraded() {
     });
     let queue = FakeWorker::start(|target, _| match path_of(target) {
         "/v1/ready" => (503, json!({"ready": false})),
-        "/v1/worker-profiles" => (200, json!({"profiles": [], "next_after_profile_id": null})),
-        "/v1/queue-overviews" => (200, json!({"queues": [], "next_before_queue_id": null})),
-        _ => (404, json!({})),
+        // a gateway without its settings refuses its other routes too
+        _ => (
+            503,
+            json!({"error": "not_configured", "message": "the gateway lacks a setting"}),
+        ),
     });
     let home = Home::new();
     let mut vars = machines_env(&machines.url, MACHINES_OPERATOR);
@@ -1030,10 +1032,18 @@ fn status_calls_a_worker_with_failing_health_degraded() {
     assert_eq!(report["machines"]["state"], "degraded", "{report}");
     assert_eq!(report["machines"]["health"]["http_status"], 503);
     assert_eq!(report["machines"]["class_count"], 2);
-    assert_eq!(report["queue"]["state"], "degraded", "{report}");
+    assert_eq!(report["queue"]["state"], "not_ready", "{report}");
+    assert_eq!(report["queue"]["role"], "operator");
     let text = stdout(&home.run(&["status"], &vars));
     assert!(text.contains("machines Worker: DEGRADED at"), "{text}");
-    assert!(text.contains("queue Worker: NOT ready"), "{text}");
+    assert!(text.contains("queue Worker: NOT ready at"), "{text}");
+    // the readiness answer is the diagnosis; no other route is read
+    assert!(
+        queue
+            .seen()
+            .iter()
+            .all(|seen| path_of(&seen.target) == "/v1/ready")
+    );
 }
 
 #[test]

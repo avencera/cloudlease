@@ -225,10 +225,16 @@ enum QueueStatus {
         role: QueueRole,
         error: String,
     },
-    /// Every read answered and `GET /v1/ready` says the gateway is ready
+    /// `GET /v1/ready` says the gateway is ready, and every read answered
     Ready(QueueReads),
-    /// Every read answered, but `GET /v1/ready` says the gateway is not ready
-    Degraded(QueueReads),
+    /// `GET /v1/ready` says the gateway lacks a setting, so its other routes cannot answer
+    /// and are not read
+    NotReady {
+        endpoint: Endpoint,
+        role: QueueRole,
+        /// Why the other role's token, set but unusable, was not used
+        unusable_token: Option<String>,
+    },
 }
 
 /// What the queue Worker's reads answered
@@ -527,6 +533,14 @@ fn check_queue(reader: &Reader, config: WorkerConfig<QueueAccess>) -> QueueStatu
         Ok(readiness) => readiness.ready,
         Err(failure) => return queue_failure(endpoint, role, "GET /v1/ready", failure),
     };
+    let unusable_token = access.tokens.broken().map(ToOwned::to_owned);
+    if !ready {
+        return QueueStatus::NotReady {
+            endpoint,
+            role,
+            unusable_token,
+        };
+    }
     let profiles = match get("/v1/worker-profiles")
         .and_then(|answer| answer.success::<WorkerProfilePage>())
     {
@@ -568,13 +582,9 @@ fn check_queue(reader: &Reader, config: WorkerConfig<QueueAccess>) -> QueueStatu
         worker_profiles_truncated: profiles.next_after_profile_id.is_some(),
         worker_profiles_note: PROFILES_NOTE,
         queues,
-        unusable_token: access.tokens.broken().map(ToOwned::to_owned),
+        unusable_token,
     };
-    if ready {
-        QueueStatus::Ready(reads)
-    } else {
-        QueueStatus::Degraded(reads)
-    }
+    QueueStatus::Ready(reads)
 }
 
 fn health_text(health: &HealthCheck) -> String {
@@ -749,7 +759,7 @@ impl Report for StatusReport {
             QueueRole::Admin => "admin token",
         };
         match &self.queue {
-            QueueStatus::Ready(reads) | QueueStatus::Degraded(reads) => {
+            QueueStatus::Ready(reads) => {
                 let QueueReads {
                     endpoint,
                     role,
@@ -759,7 +769,7 @@ impl Report for StatusReport {
                     unusable_token,
                     ..
                 } = reads;
-                let ready = matches!(self.queue, QueueStatus::Ready(_));
+
                 let queues = match queues {
                     QueueCount::Counted {
                         active_queue_count,
@@ -777,15 +787,24 @@ impl Report for StatusReport {
                     QueueCount::NotRead { queues_note } => queues_note.to_string(),
                 };
                 out.push_str(&format!(
-                    "queue Worker: {} at {endpoint} ({})\n  {worker_profile_count}{} worker \
+                    "queue Worker: ready at {endpoint} ({})\n  {worker_profile_count}{} worker \
                      profiles (Vast.ai/Modal managed pools); {queues}\n",
-                    if ready {
-                        "ready"
-                    } else {
-                        "NOT ready (GET /v1/ready says the gateway lacks a setting)"
-                    },
                     queue_role(role),
                     if *worker_profiles_truncated { "+" } else { "" }
+                ));
+                if let Some(error) = unusable_token {
+                    out.push_str(&format!("  warning: unused queue token: {error}\n"));
+                }
+            }
+            QueueStatus::NotReady {
+                endpoint,
+                role,
+                unusable_token,
+            } => {
+                out.push_str(&format!(
+                    "queue Worker: NOT ready at {endpoint} ({}): GET /v1/ready says the gateway \
+                     lacks a setting\n",
+                    queue_role(role)
                 ));
                 if let Some(error) = unusable_token {
                     out.push_str(&format!("  warning: unused queue token: {error}\n"));

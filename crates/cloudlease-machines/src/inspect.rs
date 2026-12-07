@@ -428,7 +428,10 @@ impl RunQuery {
 }
 
 /// What the Worker asks a run object to summarize: the moment its runs report describes, so
-/// every run is summarized as of the report's `as_of`
+/// no run counts a charge after the report's `as_of`
+///
+/// The run's state and end are still what its object holds when it answers, which may be a
+/// moment later: a run released meanwhile shows released.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SummaryRequest {
     /// The report's `as_of`

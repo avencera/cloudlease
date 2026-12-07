@@ -90,10 +90,10 @@ app's classes and runs. `spend` refuses a client-only config before sending anyt
   `degraded` means the reports answered but the health report says a required setting is
   broken. Whenever a URL is set, `health` carries the unauthenticated `GET /v1/health` answer
 - `queue`: `unconfigured`, `misconfigured`, `unreachable`, `auth_failed`, `failing`,
-  `degraded` (`GET /v1/ready` says the gateway lacks a setting) or `ready`. `ready` and
-  `degraded` carry `role`, `worker_profile_count`, `worker_profiles_note`, `unusable_token`,
-  and with the operator token `active_queue_count`, `unreadable_queue_count` and
-  `queues_truncated`
+  `not_ready` (`GET /v1/ready` says the gateway lacks a setting, so nothing else is read;
+  `role` and `unusable_token`) or `ready` (`role`, `worker_profile_count`,
+  `worker_profiles_note`, `unusable_token`, and with the operator token
+  `active_queue_count`, `unreadable_queue_count` and `queues_truncated`)
 
 A token that is set but unusable (malformed, or an unreadable or shared token file) fails
 only the commands that need it while the Worker's other token still works; `status` names it
