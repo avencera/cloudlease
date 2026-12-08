@@ -94,4 +94,21 @@ describe("the 5-minute Vast.ai sweep in miniflare", () => {
     await scheduled();
     expect(ntfy.sent.filter((alert) => alert.title.includes("keeps failing"))).toHaveLength(1);
   });
+
+  it("paginates GET /api/v1/instances/ across pages to delete later orphans", async () => {
+    vast.pageSize = 2;
+    const now = Math.floor(Date.now() / 1000);
+    // three foreign instances occupy pages 1 and 2, pushing the orphan onto page 2
+    vast.addInstance(63_001, "foreign-1");
+    vast.addInstance(63_002, "foreign-2");
+    vast.addInstance(63_003, "foreign-3");
+    const orphan = 63_004;
+    vast.addInstance(orphan, vastLabel(uuidv7(), 1, now + 3_600));
+
+    await scheduled();
+
+    expect(vast.log.filter((entry) => entry === "GET /api/v1/instances/")).toHaveLength(2);
+    expect(vast.deletesOf(orphan)).toEqual([`DELETE /api/v0/instances/${orphan}/`]);
+    expect([...vast.instances.keys()].sort()).toEqual([63_001, 63_002, 63_003]);
+  });
 });
