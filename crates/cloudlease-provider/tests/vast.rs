@@ -76,7 +76,7 @@ struct FakeApi {
     authorizations: BTreeSet<String>,
     // forced responses by "METHOD path", consumed in order
     forced: BTreeMap<String, Vec<Forced>>,
-    // the v0 list drops its last instance while still counting it
+    // the v1 list drops its last instance while still counting it
     truncate_list: bool,
 }
 
@@ -125,7 +125,14 @@ impl FakeApi {
         Ok(match (request.method, segments.as_slice()) {
             (HttpMethod::Post, ["api", "v0", "bundles"]) => self.search(request),
             (HttpMethod::Put, ["api", "v0", "asks", ask]) => self.rent(request, ask),
-            (HttpMethod::Get, ["api", "v0", "instances"]) => self.list_v0(),
+            (HttpMethod::Get, ["api", "v0", "instances"]) => respond(
+                410,
+                &json!({
+                    "success": false,
+                    "error": "deprecated_endpoint",
+                    "msg": "/api/v0/instances/ is deprecated. Use /api/v1/instances/ instead.",
+                }),
+            ),
             (HttpMethod::Get, ["api", "v1", "instances"]) => self.list_v1(request),
             (HttpMethod::Get, ["api", "v0", "instances", id]) => self.show(id),
             (HttpMethod::Delete, ["api", "v0", "instances", id]) => self.destroy(id),
@@ -182,11 +189,58 @@ impl FakeApi {
         })
     }
 
-    fn list_v0(&self) -> HttpResponse {
-        let mut instances: Vec<_> = self
+    fn list_v1(&self, request: &HttpRequest) -> HttpResponse {
+        let query: BTreeMap<_, _> = request.url.query_pairs().collect();
+        let filter: Value = query
+            .get("select_filters")
+            .map(|value| serde_json::from_str(value).unwrap())
+            .unwrap_or(Value::Null);
+        let label = filter.pointer("/label/eq").and_then(Value::as_str);
+        let limit = query
+            .get("limit")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(cloudlease_provider::vast::V1_PAGE_LIMIT)
+            .min(cloudlease_provider::vast::V1_PAGE_LIMIT);
+        let after_id = match query.get("after_token") {
+            None => None,
+            Some(token) => match token
+                .strip_prefix("after-")
+                .and_then(|id| id.parse::<u64>().ok())
+            {
+                Some(id) => Some(id),
+                None => {
+                    return respond(
+                        400,
+                        &json!({
+                            "success": false,
+                            "error": "invalid_token",
+                            "msg": "invalid after_token",
+                        }),
+                    );
+                }
+            },
+        };
+
+        let matching: Vec<_> = self
             .instances
             .iter()
-            .map(|(id, instance)| Self::instance_json(*id, instance))
+            .filter(|(_, instance)| {
+                label.is_none_or(|label| instance.label.as_deref() == Some(label))
+            })
+            .collect();
+        let total = matching.len();
+        let remaining: Vec<_> = matching
+            .into_iter()
+            .filter(|(id, _)| after_id.is_none_or(|after| **id > after))
+            .collect();
+        let has_more = remaining.len() > limit;
+        let page_slice = &remaining[..remaining.len().min(limit)];
+        let next_token = has_more
+            .then(|| page_slice.last().map(|(id, _)| format!("after-{id}")))
+            .flatten();
+        let mut instances: Vec<_> = page_slice
+            .iter()
+            .map(|(id, instance)| Self::instance_json(**id, instance))
             .collect();
         let found = instances.len();
         if self.truncate_list {
@@ -195,36 +249,13 @@ impl FakeApi {
 
         respond(
             200,
-            &json!({ "instances_found": found, "instances": instances }),
-        )
-    }
-
-    fn list_v1(&self, request: &HttpRequest) -> HttpResponse {
-        let filter: Value = request
-            .url
-            .query_pairs()
-            .find(|(name, _)| name == "select_filters")
-            .map(|(_, value)| serde_json::from_str(&value).unwrap())
-            .unwrap_or(Value::Null);
-        let label = filter.pointer("/label/eq").and_then(Value::as_str);
-        let instances: Vec<_> = self
-            .instances
-            .iter()
-            .filter(|(_, instance)| {
-                label.is_none_or(|label| instance.label.as_deref() == Some(label))
-            })
-            .map(|(id, instance)| Self::instance_json(*id, instance))
-            .collect();
-
-        respond(
-            200,
             &json!({
                 "success": true,
-                "total_instances": instances.len(),
-                "instances_found": instances.len(),
+                "total_instances": total,
+                "instances_found": found,
                 "label_counts": {},
                 "instances": instances,
-                "next_token": null,
+                "next_token": next_token,
             }),
         )
     }
@@ -892,7 +923,7 @@ fn inventory_reports_mangled_labels_and_ignores_foreign_instances() {
     assert_eq!(inventory.unrecognized[0].name, exact.replacen(' ', "  ", 1));
     assert_eq!(
         harness.api.borrow().log,
-        vec!["GET /api/v0/instances/?owner=me"]
+        vec!["GET /api/v1/instances/?limit=25"]
     );
 }
 
@@ -939,7 +970,7 @@ fn a_list_shorter_than_its_count_is_rejected() {
 fn reads_retry_and_oversized_or_secret_bearing_failures_stay_private() {
     let harness = Harness::new();
     harness.api.borrow_mut().forced.insert(
-        "GET /api/v0/instances/".to_owned(),
+        "GET /api/v1/instances/".to_owned(),
         vec![
             Forced::Status(
                 503,
@@ -950,10 +981,10 @@ fn reads_retry_and_oversized_or_secret_bearing_failures_stay_private() {
     );
     let inventory = block_on(harness.provider.inventory()).unwrap();
     assert!(inventory.managed.is_empty());
-    assert_eq!(count(&harness, "GET /api/v0/instances/"), 3);
+    assert_eq!(count(&harness, "GET /api/v1/instances/"), 3);
 
     harness.api.borrow_mut().forced.insert(
-        "GET /api/v0/instances/".to_owned(),
+        "GET /api/v1/instances/".to_owned(),
         vec![Forced::Status(
             401,
             json!({ "error": "bad key BOOTSTRAP-TOKEN" }),
@@ -972,7 +1003,7 @@ fn reads_retry_and_oversized_or_secret_bearing_failures_stay_private() {
         format!("{{\"instances\":[],\"x\":\"{}\"}}", "a".repeat(5 << 20)).into_boxed_str(),
     );
     harness.api.borrow_mut().forced.insert(
-        "GET /api/v0/instances/".to_owned(),
+        "GET /api/v1/instances/".to_owned(),
         vec![Forced::Raw(200, huge)],
     );
     let error = block_on(harness.provider.inventory()).unwrap_err();
@@ -1018,6 +1049,7 @@ fn finds_by_exact_label_only_from_a_complete_page() {
     let page = |instances: Value, found: usize, next: Value| {
         json!({
             "success": true,
+            "total_instances": found,
             "instances_found": found,
             "instances": instances,
             "next_token": next,
@@ -1031,8 +1063,10 @@ fn finds_by_exact_label_only_from_a_complete_page() {
         page(json!([row]), 1, json!("token")),
         page(json!([row]), 2, Value::Null),
         page(json!(full), 25, Value::Null),
+        json!({ "success": true, "total_instances": 2, "instances_found": 1, "instances": [row], "next_token": null }),
+        json!({ "success": true, "instances_found": 1, "instances": [row], "next_token": null }),
         json!({ "success": false, "error": "invalid", "instances": [] }),
-        json!({ "success": true, "instances": [row], "next_token": null }),
+        json!({ "success": true, "total_instances": 1, "instances": [row], "next_token": null }),
     ];
     for body in incomplete {
         harness.api.borrow_mut().forced.insert(
@@ -1232,7 +1266,7 @@ fn options_refuse_plain_http_and_keys_never_debug() {
         .unwrap();
     let transport = FakeTransport::default();
     transport.0.borrow_mut().forced.insert(
-        "GET /api/v0/instances/".to_owned(),
+        "GET /api/v1/instances/".to_owned(),
         vec![Forced::Status(500, json!({}))],
     );
     let client = VastClient::new(single, transport.clone(), FakeRuntime::default());
@@ -1242,4 +1276,225 @@ fn options_refuse_plain_http_and_keys_never_debug() {
         (ProviderErrorCode::ServerError, true)
     );
     assert_eq!(transport.0.borrow().log.len(), 1);
+}
+
+#[test]
+fn list_instances_paginates_v1_and_rejects_broken_pages() {
+    let harness = Harness::new();
+    {
+        let mut api = harness.api.borrow_mut();
+        for id in 1..=52 {
+            let label = (id == 52).then(|| {
+                harness
+                    .provider
+                    .label(&owner_tags("run_last", 1), VastKind::Instance)
+            });
+            api.instances.insert(
+                id,
+                FakeInstance {
+                    label,
+                    status: Some("running"),
+                    destroying: false,
+                    reads_until_gone: 0,
+                },
+            );
+        }
+    }
+
+    let instances = block_on(harness.provider.client().list_instances()).unwrap();
+    assert_eq!(
+        instances.iter().map(|i| i.id).collect::<Vec<_>>(),
+        (1..=52).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        harness.api.borrow().log,
+        vec![
+            "GET /api/v1/instances/?limit=25",
+            "GET /api/v1/instances/?limit=25&after_token=after-25",
+            "GET /api/v1/instances/?limit=25&after_token=after-50",
+        ]
+    );
+
+    // inventory sees the managed instance on the final page
+    let inventory = block_on(harness.provider.inventory()).unwrap();
+    assert_eq!(inventory.managed.len(), 1);
+    assert_eq!(inventory.managed[0].id.as_str(), "52");
+
+    // an exact multiple of 25 (50 rows -> two full pages, null next_token on page 2) succeeds
+    {
+        let mut api = harness.api.borrow_mut();
+        api.instances.remove(&51);
+        api.instances.remove(&52);
+        api.log.clear();
+    }
+    let exact = block_on(harness.provider.client().list_instances()).unwrap();
+    assert_eq!(exact.len(), 50);
+    assert_eq!(
+        harness.api.borrow().log,
+        vec![
+            "GET /api/v1/instances/?limit=25",
+            "GET /api/v1/instances/?limit=25&after_token=after-25",
+        ]
+    );
+
+    // a duplicate ID across pages is deduplicated
+    let client = harness.provider.client();
+    harness.api.borrow_mut().forced.insert(
+        "GET /api/v1/instances/".to_owned(),
+        vec![
+            Forced::Status(
+                200,
+                json!({
+                    "success": true,
+                    "total_instances": 3,
+                    "instances_found": 2,
+                    "instances": [{ "id": 1 }, { "id": 2 }],
+                    "next_token": "tok-1",
+                }),
+            ),
+            Forced::Status(
+                200,
+                json!({
+                    "success": true,
+                    "total_instances": 3,
+                    "instances_found": 2,
+                    "instances": [{ "id": 2 }, { "id": 3 }],
+                    "next_token": null,
+                }),
+            ),
+        ],
+    );
+    let deduped = block_on(client.list_instances()).unwrap();
+    assert_eq!(
+        deduped.iter().map(|i| i.id).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+
+    // ending before total_instances (with null or omitted next_token) is rejected
+    let full_25: Vec<_> = (1..=25).map(|id| json!({ "id": id })).collect();
+    for truncated in [
+        json!({
+            "success": true,
+            "total_instances": 26,
+            "instances_found": 25,
+            "instances": full_25,
+            "next_token": null,
+        }),
+        json!({
+            "success": true,
+            "total_instances": 26,
+            "instances_found": 25,
+            "instances": full_25,
+        }),
+    ] {
+        harness.api.borrow_mut().forced.insert(
+            "GET /api/v1/instances/".to_owned(),
+            vec![Forced::Status(200, truncated.clone())],
+        );
+        let error = block_on(client.list_instances()).unwrap_err();
+        assert_eq!(
+            error.code,
+            ProviderErrorCode::InvalidResponse,
+            "{truncated}"
+        );
+    }
+
+    // a lower total_instances on a later page still requires reaching the highest total seen
+    harness.api.borrow_mut().forced.insert(
+        "GET /api/v1/instances/".to_owned(),
+        vec![
+            Forced::Status(
+                200,
+                json!({
+                    "success": true,
+                    "total_instances": 27,
+                    "instances_found": 25,
+                    "instances": full_25,
+                    "next_token": "tok-25",
+                }),
+            ),
+            Forced::Status(
+                200,
+                json!({
+                    "success": true,
+                    "total_instances": 26,
+                    "instances_found": 1,
+                    "instances": [{ "id": 26 }],
+                    "next_token": null,
+                }),
+            ),
+        ],
+    );
+    let error = block_on(client.list_instances()).unwrap_err();
+    assert_eq!(error.code, ProviderErrorCode::InvalidResponse);
+
+    // repeated next_token is rejected
+    harness.api.borrow_mut().forced.insert(
+        "GET /api/v1/instances/".to_owned(),
+        vec![
+            Forced::Status(
+                200,
+                json!({
+                    "success": true,
+                    "total_instances": 2,
+                    "instances_found": 1,
+                    "instances": [{ "id": 1 }],
+                    "next_token": "loop",
+                }),
+            ),
+            Forced::Status(
+                200,
+                json!({
+                    "success": true,
+                    "total_instances": 2,
+                    "instances_found": 1,
+                    "instances": [{ "id": 2 }],
+                    "next_token": "loop",
+                }),
+            ),
+        ],
+    );
+    let error = block_on(client.list_instances()).unwrap_err();
+    assert_eq!(error.code, ProviderErrorCode::InvalidResponse);
+
+    // malformed next_token, missing/invalid counts, or refused pages are rejected
+    let broken_pages = [
+        json!({ "success": true, "total_instances": 0, "instances_found": 0, "instances": [], "next_token": "" }),
+        json!({ "success": true, "total_instances": 0, "instances_found": 0, "instances": [], "next_token": 123 }),
+        json!({ "success": true, "total_instances": 1, "instances": [{ "id": 1 }], "next_token": null }),
+        json!({ "success": true, "instances_found": 1, "instances": [{ "id": 1 }], "next_token": null }),
+        json!({ "success": true, "total_instances": "1", "instances_found": 1, "instances": [{ "id": 1 }], "next_token": null }),
+        json!({ "success": false, "error": "invalid_token", "instances": [] }),
+    ];
+    for body in broken_pages {
+        harness.api.borrow_mut().forced.insert(
+            "GET /api/v1/instances/".to_owned(),
+            vec![Forced::Status(200, body.clone())],
+        );
+        let error = block_on(client.list_instances()).unwrap_err();
+        assert_eq!(error.code, ProviderErrorCode::InvalidResponse, "{body}");
+    }
+
+    // exceeding the page cap is rejected
+    let endless: Vec<_> = (0..105)
+        .map(|page| {
+            Forced::Status(
+                200,
+                json!({
+                    "success": true,
+                    "total_instances": 0,
+                    "instances_found": 0,
+                    "instances": [],
+                    "next_token": format!("p-{page}"),
+                }),
+            )
+        })
+        .collect();
+    harness
+        .api
+        .borrow_mut()
+        .forced
+        .insert("GET /api/v1/instances/".to_owned(), endless);
+    let error = block_on(client.list_instances()).unwrap_err();
+    assert_eq!(error.code, ProviderErrorCode::InvalidResponse);
 }

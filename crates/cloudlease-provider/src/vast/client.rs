@@ -9,7 +9,7 @@
 //! - Responses are bounded and never copied into errors whole, because instance objects carry
 //!   `instance_api_key`, `extra_env`, `onstart` and `jupyter_token`.
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -30,8 +30,10 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_CANDIDATE_INTERVAL: Duration = Duration::from_secs(3);
 /// The most rows one `GET /api/v1/instances/` page returns
 pub const V1_PAGE_LIMIT: usize = 25;
-// a 10-offer search is about 29 KB and one instance a few KB; the unpaginated account list is
-// the largest answer, and a body past this is a bug or a hostile endpoint
+// 100 pages of 25 rows covers 2,500 instances, well above any account this client sweeps
+const MAX_PAGE_COUNT: usize = 100;
+// a 10-offer search is about 29 KB and one instance a few KB; a 25-row page is the
+// largest answer, and a body past this is a bug or a hostile endpoint
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ERROR_TOKEN_BYTES: usize = 64;
 
@@ -333,34 +335,71 @@ impl<T: HttpTransport, R: Runtime> VastClient<T, R> {
         }
     }
 
-    /// Lists every instance on the account from the unpaginated `GET /api/v0/instances/`
+    /// Lists every instance on the account by paginating `GET /api/v1/instances/`
     ///
-    /// An answer whose `instances_found` disagrees with its rows is rejected, so a truncated
-    /// list never reads as complete.
+    /// Pages are followed via `next_token` / `after_token` up to `MAX_PAGE_COUNT`. Any page
+    /// whose `instances_found` disagrees with its rows, omits or corrupts `total_instances`,
+    /// repeats a cursor, returns a malformed `next_token`, or ends with fewer unique instances
+    /// than `total_instances` is rejected so a truncated list never reads as complete.
     pub async fn list_instances(&self) -> ProviderResult<Vec<WireInstance>> {
         let operation = "list instances";
-        let mut url = self.url_for("api/v0/instances/")?;
-        url.query_pairs_mut().append_pair("owner", "me");
+        let mut instances = Vec::new();
+        let mut seen_ids = BTreeSet::new();
+        let mut seen_tokens = BTreeSet::new();
+        let mut after_token: Option<String> = None;
+        let mut expected_total = 0u64;
 
-        let value = self.request(url, operation, HttpMethod::Get, None).await?;
-        if refused(&value) {
-            return Err(ProviderError::invalid_response(failure_message(
-                operation, &value,
-            )));
-        }
-        let instances = instances_array(&value, operation)?;
-        if let Some(found) = value.get("instances_found")
-            && found.as_u64() != u64::try_from(instances.len()).ok()
-        {
-            return Err(ProviderError::invalid_response(format!(
-                "{operation} returned fewer instances than it counted"
-            )));
+        for _ in 0..MAX_PAGE_COUNT {
+            let mut url = self.url_for("api/v1/instances/")?;
+            {
+                let mut query = url.query_pairs_mut();
+                query.append_pair("limit", &V1_PAGE_LIMIT.to_string());
+                if let Some(token) = &after_token {
+                    query.append_pair("after_token", token);
+                }
+            }
+
+            let value = self.request(url, operation, HttpMethod::Get, None).await?;
+            if refused(&value) {
+                return Err(ProviderError::invalid_response(failure_message(
+                    operation, &value,
+                )));
+            }
+            let page = instances_array(&value, operation)?;
+            if !page_count_matches(&value, page.len()) {
+                return Err(ProviderError::invalid_response(format!(
+                    "{operation} returned a page whose count disagrees with its rows"
+                )));
+            }
+            expected_total = expected_total.max(total_instances(&value, operation)?);
+
+            for raw in page {
+                let instance = decode_instance(raw, operation)?;
+                if seen_ids.insert(instance.id) {
+                    instances.push(instance);
+                }
+            }
+
+            let Some(token) = next_token(&value, operation)? else {
+                let seen = u64::try_from(instances.len()).unwrap_or(u64::MAX);
+                if seen < expected_total {
+                    return Err(ProviderError::invalid_response(format!(
+                        "{operation} ended before reaching total_instances"
+                    )));
+                }
+                return Ok(instances);
+            };
+            if !seen_tokens.insert(token.clone()) {
+                return Err(ProviderError::invalid_response(format!(
+                    "{operation} pagination repeated a token"
+                )));
+            }
+            after_token = Some(token);
         }
 
-        instances
-            .iter()
-            .map(|instance| decode_instance(instance, operation))
-            .collect()
+        Err(ProviderError::invalid_response(format!(
+            "{operation} returned too many pages"
+        )))
     }
 
     /// Finds the instances whose label is exactly `label` with `GET /api/v1/instances/`
@@ -383,14 +422,16 @@ impl<T: HttpTransport, R: Runtime> VastClient<T, R> {
             )));
         }
         let instances = instances_array(&value, operation)?;
+        let total = total_instances(&value, operation)?;
+        let seen = u64::try_from(instances.len()).unwrap_or(u64::MAX);
         let continues = value
             .get("next_token")
             .is_some_and(|token| !token.is_null());
-        let counted = value
-            .get("instances_found")
-            .and_then(Value::as_u64)
-            .is_some_and(|found| u64::try_from(instances.len()).ok() == Some(found));
-        if continues || !counted || instances.len() >= V1_PAGE_LIMIT {
+        if continues
+            || !page_count_matches(&value, instances.len())
+            || seen < total
+            || instances.len() >= V1_PAGE_LIMIT
+        {
             return Err(ProviderError::invalid_response(format!(
                 "{operation} returned an incomplete page"
             )));
@@ -598,6 +639,34 @@ fn instances_array<'a>(value: &'a Value, operation: &str) -> ProviderResult<&'a 
         .get("instances")
         .and_then(Value::as_array)
         .ok_or_else(|| ProviderError::invalid_response(format!("{operation} has no instance list")))
+}
+
+fn page_count_matches(value: &Value, len: usize) -> bool {
+    value
+        .get("instances_found")
+        .and_then(Value::as_u64)
+        .is_some_and(|found| u64::try_from(len).ok() == Some(found))
+}
+
+fn total_instances(value: &Value, operation: &str) -> ProviderResult<u64> {
+    value
+        .get("total_instances")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            ProviderError::invalid_response(format!(
+                "{operation} returned no valid total_instances"
+            ))
+        })
+}
+
+fn next_token(value: &Value, operation: &str) -> ProviderResult<Option<String>> {
+    match value.get("next_token") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(token)) if !token.is_empty() => Ok(Some(token.clone())),
+        Some(_) => Err(ProviderError::invalid_response(format!(
+            "{operation} returned an invalid next_token"
+        ))),
+    }
 }
 
 fn decode_instance(value: &Value, operation: &str) -> ProviderResult<WireInstance> {
