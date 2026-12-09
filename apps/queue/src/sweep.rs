@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 
 use cloudlease_provider::{sweep::DeleteOutcome, vast::VastKind};
 use cloudlease_worker::{
+    capacity::CapacityClient,
     error::CloudleaseResult,
     http::call_json,
     runtime::{WorkersRuntime, now},
@@ -19,7 +20,7 @@ use cloudlease_worker::{
 use worker::{Env, Method};
 
 use crate::{
-    MONITOR, MONITOR_OBJECT, SWEEP, VAST,
+    GATE, GATE_OBJECT, MONITOR, MONITOR_OBJECT, SWEEP, VAST,
     alert::{Alert, Priority, SWEEP_KEY, UNDELETED_KEY_PREFIX},
     alerts::notify,
     monitor::{Due, RECORD_PATH, Record},
@@ -32,7 +33,12 @@ pub async fn run(env: &Env) {
         Ok(None) => return,
         Err(error) => {
             worker::console_error!("cloudlease queue: Vast.ai settings are broken: {error}");
-            record_and_alert(env, BTreeSet::from([SWEEP_KEY.to_owned()]), None).await;
+            let failing = if has_held_permits(env).await {
+                BTreeSet::from([SWEEP_KEY.to_owned()])
+            } else {
+                BTreeSet::new()
+            };
+            record_and_alert(env, failing, None).await;
             return;
         }
     };
@@ -58,7 +64,11 @@ pub async fn run(env: &Env) {
         }
         Err(error) => {
             worker::console_error!("cloudlease queue sweep failed: {error}");
-            BTreeSet::from([SWEEP_KEY.to_owned()])
+            if has_held_permits(env).await {
+                BTreeSet::from([SWEEP_KEY.to_owned()])
+            } else {
+                BTreeSet::new()
+            }
         }
     };
 
@@ -67,6 +77,26 @@ pub async fn run(env: &Env) {
 
 async fn sweep(env: &Env, vast: &WorkersVast) -> CloudleaseResult<SweepReport<VastKind>> {
     run_sweep(env, vast, &WorkersRuntime, SWEEP, now()).await
+}
+
+async fn has_held_permits(env: &Env) -> bool {
+    let result = match CapacityClient::connect(env, GATE, GATE_OBJECT) {
+        Ok(gate) => gate
+            .snapshot()
+            .await
+            .map(|snapshot| !snapshot.permits.is_empty()),
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(held) => held,
+        Err(error) => {
+            worker::console_error!(
+                "cloudlease queue sweep could not read the gate for held permits: {error}"
+            );
+            // fail loud when the gate itself cannot prove nothing is running
+            true
+        }
+    }
 }
 
 async fn record_and_alert(

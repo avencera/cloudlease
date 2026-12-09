@@ -69,13 +69,22 @@ describe("a Worker whose DigitalOcean settings are broken", () => {
     expect(body.error.message).toContain("settings on this Worker are broken");
   });
 
-  it("sweeps AWS orphans and reports DigitalOcean as a provider it cannot list", async () => {
+  it("sweeps AWS orphans and reports DigitalOcean as unlisted only while a machine holds a permit", async () => {
     const past = Math.floor(Date.now() / 1000) - 10;
     const ghost = ec2.addInstance([...instanceTags("run_000000000000000000000000", 1, past), { key: "Name", value: "ghost" }]);
 
     await scheduled();
     expect(ec2.instances.get(ghost)?.state).toBe("terminated");
     await scheduled();
+    await scheduled();
+    // with no held permits, broken DigitalOcean settings do not alert (the deleted orphan did)
+    expect(ntfy.titles()).not.toContain("cloudlease: the sweep cannot list digitalocean");
+
+    const run = await createRun({ class: "spot", name: "pool-nodo-sweep" });
+    await createMachine(run, "hb-nodo-active");
+    await scheduled();
+    await scheduled();
+    expect(ntfy.titles()).not.toContain("cloudlease: the sweep cannot list digitalocean");
     await scheduled();
 
     expect(ntfy.titles()).toContain("cloudlease: the sweep cannot list digitalocean");

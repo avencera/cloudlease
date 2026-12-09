@@ -595,11 +595,13 @@ the Worker log either way:
 - a provider create failure, once per run (priority 3)
 - a sweep deleting a resource whose lease no run had already ended, which means it leaked
   (priority 3)
-- a run object failing to answer the sweep (priority 3), a provider the sweep cannot list
-  (priority 4), a resource the sweep fails to delete or still finds after its delete, such
-  as one whose provider refuses the delete (priority 4), or the sweep failing outright for
-  another reason (priority 4), on the third
-  sweep in a row and then hourly (the `Monitor` object counts the streaks). A provider whose
+- a run object failing to answer the sweep (priority 3), a resource the sweep fails to
+  delete or still finds after its delete, such as one whose provider refuses the delete
+  (priority 4), or — while the `Gate` holds at least one permit (a machine may be running) —
+  a provider the sweep cannot list (priority 4) or the sweep failing outright for another
+  reason (priority 4), on the third sweep in a row and then hourly (the `Monitor` object
+  counts the streaks). When no permits are held (nothing is running), provider list failures
+  and sweep-level failures only log and send no ntfy notifications. A provider whose
   settings are broken, such as a missing DigitalOcean token or one AWS secret set without
   the other, counts as one the sweep cannot list, since it may still have machines; its
   classes are refused with `400 unknown_class`, and the sweep returns no permit while it

@@ -8,8 +8,11 @@
 //!   the first one, so these do not repeat)
 //! - a provider create failure, once per run
 //! - a sweep deleting resources that no owner was releasing, on each sweep that does
-//! - an owner object that fails to answer the sweep, or a sweep that fails outright, on the
-//!   third consecutive failure (15 minutes at a 5 minute cadence) and hourly after that
+//! - an owner object that fails to answer the sweep, or (while the gate holds at least one
+//!   permit) a provider the sweep cannot list or a sweep that fails outright, on the third
+//!   consecutive failure (15 minutes at a 5 minute cadence) and hourly after that; when no
+//!   permits are held (nothing is running), provider list failures and sweep-level failures
+//!   only log
 
 use std::collections::{BTreeMap, BTreeSet};
 

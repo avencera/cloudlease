@@ -8,6 +8,7 @@ use cloudlease_machines::{
 };
 use cloudlease_provider::sweep::DeleteOutcome;
 use cloudlease_worker::{
+    capacity::CapacityClient,
     error::CloudleaseResult,
     http::call_json,
     runtime::{WorkersRuntime, now},
@@ -16,7 +17,7 @@ use cloudlease_worker::{
 use worker::{Env, Method};
 
 use crate::{
-    MONITOR, MONITOR_OBJECT, SWEEP,
+    GATE, GATE_OBJECT, MONITOR, MONITOR_OBJECT, SWEEP,
     app::{
         alerts::notify,
         monitor::{Due, RECORD_PATH, Record},
@@ -30,10 +31,17 @@ pub async fn run(env: &Env) {
     let failing: BTreeSet<String> = match &report {
         Ok(report) => {
             alert_orphans(env, &report.deletes).await;
-            let unlisted = report
-                .unlisted
-                .iter()
-                .map(|unlisted| format!("{UNLISTED_KEY_PREFIX}{}", unlisted.provider));
+            // only alert on provider list failures while a machine may be running (held permit)
+            let unlisted: Vec<String> =
+                if !report.unlisted.is_empty() && has_held_permits(env).await {
+                    report
+                        .unlisted
+                        .iter()
+                        .map(|unlisted| format!("{UNLISTED_KEY_PREFIX}{}", unlisted.provider))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
             // a resource the provider keeps refusing to delete stays billable, and its owner's
             // own retries only log, so it needs a streak of its own
             let undeleted = report
@@ -51,7 +59,11 @@ pub async fn run(env: &Env) {
         }
         Err(error) => {
             worker::console_error!("cloudlease machines sweep failed: {error}");
-            BTreeSet::from([SWEEP_KEY.to_owned()])
+            if has_held_permits(env).await {
+                BTreeSet::from([SWEEP_KEY.to_owned()])
+            } else {
+                BTreeSet::new()
+            }
         }
     };
     if let Ok(report) = &report {
@@ -74,6 +86,26 @@ async fn sweep(env: &Env) -> CloudleaseResult<SweepReport<MachineKind>> {
     let provider = provider(env);
 
     run_sweep(env, &provider, &WorkersRuntime, SWEEP, now()).await
+}
+
+async fn has_held_permits(env: &Env) -> bool {
+    let result = match CapacityClient::connect(env, GATE, GATE_OBJECT) {
+        Ok(gate) => gate
+            .snapshot()
+            .await
+            .map(|snapshot| !snapshot.permits.is_empty()),
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(held) => held,
+        Err(error) => {
+            worker::console_error!(
+                "cloudlease machines sweep could not read the gate for held permits: {error}"
+            );
+            // fail loud when the gate itself cannot prove nothing is running
+            true
+        }
+    }
 }
 
 fn log(report: &SweepReport<MachineKind>) {

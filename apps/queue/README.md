@@ -96,8 +96,9 @@ ones no pool claims. Alerts go to ntfy at priority 4 or below when:
 - the hourly spend gate holds a pool back (at most hourly per pool)
 - Vast.ai refuses a create
 - the sweep deletes an orphan
-- the sweep keeps failing to reach a pool or delete an instance (after three passes, then
-  every hour)
+- the sweep keeps failing to reach a pool, delete an instance, or — while the `GATE` holds
+  at least one permit — list Vast.ai (after three passes, then every hour; when no Vast.ai
+  workers hold permits, sweep-level failures only log and do not notify)
 
 ## Configuration
 
