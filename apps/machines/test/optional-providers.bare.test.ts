@@ -1,20 +1,25 @@
 // the Worker without phoenixNAP or Latitude.sh credentials and with broken AWS settings
 // (vitest.machines-bare.config.ts)
 
+import { runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeDigitalOcean } from "../../../tests/worker/test/fake-digitalocean";
 import { FakeNtfy } from "./fake-ntfy";
-import { call, CLIENT, createMachine, createRun, expectError, runBody, scheduled } from "./support";
+import { call, CLIENT, createMachine, createRun, expectError, gateStub, permits, runBody, scheduled } from "./support";
 
 describe("a Worker without phoenixNAP or Latitude.sh credentials and with broken AWS settings", () => {
   let digitalocean: FakeDigitalOcean;
   let ntfy: FakeNtfy;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     digitalocean = new FakeDigitalOcean();
     digitalocean.install();
     ntfy = new FakeNtfy();
     ntfy.install();
+    await permits();
+    await runInDurableObject(gateStub(), (_instance, state) => {
+      state.storage.sql.exec("DELETE FROM cloudlease_permits");
+    });
   });
 
   afterEach(() => {
@@ -71,9 +76,17 @@ describe("a Worker without phoenixNAP or Latitude.sh credentials and with broken
     await expectError(await call("GET", `/v1/spend?since=${since}`, CLIENT), 403, "forbidden");
   });
 
-  it("sweeps broken AWS settings as a provider it cannot list, and alerts", async () => {
-    // the Worker may have AWS machines it can no longer see, so the sweep must not count its
-    // inventory as complete; unset phoenixNAP and Latitude.sh are simply left out
+  it("sweeps broken AWS settings as a provider it cannot list, and alerts only while a machine holds a permit", async () => {
+    // idle sweeps with nothing running do not alert on unlisted providers
+    await scheduled();
+    await scheduled();
+    await scheduled();
+    expect(ntfy.titles()).toEqual([]);
+
+    // once a machine holds a permit, the Worker may have resources it can no longer see, so
+    // broken AWS settings alert after three sweeps; unset phoenixNAP and Latitude.sh stay out
+    const run = await createRun();
+    await createMachine(run, "hb-bare-sweep");
     await scheduled();
     await scheduled();
     expect(ntfy.titles()).toEqual([]);

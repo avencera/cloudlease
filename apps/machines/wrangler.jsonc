@@ -131,19 +131,6 @@
           // $0.31 for the server and $0.007 for its /31 IP block
           "price_per_hour_usd": "0.317",
           "max_hours": 1
-        },
-        // a Latitude.sh class needs LATITUDE_API_KEY and LATITUDE_PROJECT; check the plan's
-        // hourly price and per-site stock with GET /plans?filter[slug]=m4-metal-medium first.
-        // On 2026-11-24 m4.metal.medium (EPYC 9124, 16 cores, 128 GB) cost $1.25 an hour
-        // with one in stock at each of DAL, CHI, MIA2 and SJC2. One hour of it needs
-        // HOURLY_SPEND_CAP_CENTS of at least 125 and a run spend cap of at least $1.25
-        "lat-m4-medium": {
-          "provider": "latitude",
-          "plan": "m4-metal-medium",
-          "sites": ["DAL", "CHI", "SJC2"],
-          "operating_system": "ubuntu_24_04_x64_lts",
-          "price_per_hour_usd": "1.25",
-          "max_hours": 1
         }
       },
       "apps": {
@@ -152,7 +139,6 @@
             "do-s1-1g",
             "pnap-s2-large",
             "pnap-s2-small",
-            "lat-m4-medium",
             "aws-2c",
             "aws-4c",
             "aws-8c",

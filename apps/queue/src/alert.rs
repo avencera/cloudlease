@@ -7,9 +7,10 @@
 //! - a Vast.ai create refused by the hourly spend cap, at most once per pool an hour
 //! - a Vast.ai create failure other than an empty offer search, once per pool
 //! - a sweep deleting instances that no pool was releasing, on each sweep that does
-//! - a pool object that fails to answer the sweep, a sweep that fails outright, or an
-//!   instance the sweep cannot delete, on the third consecutive failure (15 minutes at a
-//!   5-minute cadence) and hourly after that
+//! - a pool object that fails to answer the sweep, an instance the sweep cannot delete, or
+//!   (while the gate holds at least one permit) a sweep that fails outright, on the third
+//!   consecutive failure (15 minutes at a 5-minute cadence) and hourly after that; when no
+//!   permits are held (no Vast.ai workers are running), sweep-level failures only log
 
 use std::collections::{BTreeMap, BTreeSet};
 
