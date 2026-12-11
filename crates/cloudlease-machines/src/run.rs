@@ -864,7 +864,7 @@ mod tests {
         ids::{AppName, ClassName, Hostname, MachineId, RequestId, RunId, RunName},
         money::{Billing, MicroUsd},
         provider::{MachineKind, ProviderName},
-        spot::{AwsSpot, SpotPlacement, SpotPrice, SpotPricing},
+        spot::{AwsSpot, SpotPlacement, SpotPrice, SpotPricing, run_cost_within},
         token::TokenHash,
         wire::{CreateMachineRequest, ErrorCode, LeaseState, ReleaseReason, ReleasedBy, RunState},
     };
@@ -1458,5 +1458,74 @@ mod tests {
         // and 40 minutes of the second: 1.2 cents of compute and 0.4802 of overhead
         assert_eq!(view.actual_cost_usd.unwrap().0, dollars("0.021004"));
         assert_eq!(view.actual_cost_final, Some(false));
+    }
+    #[test]
+    fn a_machine_gone_before_a_window_does_not_hide_the_window_actual_cost() {
+        let run = RunRecord {
+            provider: ProviderName::Aws,
+            billing: Billing::AWS,
+            price_per_hour: MicroUsd::parse_dollars("0.03").unwrap(),
+            ..run()
+        };
+        let dollars = |value: &str| MicroUsd::parse_dollars(value).unwrap();
+        let spot = AwsSpot {
+            placement: Some(SpotPlacement {
+                instance_type: InstanceType::parse("c7g.4xlarge").unwrap(),
+                availability_zone: AvailabilityZone::parse("us-east-1a").unwrap(),
+            }),
+            ..AwsSpot::new(AwsRegion::parse("us-east-1").unwrap(), dollars("0.0072"))
+        };
+        let with_spot =
+            |record: &MachineRecord, admitted: &Admitted, spot: AwsSpot| MachineRecord {
+                admission: Admission::Admitted(Admitted {
+                    aws_spot: Some(Box::new(spot)),
+                    ..admitted.clone()
+                }),
+                ..record.clone()
+            };
+
+        // a machine whose price was never read, gone after 10 minutes
+        let (old, old_admitted, old_holding) = admitted_machine(1, at(0));
+        let lease_id = old.machine_id(&run.run_id).lease_id().unwrap();
+        let (gone, released) = end_lease(
+            &old_holding,
+            &old_admitted,
+            LeaseEnd::Release {
+                lease_id: &lease_id,
+                reason: ReleaseReason::Done,
+                by: ReleasedBy::Machine,
+            },
+            at(10 * MINUTE),
+        )
+        .unwrap()
+        .unwrap();
+        let old = with_spot(&old, &released, spot.clone());
+        // and one priced at 1.8 cents an hour, created an hour in
+        let (new, new_admitted, new_holding) = admitted_machine(2, at(60 * MINUTE));
+        let priced = AwsSpot {
+            pricing: SpotPricing::Open {
+                live: Some(SpotPrice {
+                    at: at(0),
+                    per_hour: dollars("0.018"),
+                }),
+                failures: 0,
+                retry_at: None,
+            },
+            ..spot
+        };
+        let new = with_spot(&new, &new_admitted, priced);
+        let machines = [(&old, Some(&gone)), (&new, Some(&new_holding))];
+
+        // a window after the old machine was gone counts only the new one: 0.9 cents of
+        // compute and 0.3602 of overhead for its 1801 seconds, at 2.52 cents an hour
+        assert_eq!(
+            run_cost_within(&run, &entries(&machines), at(30 * MINUTE), at(90 * MINUTE)),
+            Some((dollars("0.012602"), dollars("0.0252")))
+        );
+        // a window over the old machine's life cannot know the run's actual cost
+        assert_eq!(
+            run_cost_within(&run, &entries(&machines), at(0), at(90 * MINUTE)),
+            None
+        );
     }
 }

@@ -540,22 +540,25 @@ A lease of an AWS run carries `spot` once its pool is known:
          "actual_cost_usd": "0.011190", "finalized": false}
 ```
 
-`spot_price_per_hour_usd` is the pool's price now, or when the machine was gone, and is
-absent when no price was read. `actual_cost_usd` is an estimate at the launch
-price until the price history is read; then `finalized` turns `true`, and the prices are
-settled within the limits above.
+`spot_price_per_hour_usd` is the price read after launch while the machine lives (it is not
+refreshed, so a pool price that moved since shows only once the machine is gone), then the
+price in effect when it was gone, and is absent when no price was read. `actual_cost_usd`
+and a report's `actual_per_hour_usd` are estimates at that launch price until the price
+history is read; then `finalized` turns `true`, and the prices are settled within the
+limits above.
 A run adds `accrued_usd`, its ceiling spend so far, and for AWS `actual_cost_usd` and
 `actual_cost_final` (whether every machine's prices are settled). The spend report's runs and
 providers, and the runs listing, add `actual_accrued_usd` and `actual_per_hour_usd` for AWS
 over the same window as `accrued_usd`.
 
-A failed read never holds up a launch, a release or a permit. A failing launch price read
-retries 10 minutes later; a failing history read is tried at most six times, 10 minutes
-apart, then the launch price stays the estimate. A refused read (`UnauthorizedOperation`)
-stops every read of that machine: the Worker logs a warning naming
-`ec2:DescribeSpotPriceHistory`. A machine whose price was never read has no actual cost, and
-neither then does its run or provider: an actual figure is never a partial sum. Other
-providers, and AWS machines launched before this tracking, have none either.
+A failed read never holds up a launch, a release or a permit, and an alarm pass makes at
+most one price read. A failing launch price read retries 10 minutes later; a failing
+history read is tried at most six times, 10 minutes apart, then the launch price stays the
+estimate. A refused read (`UnauthorizedOperation`) stops every read of that machine: the
+Worker logs a warning naming `ec2:DescribeSpotPriceHistory`. A machine whose price was never
+read has no actual cost, and neither then does its run or provider: an actual figure is
+never a partial sum. A report window needs prices only for the machines that lived in it.
+Other providers, and AWS machines launched before this tracking, have none either.
 
 ## Inspection
 

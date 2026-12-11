@@ -638,7 +638,7 @@ where
                         due.hostname
                     ),
                 );
-                self.update_spot(due.generation, |spot| spot.launch_price_failed(now));
+                self.update_spot(due.generation, |spot| spot.wait_to_retry(now));
                 return;
             }
         };
@@ -657,7 +657,7 @@ where
                     due.hostname
                 ),
             );
-            self.update_spot(due.generation, |spot| spot.launch_price_failed(now));
+            self.update_spot(due.generation, |spot| spot.wait_to_retry(now));
             return;
         };
         self.update_spot(due.generation, |spot| AwsSpot {
@@ -678,7 +678,7 @@ where
     /// describes it
     ///
     /// Every read is best effort: a failure is logged, retried a bounded number of times,
-    /// and never holds up a delete, a release or a permit.
+    /// and never holds up a delete, a release or a permit. One pass makes at most one read.
     async fn settle_spot_costs(&self, provider: &H::Provider, now: UnixMillis) -> ObjectResult<()> {
         let Some(loaded) = self.load()? else {
             return Ok(());
@@ -686,7 +686,7 @@ where
         if loaded.run.provider != ProviderName::Aws {
             return Ok(());
         }
-        let due: Vec<_> = loaded
+        let mut due: Vec<_> = loaded
             .machines()
             .filter(|machine| !machine.admitted.out_of_stock)
             .filter_map(|machine| {
@@ -703,10 +703,18 @@ where
                 })
             })
             .collect();
+        // gone machines first, so a live one's failing reads never starve their final bills
+        due.sort_by_key(|due| due.gone_at.is_none());
 
+        // at most one EC2 call a pass, since a stalled read holds up the next pass and its
+        // deadlines; a gone machine left over wakes the next pass at once, and a live one is
+        // read on a presence check
         for due in due {
             match (&due.spot.placement, due.gone_at, &due.instance) {
-                (None, None, Some(id)) => self.recover_placement(provider, &due, id).await,
+                (None, None, Some(id)) => {
+                    self.recover_placement(provider, &due, id).await;
+                    return Ok(());
+                }
                 (None, Some(_), _) => {
                     self.host.log(
                         Level::Warn,
@@ -719,9 +727,11 @@ where
                 }
                 (Some(placement), Some(gone_at), _) => {
                     self.finalize_spot(provider, &due, placement, gone_at).await;
+                    return Ok(());
                 }
                 (Some(placement), None, _) if due.spot.lacks_launch_price() => {
                     self.read_launch_price(provider, &due, placement, now).await;
+                    return Ok(());
                 }
                 _ => {}
             }
@@ -741,6 +751,8 @@ where
                         due.hostname
                     ),
                 );
+                let now = self.now();
+                self.update_spot(due.generation, |spot| spot.wait_to_retry(now));
                 return;
             }
         };
@@ -750,12 +762,14 @@ where
                 availability_zone: AvailabilityZone::parse(zone).ok()?,
             })
         });
-        if let Some(placement) = pool {
-            self.update_spot(due.generation, |spot| AwsSpot {
+        let now = self.now();
+        self.update_spot(due.generation, |spot| match pool {
+            Some(placement) => AwsSpot {
                 placement: Some(placement),
                 ..spot.clone()
-            });
-        }
+            },
+            None => spot.wait_to_retry(now),
+        });
     }
 
     async fn finalize_spot(

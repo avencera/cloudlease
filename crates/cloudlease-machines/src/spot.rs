@@ -223,10 +223,10 @@ impl AwsSpot {
         self.placement.is_some() && matches!(self.pricing, SpotPricing::Open { live: None, .. })
     }
 
-    /// Records a launch price read that failed at `now`, waiting [`FINALIZE_RETRY`] before
-    /// the next read without counting toward the history read attempts
+    /// Records a launch price or pool read that failed at `now`, waiting [`FINALIZE_RETRY`]
+    /// before the next read without counting toward the history read attempts
     #[must_use]
-    pub fn launch_price_failed(&self, now: UnixMillis) -> Self {
+    pub fn wait_to_retry(&self, now: UnixMillis) -> Self {
         let pricing = match &self.pricing {
             SpotPricing::Open { live, failures, .. } => SpotPricing::Open {
                 live: *live,
@@ -519,6 +519,10 @@ pub fn run_cost_within(
             Some((admitted, machine.released_at()))
         })
         .filter(|(admitted, _)| !admitted.out_of_stock)
+        // a machine whose life misses the window adds nothing, so its price need not be known
+        .filter(|(admitted, gone_at)| {
+            admitted.created_at <= until && gone_at.is_none_or(|gone_at| gone_at >= since)
+        })
         .try_fold(
             (MicroUsd::ZERO, MicroUsd::ZERO),
             |(accrued, per_hour), (admitted, gone_at)| {
@@ -755,7 +759,7 @@ mod tests {
             availability_zone: AvailabilityZone::parse("us-east-1a").unwrap(),
         });
         assert!(spot.lacks_launch_price());
-        let waiting = spot.launch_price_failed(at(T0));
+        let waiting = spot.wait_to_retry(at(T0));
         assert_eq!(waiting.next_read(at(T0)), Some(at(T0 + 600 * SEC)));
         assert!(matches!(
             waiting.pricing,
