@@ -1,5 +1,5 @@
 // the queue Worker in miniflare against fake Vast.ai, Modal adapter and ntfy endpoints
-import { cloudflareTest } from "@cloudflare/vitest-pool-workers";
+import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({

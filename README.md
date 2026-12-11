@@ -12,7 +12,7 @@ existed, such as leftovers from a crashed create.
 | --- | --- | --- |
 | `cloudlease-core` | Lease, holding, tag, capacity and sweep rules. No I/O, no clock | any |
 | `cloudlease-provider` | The `CloudProvider` trait, the reaper, the owner's save, create and alarm rules over any `OwnerStore`, the sweep over any owners and gate, the DigitalOcean, phoenixNAP, Latitude.sh, AWS, GCP Compute Engine and Vast.ai adapters, and the `IngressPolicy` firewall extension | any, given an HTTP transport |
-| `cloudlease-worker` | workers-rs glue: the owner store and alarm over Durable Object storage, the capacity gate, the sweep's calls to owner and gate objects, and building the DigitalOcean, phoenixNAP, Latitude.sh, AWS, GCP and Vast.ai adapters from bindings | Cloudflare Workers (`worker =0.8.5`) |
+| `cloudlease-worker` | workers-rs glue: the owner store and alarm over Durable Object storage, the capacity gate, the sweep's calls to owner and gate objects, and building the DigitalOcean, phoenixNAP, Latitude.sh, AWS, GCP and Vast.ai adapters from bindings | Cloudflare Workers (`worker =0.9.0`) |
 | `cloudlease-queue` | The leased-work queue: units, leases, progress, artifacts, capability handshakes, worker profiles, managed pools with optional spend caps, the external adapter contract, and the Vast.ai profile-to-`VastInstanceSpec` conversion. Work protocols v2 and v3 match CloudDeck's byte for byte | any, including `wasm32-unknown-unknown` |
 | `cloudlease-client` | Async HTTP client for workers and operators over the work protocols, including managed bootstrap | native |
 | `cloudlease-worker-runtime` | A reusable worker loop: claim, renew, heartbeat, artifacts, observations and log push. See its [README](crates/cloudlease-worker-runtime/README.md) | native |

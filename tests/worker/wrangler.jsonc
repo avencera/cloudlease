@@ -2,7 +2,7 @@
   // test-only Worker for the miniflare suite; it is never deployed
   "name": "cloudlease-test-worker",
   "main": "build/index.js",
-  "compatibility_date": "2026-08-06",
+  "compatibility_date": "2026-08-21",
   "durable_objects": {
     "bindings": [
       { "name": "OWNERS", "class_name": "Owner" },

@@ -403,13 +403,32 @@ export async function reconcileUntil(
   done: (status: PoolStatus) => boolean,
   passes = 12,
 ): Promise<PoolStatus> {
+  const stub = poolStub(poolId);
   for (let pass = 0; pass < passes; pass += 1) {
     const status = await poolStatus(poolId);
     if (done(status)) {
       return status;
     }
-    // miniflare may have run a due alarm itself meanwhile, so a missing alarm is not an error
-    await runDurableObjectAlarm(poolStub(poolId));
+    // miniflare may already be running a due alarm in the background, during which
+    // getAlarm() is null until that pass finishes and schedules its next alarm
+    if (!(await runDurableObjectAlarm(stub))) {
+      const deadline = Date.now() + 1_000;
+      let advanced = false;
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        const current = await poolStatus(poolId);
+        if (done(current)) {
+          return current;
+        }
+        if (await runDurableObjectAlarm(stub)) {
+          advanced = true;
+          break;
+        }
+      }
+      if (!advanced) {
+        break;
+      }
+    }
   }
   const status = await poolStatus(poolId);
   expect(done(status), JSON.stringify(status)).toBe(true);

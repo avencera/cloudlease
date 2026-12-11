@@ -2,7 +2,7 @@
   // the queue Worker: work queues, worker profiles, and managed Vast.ai and Modal worker pools
   "name": "cloudlease-queue",
   "main": "build/index.js",
-  "compatibility_date": "2026-08-07",
+  "compatibility_date": "2026-08-21",
   "durable_objects": {
     "bindings": [
       { "name": "QUEUES", "class_name": "QueueDurableObject" },
