@@ -382,10 +382,15 @@ impl<T: HttpTransport, R: Runtime> Gcp<T, R> {
     }
 
     /// Returns the exact labels an instance gets, refusing any Compute Engine would not
-    /// accept
+    /// accept or that start with Google's reserved `goog-` prefix
     pub fn labels(&self, owner: &OwnerTags) -> ProviderResult<Map<String, Value>> {
         let mut labels = Map::new();
         for (key, value) in self.scheme.render_pairs(owner, GcpKind::Instance) {
+            if key.starts_with(GOOGLE_LABEL_PREFIX) {
+                return Err(ProviderError::validation(format!(
+                    "{key} uses Google's reserved {GOOGLE_LABEL_PREFIX} label prefix"
+                )));
+            }
             if !is_label_key(&key) || !is_label_value(&value) {
                 return Err(ProviderError::validation(format!(
                     "{key}={value} is not a GCP label: keys and values take lowercase letters, digits, dashes and underscores, at most 63 each"

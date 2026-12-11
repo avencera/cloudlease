@@ -1370,6 +1370,36 @@ fn labels_must_fit_gcp_syntax_before_any_call() {
         error.message()
     );
     assert!(harness.log("").is_empty());
+
+    // a `goog` tag prefix collides with Google's reserved `goog-` labels that classify ignores
+    let goog_options = GcpClientOptions::new(key(), GcpProjectId::parse(PROJECT).unwrap(), None)
+        .unwrap()
+        .with_base_url(url::Url::parse(API).unwrap())
+        .unwrap()
+        .with_token_endpoint(TOKEN_ENDPOINT)
+        .unwrap();
+    let goog_client = GcpClient::new(
+        goog_options,
+        FakeTransport {
+            api: Rc::clone(&harness.api),
+            now: Rc::clone(&harness.now),
+        },
+        FakeRuntime {
+            now: Rc::clone(&harness.now),
+        },
+    );
+    let goog_provider = Gcp::new(
+        goog_client,
+        TagScheme::new(TagPrefix::parse("goog").unwrap()),
+    );
+    let error = block_on(goog_provider.create(
+        &owner("job_1", 1, Some(3_600)),
+        &spec(GcpProvisioningModel::Spot),
+    ))
+    .unwrap_err();
+    assert_eq!(error.code, ProviderErrorCode::Validation);
+    assert!(error.message().contains("goog-"), "{}", error.message());
+    assert!(harness.log("").is_empty());
 }
 
 #[test]
