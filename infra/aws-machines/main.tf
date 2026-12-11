@@ -163,11 +163,14 @@ resource "aws_iam_user" "worker" {
 
 data "aws_iam_policy_document" "inventory" {
   statement {
-    sid    = "ReadInstancesAndSpotRequests"
+    sid    = "ReadInstancesSpotRequestsAndPrices"
     effect = "Allow"
     actions = [
       "ec2:DescribeInstances",
       "ec2:DescribeSpotInstanceRequests",
+      # reads the Spot price a machine actually paid, for cost reports only; without it
+      # launches and releases still work and reports show no actual cost
+      "ec2:DescribeSpotPriceHistory",
     ]
     resources = ["*"]
 

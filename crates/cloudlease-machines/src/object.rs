@@ -22,13 +22,17 @@ use std::{
 use cloudlease_core::{
     alarm::{self, Alarm, Backoff, Wake},
     capacity::{AbsenceProof, AcquireRequest, Permit, ReleaseRequest},
-    holding::{Holding, HoldingError},
+    deletes::DeleteTarget,
+    holding::{Holding, HoldingError, HoldingState},
     ids::{Generation, IdError, ResourceId},
     lease::{Lease, LeaseError},
     time::UnixMillis,
 };
 use cloudlease_provider::{
-    aws::{AwsInstanceSpec, IdempotencyKey, InstanceName, RegionalSpec, UserData},
+    aws::{
+        AvailabilityZone, AwsInstanceSpec, IdempotencyKey, InstanceName, InstanceType,
+        RegionalSpec, SpotPool, SpotPriceQuery, UserData,
+    },
     digitalocean::{BootScript, DoSpec, DropletSpec, ResourceName},
     error::{ProviderError, ProviderErrorCode},
     http::Runtime,
@@ -45,18 +49,22 @@ use crate::{
     boot::{LeaseFile, MachineReport, TrustedBoot, check_fits, render_user_data},
     config::{
         AwsClass, DigitalOceanClass, LatitudeClass, MAX_RUN_LIFETIME, MachineClass, MachinesConfig,
-        PhoenixNapClass, ProviderClass,
+        PhoenixNapClass, ProviderClass, aws_overhead_per_hour,
     },
     ids::{AppName, ClassName, RequestId, RunId},
     inspect::{RunSummary, SummaryRequest, run_summary},
     money::MicroUsd,
-    provider::{LatPlacement, LatitudeSpec, MachineKind, MachineSpec, PnapPlacement},
+    provider::{
+        LatPlacement, LatitudeSpec, MachineKind, MachineSpec, PnapPlacement, ProviderName,
+        SpotCalls,
+    },
     run::{
         Admission, Admitted, LeaseEnd, MachineEntry, MachineRecord, RunEnd, RunRecord, admit,
         check_runtime, confirm, end_lease, lease_view, presence_target, presence_wake, run_spend,
         run_view,
     },
     spend::{IndexedRun, RunSpend, SpendWindow, run_spend_within},
+    spot::{AwsSpot, SpotPlacement, SpotPrice, SpotPricing},
     time::Timestamp,
     token::LeaseToken,
     wire::{
@@ -172,7 +180,7 @@ pub trait Host {
     /// The clock, timers and randomness
     type Runtime: Runtime;
     /// The providers of every class
-    type Provider: CloudProvider<Kind = MachineKind, Spec = MachineSpec>;
+    type Provider: CloudProvider<Kind = MachineKind, Spec = MachineSpec> + SpotCalls;
     /// The hourly spend gate
     type Gate: Gate;
 
@@ -393,6 +401,12 @@ impl Loaded {
         if unreturned {
             wakes.push(Wake::At(now.saturating_add(PERMIT_RETRY)));
         }
+        // a gone machine's price history is read until it settles or the reads give up
+        let reads = self
+            .machines()
+            .filter(|machine| machine.holding.is_released() && !machine.admitted.out_of_stock)
+            .filter_map(|machine| machine.admitted.aws_spot.as_ref()?.next_read(now));
+        wakes.extend(reads.map(Wake::At));
 
         wakes
     }
@@ -434,7 +448,7 @@ impl Loaded {
             .find(|machine| machine.record.generation == generation)
     }
 
-    fn lease_view(&self, generation: Generation) -> Result<LeaseView, ApiError> {
+    fn lease_view(&self, generation: Generation, now: UnixMillis) -> Result<LeaseView, ApiError> {
         let machine = self
             .machine(generation)
             .ok_or_else(|| internal(format!("machine {generation} has no lease")))?;
@@ -444,6 +458,7 @@ impl Loaded {
             machine.record,
             machine.admitted,
             machine.holding,
+            now,
         ))
     }
 }
@@ -524,6 +539,280 @@ where
                 ..record.clone()
             })
             .map_err(store)
+    }
+
+    /// Changes the stored admitted part of one machine, writing it only when `change` says it
+    /// changed it
+    ///
+    /// Read and write happen with no await between them, as in [`RunObject::update_run`].
+    fn update_admitted(
+        &self,
+        generation: Generation,
+        change: impl FnOnce(&mut Admitted) -> bool,
+    ) -> ObjectResult<()> {
+        let Some(record) = self.storage.record(generation).map_err(store)? else {
+            return Ok(());
+        };
+        let Some(mut admitted) = record.admitted().cloned() else {
+            return Ok(());
+        };
+        if change(&mut admitted) {
+            self.put_admitted(&record, admitted)?;
+        }
+
+        Ok(())
+    }
+
+    /// Changes one machine's AWS Spot record, if it has one, logging rather than failing
+    /// when storage does
+    ///
+    /// A machine's actual cost is only reported, so no failure to record it may fail a
+    /// create, a release or a cleanup pass.
+    fn update_spot(&self, generation: Generation, change: impl FnOnce(&AwsSpot) -> AwsSpot) {
+        let updated = self.update_admitted(generation, |admitted| {
+            let Some(spot) = &admitted.aws_spot else {
+                return false;
+            };
+            let next = change(spot);
+            let changed = next != **spot;
+            admitted.aws_spot = Some(Box::new(next));
+            changed
+        });
+        if let Err(error) = updated {
+            self.host.log(
+                Level::Error,
+                &format!("recording the Spot price of machine {generation}: {error}"),
+            );
+        }
+    }
+
+    /// Records the pool EC2 launched a machine in
+    fn record_placement(&self, generation: Generation, pool: &SpotPool) {
+        let placement = SpotPlacement {
+            instance_type: pool.instance_type.clone(),
+            availability_zone: pool.availability_zone.clone(),
+        };
+        self.update_spot(generation, |spot| AwsSpot {
+            placement: Some(placement),
+            ..spot.clone()
+        });
+    }
+
+    /// Reads a live machine's pool price, which estimates its cost until it is gone
+    ///
+    /// It runs on the alarm rather than in the create, so a slow price read never holds up
+    /// the create's answer. A refused read stops all reads of the machine's prices; any
+    /// other failure waits [`crate::spot::FINALIZE_RETRY`] before the next.
+    async fn read_launch_price(
+        &self,
+        provider: &H::Provider,
+        due: &SpotDue,
+        placement: &SpotPlacement,
+        now: UnixMillis,
+    ) {
+        let query = SpotPriceQuery {
+            instance_type: placement.instance_type.clone(),
+            availability_zone: placement.availability_zone.clone(),
+            start: now,
+            end: now,
+        };
+        let points = match provider.spot_price_history(&due.spot.region, query).await {
+            Ok(points) => points,
+            Err(error) if error.code == ProviderErrorCode::PermissionDenied => {
+                self.host.log(
+                    Level::Warn,
+                    &format!(
+                        "the actual cost of {} is unknown: reading Spot prices was refused \
+                         ({error}); grant ec2:DescribeSpotPriceHistory",
+                        due.hostname
+                    ),
+                );
+                self.update_spot(due.generation, AwsSpot::abandon);
+                return;
+            }
+            Err(error) => {
+                self.host.log(
+                    Level::Warn,
+                    &format!(
+                        "reading the Spot price of {} will retry: {error}",
+                        due.hostname
+                    ),
+                );
+                self.update_spot(due.generation, |spot| spot.wait_to_retry(now));
+                return;
+            }
+        };
+        let prices: Vec<_> = points.iter().filter_map(SpotPrice::parse).collect();
+        let live = prices
+            .iter()
+            .filter(|price| price.at <= now)
+            .max_by_key(|price| price.at)
+            .or_else(|| prices.iter().min_by_key(|price| price.at))
+            .copied();
+        let Some(live) = live else {
+            self.host.log(
+                Level::Warn,
+                &format!(
+                    "EC2 reported no Spot price for {}; will retry",
+                    due.hostname
+                ),
+            );
+            self.update_spot(due.generation, |spot| spot.wait_to_retry(now));
+            return;
+        };
+        self.update_spot(due.generation, |spot| AwsSpot {
+            pricing: match &spot.pricing {
+                SpotPricing::Open { failures, .. } => SpotPricing::Open {
+                    live: Some(live),
+                    failures: *failures,
+                    retry_at: None,
+                },
+                settled => settled.clone(),
+            },
+            ..spot.clone()
+        });
+    }
+
+    /// Settles what each gone Spot machine of the run cost, reads the price of each live one
+    /// not yet priced, and finds the pool of one whose launch answer was lost while EC2 still
+    /// describes it
+    ///
+    /// Every read is best effort: a failure is logged, retried a bounded number of times,
+    /// and never holds up a delete, a release or a permit. One pass makes at most one read.
+    async fn settle_spot_costs(&self, provider: &H::Provider, now: UnixMillis) -> ObjectResult<()> {
+        let Some(loaded) = self.load()? else {
+            return Ok(());
+        };
+        if loaded.run.provider != ProviderName::Aws {
+            return Ok(());
+        }
+        let mut due: Vec<_> = loaded
+            .machines()
+            .filter(|machine| !machine.admitted.out_of_stock)
+            .filter_map(|machine| {
+                let spot = machine.admitted.aws_spot.as_deref()?;
+                // a failed history read waits out its retry interval
+                let due = spot.next_read(now).is_some_and(|at| at <= now);
+                due.then(|| SpotDue {
+                    generation: machine.record.generation,
+                    hostname: machine.record.hostname.to_string(),
+                    from: machine.admitted.created_at,
+                    gone_at: released_at(machine.holding),
+                    instance: visible_instance(machine.holding),
+                    spot: spot.clone(),
+                })
+            })
+            .collect();
+        // gone machines first, so a live one's failing reads never starve their final bills,
+        // then reads that never failed, then failing ones in turn so none starves the rest
+        due.sort_by_key(|due| (due.gone_at.is_none(), due.spot.retry_at()));
+
+        // at most one EC2 call a pass, since a stalled read holds up the next pass and its
+        // deadlines; a gone machine left over wakes the next pass at once, and a live one is
+        // read on a presence check
+        for due in due {
+            match (&due.spot.placement, due.gone_at, &due.instance) {
+                (None, None, Some(id)) => {
+                    self.recover_placement(provider, &due, id).await;
+                    return Ok(());
+                }
+                (None, Some(_), _) => {
+                    self.host.log(
+                        Level::Warn,
+                        &format!(
+                            "the Spot pool of {} was never learned, so its actual cost is unknown",
+                            due.hostname
+                        ),
+                    );
+                    self.update_spot(due.generation, AwsSpot::abandon);
+                }
+                (Some(placement), Some(gone_at), _) => {
+                    self.finalize_spot(provider, &due, placement, gone_at).await;
+                    return Ok(());
+                }
+                (Some(placement), None, _) if due.spot.lacks_launch_price() => {
+                    self.read_launch_price(provider, &due, placement, now).await;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn recover_placement(&self, provider: &H::Provider, due: &SpotDue, id: &ResourceId) {
+        let instance = match provider.describe_aws_instance(&due.spot.region, id).await {
+            Ok(instance) => instance,
+            Err(error) => {
+                self.host.log(
+                    Level::Warn,
+                    &format!(
+                        "reading the Spot pool of {} will retry: {error}",
+                        due.hostname
+                    ),
+                );
+                let now = self.now();
+                self.update_spot(due.generation, |spot| spot.wait_to_retry(now));
+                return;
+            }
+        };
+        let pool = instance.pool().and_then(|(instance_type, zone)| {
+            Some(SpotPlacement {
+                instance_type: InstanceType::parse(instance_type).ok()?,
+                availability_zone: AvailabilityZone::parse(zone).ok()?,
+            })
+        });
+        let now = self.now();
+        self.update_spot(due.generation, |spot| match pool {
+            Some(placement) => AwsSpot {
+                placement: Some(placement),
+                ..spot.clone()
+            },
+            None => spot.wait_to_retry(now),
+        });
+    }
+
+    async fn finalize_spot(
+        &self,
+        provider: &H::Provider,
+        due: &SpotDue,
+        placement: &SpotPlacement,
+        gone_at: UnixMillis,
+    ) {
+        let query = SpotPriceQuery {
+            instance_type: placement.instance_type.clone(),
+            availability_zone: placement.availability_zone.clone(),
+            start: due.from,
+            end: gone_at.max(due.from),
+        };
+        match provider.spot_price_history(&due.spot.region, query).await {
+            Ok(points) => {
+                let prices = points.iter().filter_map(SpotPrice::parse).collect();
+                self.update_spot(due.generation, |spot| spot.finalize(prices, due.from));
+            }
+            Err(error) if error.code == ProviderErrorCode::PermissionDenied => {
+                self.host.log(
+                    Level::Warn,
+                    &format!(
+                        "the actual cost of {} is unknown: reading Spot price history was \
+                         refused ({error}); grant ec2:DescribeSpotPriceHistory",
+                        due.hostname
+                    ),
+                );
+                self.update_spot(due.generation, AwsSpot::abandon);
+            }
+            Err(error) => {
+                self.host.log(
+                    Level::Warn,
+                    &format!(
+                        "reading the Spot price history of {} will retry: {error}",
+                        due.hostname
+                    ),
+                );
+                self.update_spot(due.generation, |spot| spot.finalize_failed(self.now()));
+            }
+        }
     }
 
     async fn save(&self, holding: &Holding<MachineKind>, now: UnixMillis) -> ObjectResult<()> {
@@ -690,7 +979,7 @@ where
             }
             match record.admission {
                 Admission::Admitted(_) => {
-                    return reply(200, Body::Lease(loaded.lease_view(record.generation)?));
+                    return reply(200, Body::Lease(loaded.lease_view(record.generation, now)?));
                 }
                 Admission::Pending { since } if now < since.saturating_add(PENDING_RESUME) => {
                     return Err(ApiError::new(
@@ -817,7 +1106,7 @@ where
             ));
         };
         if current.admitted().is_some() {
-            return reply(200, Body::Lease(loaded.lease_view(generation)?));
+            return reply(200, Body::Lease(loaded.lease_view(generation, now)?));
         }
 
         let started = confirm(&loaded.run, &loaded.entries(), now).and_then(|()| {
@@ -859,6 +1148,7 @@ where
             permit_returned: false,
             release: None,
             out_of_stock: false,
+            aws_spot: None,
         };
         self.put_admitted(&current, admitted.clone())
             .map_err(internal)?;
@@ -886,7 +1176,7 @@ where
             .load()
             .map_err(internal)?
             .ok_or_else(|| internal("the run vanished"))?;
-        reply(201, Body::Lease(loaded.lease_view(generation)?))
+        reply(201, Body::Lease(loaded.lease_view(generation, now)?))
     }
 
     async fn create_resources(&self, machine: &NewMachine<'_>) -> Result<(), CreateFailure> {
@@ -1050,7 +1340,7 @@ where
 
         self.rearm(now).await.map_err(internal)?;
         let loaded = self.loaded_for(caller, ErrorCode::LeaseNotFound)?;
-        reply(status, Body::Lease(loaded.lease_view(generation)?))
+        reply(status, Body::Lease(loaded.lease_view(generation, now)?))
     }
 
     async fn read_lease(&self, caller: &Caller, generation: Generation, now: UnixMillis) -> Answer {
@@ -1068,7 +1358,7 @@ where
             return Err(lease_ended());
         }
 
-        reply(200, Body::Lease(loaded.lease_view(generation)?))
+        reply(200, Body::Lease(loaded.lease_view(generation, now)?))
     }
 
     async fn renew_lease(
@@ -1180,6 +1470,8 @@ where
         // ended here is cleaned up on the next pass, which its releasing holding asks for now
         let now = self.now().max(now);
         self.end_interrupted(&provider, now).await?;
+        // after every delete and permit, so a slow or refused price read holds up neither
+        self.settle_spot_costs(&provider, now).await?;
         self.rearm(now).await
     }
 
@@ -1324,13 +1616,13 @@ where
                 continue;
             }
 
-            self.put_admitted(
-                &record,
-                Admitted {
-                    permit_returned: true,
-                    ..admitted
-                },
-            )?;
+            // read afresh: an alarm pass may have settled the machine's Spot price while the
+            // gate answered, and the copy taken before the await would undo that
+            self.update_admitted(record.generation, |admitted| {
+                let changed = !admitted.permit_returned;
+                admitted.permit_returned = true;
+                changed
+            })?;
         }
 
         Ok(())
@@ -1730,10 +2022,15 @@ where
         Ok(())
     }
 
-    /// Launches the Spot instance in whichever of the class's pools EC2 picks
+    /// Launches the Spot instance in whichever of the class's pools EC2 picks, recording the
+    /// pool and then, best effort, its price
+    ///
+    /// The region and overhead are saved before the launch, and the pool as soon as the
+    /// launch answers, before the holding is read again, so a lease that ended during the
+    /// launch still knows where its instance ran. A failed price read is only logged.
     async fn aws(&self, class: &AwsClass) -> ObjectResult<()> {
         let user_data = self.user_data(MachineReport::Aws)?;
-        let spec = MachineSpec::Aws(RegionalSpec {
+        let spec = RegionalSpec {
             region: class.region.clone(),
             instance: AwsInstanceSpec {
                 name: InstanceName::parse(self.record.hostname.as_str())?,
@@ -1744,8 +2041,34 @@ where
                 idempotency_key: IdempotencyKey::parse(self.lease.lease_id)?,
                 max_price: Some(class.spot_max_price.clone()),
             },
-        });
-        self.create(&spec).await?;
+        };
+        let object = self.object;
+        let provider = self.provider;
+        let generation = self.record.generation;
+        let spot = AwsSpot::new(
+            class.region.clone(),
+            aws_overhead_per_hour(class.root_volume),
+        );
+        object.update_admitted(generation, |admitted| {
+            admitted.aws_spot = Some(Box::new(spot));
+            true
+        })?;
+
+        let spec = &spec;
+        owner::create_with(
+            &object.owned(),
+            object.host.runtime(),
+            generation,
+            MachineKind::AwsInstance,
+            object.now(),
+            |tags| async move {
+                let launched = provider.launch_aws(&tags, spec).await?;
+                object.record_placement(generation, &launched.pool);
+                launched.id()
+            },
+        )
+        .await?;
+        self.created.set(true);
 
         Ok(())
     }
@@ -1760,5 +2083,38 @@ fn hourly_cap_alert(run: &RunRecord) -> Alert {
             run.run_id, run.name, run.class
         ),
         priority: Priority::High,
+    }
+}
+
+/// A Spot machine whose cost is still to be settled, read before any provider call
+struct SpotDue {
+    generation: Generation,
+    hostname: String,
+    from: UnixMillis,
+    gone_at: Option<UnixMillis>,
+    instance: Option<ResourceId>,
+    spot: AwsSpot,
+}
+
+fn released_at(holding: &Holding<MachineKind>) -> Option<UnixMillis> {
+    match holding.state() {
+        HoldingState::Released { at, .. } => Some(*at),
+        _ => None,
+    }
+}
+
+/// The instance ID a holding still shows: recorded at create, or found by tags and not yet
+/// confirmed gone
+fn visible_instance(holding: &Holding<MachineKind>) -> Option<ResourceId> {
+    match holding.state() {
+        HoldingState::Leased { .. } => holding.created(MachineKind::AwsInstance).cloned(),
+        HoldingState::Releasing { deletes, .. } => deletes.iter().find_map(|target| match target {
+            DeleteTarget::Known {
+                kind: MachineKind::AwsInstance,
+                id,
+            } => Some(id.clone()),
+            _ => None,
+        }),
+        HoldingState::Released { .. } => None,
     }
 }

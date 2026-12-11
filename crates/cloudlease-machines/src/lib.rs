@@ -16,6 +16,7 @@
 //! - [`boot`]: validating the client's boot data and rendering the droplet's user data
 //! - [`run`]: run and machine records, admission, release reasons and the wire views
 //! - [`spend`]: accrued spend across runs, for the operator's spend report
+//! - [`spot`]: what an AWS Spot machine actually cost, beside the ceiling the caps count
 //! - [`inspect`]: the classes and runs reports, scoped to the caller
 //! - [`wire`]: request and response bodies of the HTTP contract and its error codes
 //! - [`time`]: RFC 3339 times on the wire
@@ -31,6 +32,7 @@ pub mod object;
 pub mod provider;
 pub mod run;
 pub mod spend;
+pub mod spot;
 pub mod time;
 pub mod token;
 pub mod wire;

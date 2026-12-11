@@ -8,6 +8,7 @@ use super::ec2::{
     AwsInstanceVolume, AwsSecurityGroup, AwsSecurityGroupIngress, AwsSpotInstanceRequest,
     AwsSpotInstanceRequestState, AwsSpotInstanceRequestType, AwsSpotInterruptionBehavior,
     AwsSubnet, AwsTag, CreateFleetResponse, FleetError, FleetInstances, FleetOverrides,
+    SpotPricePoint, parse_ec2_time,
 };
 use crate::error::{ProviderError, ProviderErrorCode, ProviderResult};
 
@@ -189,6 +190,24 @@ pub(crate) fn parse_spot_instance_requests(
     }
 
     Ok(requests)
+}
+
+/// Decodes one `DescribeSpotPriceHistory` page
+///
+/// EC2 ends the last page with an empty `nextToken` element, which is no token.
+pub(crate) fn parse_spot_price_page(body: &[u8]) -> ProviderResult<Ec2Page<SpotPricePoint>> {
+    let response: DescribeSpotPriceHistoryResponse = parse_response(body)?;
+    let items = response
+        .prices
+        .items
+        .into_iter()
+        .map(TryInto::try_into)
+        .collect::<ProviderResult<_>>()?;
+
+    Ok(Ec2Page {
+        items,
+        next_token: non_empty(response.next_token),
+    })
 }
 
 fn parse_response<T: DeserializeOwned>(body: &[u8]) -> ProviderResult<T> {
@@ -487,6 +506,56 @@ impl From<LaunchTemplateAndOverridesXml> for FleetOverrides {
 }
 
 #[derive(Deserialize)]
+struct DescribeSpotPriceHistoryResponse {
+    #[serde(rename = "spotPriceHistorySet", default)]
+    prices: ItemSet<SpotPriceResponse>,
+    #[serde(rename = "nextToken")]
+    next_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SpotPriceResponse {
+    #[serde(rename = "instanceType")]
+    instance_type: Option<String>,
+    #[serde(rename = "spotPrice")]
+    spot_price: Option<String>,
+    timestamp: Option<String>,
+    #[serde(rename = "availabilityZone")]
+    availability_zone: Option<String>,
+}
+
+impl TryFrom<SpotPriceResponse> for SpotPricePoint {
+    type Error = ProviderError;
+
+    fn try_from(value: SpotPriceResponse) -> Result<Self, Self::Error> {
+        let timestamp = required(value.timestamp, "timestamp")?;
+        let spot_price = required(value.spot_price, "spotPrice")?;
+        let decimal = spot_price.split_once('.').map_or(
+            !spot_price.is_empty() && spot_price.bytes().all(|byte| byte.is_ascii_digit()),
+            |(whole, fraction)| {
+                !whole.is_empty()
+                    && !fraction.is_empty()
+                    && whole.bytes().all(|byte| byte.is_ascii_digit())
+                    && fraction.bytes().all(|byte| byte.is_ascii_digit())
+            },
+        );
+        if !decimal {
+            return Err(invalid_response(
+                "AWS Spot price is not a decimal dollar amount",
+            ));
+        }
+
+        Ok(Self {
+            timestamp: parse_ec2_time(&timestamp)
+                .ok_or_else(|| invalid_response("AWS Spot price timestamp is invalid"))?,
+            spot_price,
+            instance_type: required(value.instance_type, "instanceType")?,
+            availability_zone: required(value.availability_zone, "availabilityZone")?,
+        })
+    }
+}
+
+#[derive(Deserialize)]
 struct DescribeSpotInstanceRequestsResponse {
     #[serde(rename = "spotInstanceRequestSet", default)]
     requests: ItemSet<SpotInstanceRequestResponse>,
@@ -574,7 +643,13 @@ impl TryFrom<InstanceResponse> for AwsInstance {
             .collect::<ProviderResult<_>>()?;
         let spot_instance_request_id = non_empty(value.spot_instance_request_id);
         if state.is_retiring() {
-            let instance = Self::retiring(id, state, tags)?;
+            let mut instance = Self::retiring(id, state, tags)?;
+            let zone = value
+                .placement
+                .and_then(|placement| non_empty(placement.availability_zone));
+            if let (Some(instance_type), Some(zone)) = (non_empty(value.instance_type), zone) {
+                instance = instance.with_retired_pool(instance_type, zone);
+            }
             return Ok(with_request_id(instance, spot_instance_request_id));
         }
 
@@ -727,7 +802,7 @@ mod tests {
     use super::{
         AwsInstanceState, AwsSpotInstanceRequestState, AwsSpotInstanceRequestType,
         AwsSpotInterruptionBehavior, parse_create_fleet, parse_image, parse_instance_page,
-        parse_security_group_page, parse_spot_instance_requests,
+        parse_security_group_page, parse_spot_instance_requests, parse_spot_price_page,
     };
 
     #[test]
@@ -891,6 +966,22 @@ mod tests {
 
         assert_eq!(instance.state(), AwsInstanceState::Terminated);
         assert!(instance.details().is_none());
+        assert_eq!(instance.pool(), None);
+
+        // EC2 keeps the type and zone of a terminated instance, which price it
+        let body = br#"
+            <DescribeInstancesResponse>
+                <reservationSet><item><instancesSet><item>
+                    <instanceId>i-01234567</instanceId>
+                    <instanceState><name>terminated</name></instanceState>
+                    <instanceType>c7a.8xlarge</instanceType>
+                    <placement><availabilityZone>us-east-1f</availabilityZone></placement>
+                </item></instancesSet></item></reservationSet>
+            </DescribeInstancesResponse>
+        "#;
+        let instance = parse_instance_page(body).unwrap().items.remove(0);
+        assert!(instance.details().is_none());
+        assert_eq!(instance.pool(), Some(("c7a.8xlarge", "us-east-1f")));
     }
 
     #[test]
@@ -971,5 +1062,85 @@ mod tests {
 
         assert_eq!(instance.state(), AwsInstanceState::ShuttingDown);
         assert!(instance.details().is_none());
+    }
+
+    #[test]
+    fn reads_spot_prices_as_ec2_writes_them_and_an_empty_next_token_as_none() {
+        // the shape EC2 answered on 2026-12-10, newest change first
+        let body = br#"<?xml version="1.0" encoding="UTF-8"?>
+            <DescribeSpotPriceHistoryResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/">
+                <requestId>59dbff89-35bd-4eac-99ed-be587EXAMPLE</requestId>
+                <spotPriceHistorySet>
+                    <item>
+                        <instanceType>c7a.8xlarge</instanceType>
+                        <productDescription>Linux/UNIX</productDescription>
+                        <spotPrice>1.269600</spotPrice>
+                        <timestamp>2026-12-11T05:00:00.000Z</timestamp>
+                        <availabilityZone>us-east-1f</availabilityZone>
+                    </item>
+                    <item>
+                        <instanceType>c7a.8xlarge</instanceType>
+                        <productDescription>Linux/UNIX</productDescription>
+                        <spotPrice>1.104300</spotPrice>
+                        <timestamp>2026-12-11T01:30:00.000Z</timestamp>
+                        <availabilityZone>us-east-1f</availabilityZone>
+                    </item>
+                </spotPriceHistorySet>
+                <nextToken></nextToken>
+            </DescribeSpotPriceHistoryResponse>"#;
+
+        let page = parse_spot_price_page(body).unwrap();
+        assert_eq!(page.next_token, None);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].spot_price, "1.269600");
+        assert_eq!(page.items[0].instance_type, "c7a.8xlarge");
+        assert_eq!(page.items[0].availability_zone, "us-east-1f");
+        // 2026-12-11T05:00:00Z
+        assert_eq!(page.items[0].timestamp.as_millis(), 1_796_965_200_000);
+        assert_eq!(page.items[1].timestamp.as_millis(), 1_796_952_600_000);
+
+        let whitespace = br#"<DescribeSpotPriceHistoryResponse>
+                <spotPriceHistorySet/>
+                <nextToken>   </nextToken>
+            </DescribeSpotPriceHistoryResponse>"#;
+        let page = parse_spot_price_page(whitespace).unwrap();
+        assert!(page.items.is_empty());
+        assert_eq!(page.next_token, None);
+
+        let more = br#"<DescribeSpotPriceHistoryResponse>
+                <spotPriceHistorySet/>
+                <nextToken>page-2</nextToken>
+            </DescribeSpotPriceHistoryResponse>"#;
+        assert_eq!(
+            parse_spot_price_page(more).unwrap().next_token.as_deref(),
+            Some("page-2")
+        );
+    }
+
+    #[test]
+    fn refuses_a_spot_price_that_is_not_a_dollar_amount_or_has_no_time() {
+        let price = |price: &str, timestamp: &str| {
+            let body = format!(
+                "<DescribeSpotPriceHistoryResponse><spotPriceHistorySet><item>\
+                 <instanceType>m7i.large</instanceType><spotPrice>{price}</spotPrice>\
+                 <timestamp>{timestamp}</timestamp>\
+                 <availabilityZone>us-east-1a</availabilityZone>\
+                 </item></spotPriceHistorySet></DescribeSpotPriceHistoryResponse>"
+            );
+            parse_spot_price_page(body.as_bytes()).map(|page| page.items[0].spot_price.clone())
+        };
+
+        assert_eq!(
+            price("0.0421", "2026-12-11T05:00:00.000Z").unwrap(),
+            "0.0421"
+        );
+        assert_eq!(price("2", "2026-12-11T05:00:00Z").unwrap(), "2");
+        for invalid in ["-1", "1e3", "", "1.", ".5", "$1"] {
+            assert!(
+                price(invalid, "2026-12-11T05:00:00.000Z").is_err(),
+                "{invalid}"
+            );
+        }
+        assert!(price("0.04", "yesterday").is_err());
     }
 }

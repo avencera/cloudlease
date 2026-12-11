@@ -187,11 +187,14 @@ fn a_replay_restores_a_shortened_run() {
         drain: Duration::ZERO,
         ..Config::default()
     };
-    let failure = run(3, &config).expect_err("a run with no drain leaves work behind");
+    // most seeds leave work behind; which ones depends on every random draw the run makes
+    let (seed, failure) = (0..16)
+        .find_map(|seed| run(seed, &config).err().map(|failure| (seed, failure)))
+        .expect("a run with no drain leaves work behind");
     assert!(
-        failure.replay.starts_with(
-            "DST_ACTIVE_MS=1800250 DST_DRAIN_MS=0 DST_FAULTS= DST_SABOTAGE= DST_SEED=3 "
-        ),
+        failure.replay.starts_with(&format!(
+            "DST_ACTIVE_MS=1800250 DST_DRAIN_MS=0 DST_FAULTS= DST_SABOTAGE= DST_SEED={seed} "
+        )),
         "{failure}"
     );
 
@@ -205,7 +208,7 @@ fn a_replay_restores_a_shortened_run() {
         })
         .expect("valid settings");
     assert_eq!(replayed, config);
-    let again = run(3, &replayed).expect_err("the replay fails the same way");
+    let again = run(seed, &replayed).expect_err("the replay fails the same way");
     assert_eq!(
         (again.message, again.trace),
         (failure.message, failure.trace)
@@ -310,8 +313,14 @@ fn the_sweep_removes_twins_of_a_create_delivered_twice() {
         ..Config::default()
     };
 
+    // every fixed seed, then more until each adapter made a twin, so a change to how many
+    // calls a run makes cannot quietly leave one adapter unexercised
     let mut twins = PerProvider::default();
-    for seed in 0..FIXED_SEEDS {
+    for seed in 0..FIXED_SEEDS * 4 {
+        let every_one = twins.digitalocean > 0 && twins.phoenixnap > 0 && twins.latitude > 0;
+        if seed >= FIXED_SEEDS && every_one {
+            break;
+        }
         let made = check(seed, &config).stats.twin_creates;
         twins.digitalocean += made.digitalocean;
         twins.phoenixnap += made.phoenixnap;

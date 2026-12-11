@@ -45,9 +45,13 @@ instance, and an AWS FIS interruption of it ran end to end.
 
 ## What the policies allow
 
-- **inventory:** `DescribeInstances` and `DescribeSpotInstanceRequests` in the region. The
-  sweep lists by the `clm-managed` tag key; describes cannot be scoped by tag. Cleanup reads
-  an instance's Spot request before it terminates the instance.
+- **inventory:** `DescribeInstances`, `DescribeSpotInstanceRequests` and
+  `DescribeSpotPriceHistory` in the region. The sweep lists by the `clm-managed` tag key;
+  describes cannot be scoped by tag. Cleanup reads an instance's Spot request before it
+  terminates the instance. The run object reads a machine's pool price at launch and the
+  pool's price history once the machine is gone, to report what it actually cost beside the
+  price cap the spend caps hold it to. Without this action launches, releases and permits
+  work as before, the Worker logs a warning naming it, and the reports show no actual cost.
 - **fleet:** `CreateFleet`, which the Worker launches with
   - from this configuration's launch template, pinned AMIs and subnets, in the region
   - with the exact managed tag keys, `clm-managed=true` and `clm-kind=instance` on the

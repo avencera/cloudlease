@@ -23,11 +23,11 @@ use cloudlease_provider::{
         AwsInstanceDetails, AwsInstanceSpec, AwsInstanceState, AwsInstanceType, AwsKind, AwsRegion,
         AwsRegions, AwsSecurityGroup, AwsSecurityGroupIngress, AwsSpotInstanceRequest,
         AwsSpotInstanceRequestState, AwsSpotInstanceRequestType, AwsSpotInterruptionBehavior,
-        AwsSubnet, AwsTag, CreateFleetRequest, CreateFleetResponse, Ec2, FleetError,
-        FleetInstances, FleetOverrides, Gp3RootVolume, IdempotencyKey, InstanceFilter,
+        AwsSpotProvider, AwsSubnet, AwsTag, CreateFleetRequest, CreateFleetResponse, Ec2,
+        FleetError, FleetInstances, FleetOverrides, Gp3RootVolume, IdempotencyKey, InstanceFilter,
         InstanceName, InstanceType, LaunchImage, LaunchPools, LaunchTemplate, LaunchTemplateId,
         MAX_LAUNCH_POOLS, RegionalSpec, SecurityGroupId, SharedSecurityGroup, SpotMaxPrice,
-        SpotPool, SubnetId, TcpIngress, UserData,
+        SpotPool, SpotPricePoint, SpotPriceQuery, SubnetId, TcpIngress, UserData,
     },
     error::{ProviderError, ProviderErrorCode, ProviderResult},
     firewall::{IngressPolicy, SourceCidr},
@@ -77,6 +77,11 @@ struct State {
     group: Option<AwsSecurityGroup>,
     // a rule another writer adds just before the next authorize lands
     racing_rule: Option<AwsSecurityGroupIngress>,
+    // every pool's Spot price changes, in any order, as `DescribeSpotPriceHistory` reads them
+    spot_prices: Vec<SpotPricePoint>,
+    // a failure of every price history read, as a policy without the permission sends
+    price_failure: Option<ProviderError>,
+    price_queries: Vec<SpotPriceQuery>,
     calls: Vec<Call>,
     next_id: u32,
 }
@@ -417,6 +422,43 @@ impl Ec2 for FakeEc2 {
         .unwrap();
         fake.instances.insert(instance_id, terminated);
         ready(Ok(()))
+    }
+
+    // EC2 answers the change in effect at the start and every change up to the end
+    fn describe_spot_price_history(
+        &self,
+        query: SpotPriceQuery,
+    ) -> LocalFuture<'_, ProviderResult<Vec<SpotPricePoint>>> {
+        let mut fake = self.0.borrow_mut();
+        fake.price_queries.push(query.clone());
+        if let Some(error) = fake.price_failure.clone() {
+            return ready(Err(error));
+        }
+        let mut pool: Vec<_> = fake
+            .spot_prices
+            .iter()
+            .filter(|point| {
+                point.instance_type == query.instance_type.as_str()
+                    && point.availability_zone == query.availability_zone.as_str()
+                    && point.timestamp <= query.end
+            })
+            .cloned()
+            .collect();
+        pool.sort_by_key(|point| point.timestamp);
+        let in_effect = pool
+            .iter()
+            .rposition(|point| point.timestamp <= query.start)
+            .unwrap_or(0);
+        ready(Ok(pool.split_off(in_effect)))
+    }
+}
+
+fn price(instance_type: &str, zone: &str, at: u64, spot_price: &str) -> SpotPricePoint {
+    SpotPricePoint {
+        timestamp: UnixMillis::new(at).unwrap(),
+        spot_price: spot_price.to_owned(),
+        instance_type: instance_type.to_owned(),
+        availability_zone: zone.to_owned(),
     }
 }
 
@@ -1422,4 +1464,85 @@ fn a_launch_offers_one_ami_per_architecture() {
         .collect();
     assert!(LaunchPools::new(too_many[..MAX_LAUNCH_POOLS].to_vec()).is_ok());
     assert!(LaunchPools::new(too_many).is_err());
+}
+
+#[test]
+fn a_region_set_launches_with_the_chosen_pool_and_reads_that_regions_prices() {
+    let east = Aws::new(FakeEc2::default(), scheme());
+    let west = Aws::new(FakeEc2::default(), scheme());
+    east.ec2().0.borrow_mut().no_capacity = vec!["c7a.2xlarge@us-east-1a".to_owned()];
+    east.ec2().0.borrow_mut().spot_prices = vec![
+        price("c7a.2xlarge", "us-east-1b", 7_200_000, "0.150000"),
+        price("c7a.2xlarge", "us-east-1b", 1_000, "0.120000"),
+        price("c7a.2xlarge", "us-east-1a", 1_000, "0.990000"),
+        price("c7a.2xlarge", "us-east-1b", 3_600_000, "0.131000"),
+    ];
+    let east_region = AwsRegion::parse("us-east-1").unwrap();
+    let west_region = AwsRegion::parse("us-west-2").unwrap();
+    let regions =
+        AwsRegions::new([(east_region.clone(), &east), (west_region.clone(), &west)]).unwrap();
+
+    // the launch names the pool EC2 chose, with no read after it
+    let launched = block_on(regions.launch(
+        &owner("prj_1", 1),
+        &RegionalSpec {
+            region: east_region.clone(),
+            instance: spec(&["c7a.2xlarge"]),
+        },
+    ))
+    .unwrap();
+    assert_eq!(launched.pool, pool("c7a.2xlarge", "us-east-1b"));
+    assert_eq!(launched.id().unwrap().as_str(), launched.instance.id());
+    assert_eq!(east.ec2().calls().len(), 1);
+    let described =
+        block_on(regions.describe_instance(&east_region, &launched.id().unwrap())).unwrap();
+    assert_eq!(described.id(), launched.instance.id());
+
+    // the history starts with the change in effect at the start, in the pool's own region
+    let query = SpotPriceQuery {
+        instance_type: launched.pool.instance_type.clone(),
+        availability_zone: launched.pool.availability_zone.clone(),
+        start: UnixMillis::new(1_800_000).unwrap(),
+        end: UnixMillis::new(9_000_000).unwrap(),
+    };
+    let history =
+        block_on(regions.describe_spot_price_history(&east_region, query.clone())).unwrap();
+    let prices: Vec<_> = history
+        .iter()
+        .map(|point| (point.timestamp.as_millis(), point.spot_price.as_str()))
+        .collect();
+    assert_eq!(
+        prices,
+        [
+            (1_000, "0.120000"),
+            (3_600_000, "0.131000"),
+            (7_200_000, "0.150000")
+        ]
+    );
+    assert!(
+        block_on(regions.describe_spot_price_history(&west_region, query.clone()))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(west.ec2().0.borrow().price_queries.len(), 1);
+
+    // a policy without the permission answers its own error, and an unknown region refuses
+    east.ec2().0.borrow_mut().price_failure = Some(ProviderError::new(
+        ProviderErrorCode::PermissionDenied,
+        false,
+        "UnauthorizedOperation",
+    ));
+    assert_eq!(
+        block_on(regions.describe_spot_price_history(&east_region, query.clone()))
+            .unwrap_err()
+            .code,
+        ProviderErrorCode::PermissionDenied
+    );
+    let elsewhere = AwsRegion::parse("eu-west-1").unwrap();
+    assert_eq!(
+        block_on(regions.describe_spot_price_history(&elsewhere, query))
+            .unwrap_err()
+            .code,
+        ProviderErrorCode::Validation
+    );
 }

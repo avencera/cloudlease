@@ -255,6 +255,8 @@ pub fn run(seed: u64, config: &Config) -> Result<Summary, Failure> {
     world.storage_faults = true;
     world.alarm_faults = true;
     world.http_faults = true;
+    // by seed rather than by draw, so every other choice of the seed stays as it was
+    world.spot_prices_refused = seed % 4 == 3;
     let slots = world.rng.range(1, 3);
     let machines_config: Rc<MachinesConfig> = Rc::new(app_config(cap));
     let sim = Rc::new(RefCell::new(world));

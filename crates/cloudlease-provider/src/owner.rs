@@ -11,7 +11,7 @@ use cloudlease_core::{
     alarm::{Backoff, Wake},
     holding::{Holding, HoldingError},
     ids::{Generation, ResourceId},
-    tags::ResourceKind,
+    tags::{OwnerTags, ResourceKind},
     time::UnixMillis,
 };
 use thiserror::Error;
@@ -135,7 +135,38 @@ where
     P: CloudProvider<Kind = K>,
     R: Runtime,
 {
-    let kind = spec.kind();
+    create_with(
+        store,
+        runtime,
+        generation,
+        spec.kind(),
+        now,
+        |tags| async move { provider.create(&tags, spec).await },
+    )
+    .await
+}
+
+/// Creates one resource of `kind` with a create call of the caller's own, keeping every
+/// step of [`create`] around it
+///
+/// The call gets the lease's owner tags, and may do more than create, such as record what
+/// the provider answered beyond the ID, before the holding is read again. It returns the
+/// ID, which is recorded only if the lease is still live, exactly as [`create`] does.
+pub async fn create_with<K, S, R, F, Fut>(
+    store: &S,
+    runtime: &R,
+    generation: Generation,
+    kind: K,
+    now: UnixMillis,
+    create: F,
+) -> OwnerResult<(ResourceId, Holding<K>), S::Error>
+where
+    K: ResourceKind,
+    S: OwnerStore<K>,
+    R: Runtime,
+    F: FnOnce(OwnerTags) -> Fut,
+    Fut: Future<Output = Result<ResourceId, ProviderError>>,
+{
     let holding = load(store, generation)?;
     let tags = holding.owner_tags()?;
     let requested = holding.request(kind, now)?;
@@ -143,7 +174,7 @@ where
         .await
         .map_err(OwnerError::Store)?;
 
-    let id = provider.create(&tags, spec).await?;
+    let id = create(tags).await?;
 
     // a create can take seconds, so `now` from before it is too early to check the lease
     let after = clock(runtime, now);

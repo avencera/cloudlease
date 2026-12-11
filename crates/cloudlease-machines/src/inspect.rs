@@ -758,6 +758,8 @@ mod tests {
                 ended_at: None,
                 accrued_usd: Dollars(MicroUsd::new(10_000)),
                 per_hour_usd: Dollars(MicroUsd::new(500_000)),
+                actual_accrued_usd: None,
+                actual_per_hour_usd: None,
             },
             deadline_at: Timestamp(run.deadline_at),
             max_machines: 4,

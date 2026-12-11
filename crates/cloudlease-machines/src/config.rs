@@ -1227,7 +1227,8 @@ const SHORTEST_MONTH_HOURS: u64 = 672;
 /// What an AWS machine costs per hour besides its instance, at us-east-1 list prices on
 /// 2026-12-01, rounded up: its gp3 root at $0.08 per GiB-month, $0.005 per IOPS-month above
 /// 3,000 and $0.04 per MiB/s-month above 125, and its public IPv4 address at $0.005 an hour
-fn aws_overhead_per_hour(root: Gp3RootVolume) -> MicroUsd {
+#[must_use]
+pub fn aws_overhead_per_hour(root: Gp3RootVolume) -> MicroUsd {
     const GIB_MONTH: u64 = 80_000;
     const IOPS_MONTH: u64 = 5_000;
     const MIBPS_MONTH: u64 = 40_000;

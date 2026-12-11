@@ -486,23 +486,81 @@ spend. The answer:
   "complete": true,
   "providers": [
     {"provider": "aws", "accrued_usd": "6.420000", "per_hour_usd": "3.210000",
+     "actual_accrued_usd": "2.871400", "actual_per_hour_usd": "1.402000",
      "runs": 3, "unanswered": 0, "complete": true}
   ],
   "runs": [
     {"run_id": "run_…", "app": "homebased", "name": "blob-beam", "class": "aws-96c-nvme",
      "provider": "aws", "state": "open", "created_at": "…", "ended_at": null,
-     "accrued_usd": "6.420000", "per_hour_usd": "3.210000"}
+     "accrued_usd": "6.420000", "per_hour_usd": "3.210000",
+     "actual_accrued_usd": "2.871400", "actual_per_hour_usd": "1.402000"}
   ],
   "unanswered": []
 }
 ```
 
 Amounts are exact dollar strings with six decimals. `per_hour_usd` is the class price of
-each machine not yet confirmed gone. `ended_at` is when a released run's last machine was
+each machine admitted by the window's end and not yet confirmed gone. `actual_accrued_usd` and `actual_per_hour_usd`, for AWS
+only, are what EC2 bills over the same window (see [Actual AWS cost](#actual-aws-cost)), and
+are absent whenever any machine counted lacks a known price. `ended_at` is when a released run's last machine was
 confirmed gone, or its end when that is later. A run that fails or does not answer in time
 is listed in `unanswered` with the error, its provider's `complete` and the report's are
 `false`, and nothing of it is in the totals. A report marks the runs it found released in
 the index, so later windows that start after their end skip them.
+
+## Actual AWS cost
+
+Every cap counts an AWS machine at its class's `price_per_hour_usd`, a ceiling the Spot max
+price guarantees. Beside that ceiling the Worker reports what EC2 actually bills for each
+Spot machine, for reports only: no cap, permit or admission ever reads it.
+
+The run object records the pool (instance type and zone) EC2 launched each machine in, reads
+that pool's Spot price on its next alarm pass (within about two minutes; the create never
+waits on it), and once the machine is confirmed gone reads the pool's price history over
+its whole life with `ec2:DescribeSpotPriceHistory` (Linux/UNIX).
+The bill follows AWS's Linux Spot billing: every started second with a 60 second minimum,
+each instance hour at the Spot price in effect when that hour started (EC2's price change at
+or before it, or its earliest change when none precedes it), summed and rounded up to the
+micro-dollar once, plus the class's root volume and public IPv4 address for the whole life
+by the started second. A machine EC2 interrupts in its first hour bills only that overhead,
+and one refused for stock bills nothing. Burstable surplus credits and data sent to the
+internet are not counted.
+
+The figure is close to EC2's bill rather than equal to it. A machine counts from its
+admission, before EC2 starts it, until cleanup confirms it gone, after EC2 stops billing it,
+so it runs over by the boot and cleanup time, seconds to minutes; the first instance hour
+is priced from the admission time. The overhead uses the class's conservative rate (a 28
+day month at us-east-1 prices), a little above what a longer month bills.
+
+A lease of an AWS run carries `spot` once its pool is known:
+
+```json
+"spot": {"instance_type": "c7g.4xlarge", "availability_zone": "us-east-1a",
+         "spot_price_per_hour_usd": "0.015000", "overhead_per_hour_usd": "0.007381",
+         "actual_cost_usd": "0.011190", "finalized": false}
+```
+
+`spot_price_per_hour_usd` is the price read after launch while the machine lives (it is not
+refreshed, so a pool price that moved since shows only once the machine is gone), then the
+price in effect when it was gone, and is absent when no price was read. `actual_cost_usd`
+and a report's `actual_per_hour_usd` are estimates at that launch price until the price
+history is read; then `finalized` turns `true`, and the prices are settled within the
+limits above.
+A run adds `accrued_usd`, its ceiling spend so far, and for AWS `actual_cost_usd` and
+`actual_cost_final` (whether every machine's prices are settled). The spend report's runs and
+providers, and the runs listing, add `actual_accrued_usd` and `actual_per_hour_usd` for AWS
+over the same window as `accrued_usd`.
+
+A failed read never holds up a launch, a release or a permit, and an alarm pass makes at
+most one price read: a single attempt that gives up after 20 seconds, across all its pages.
+Gone machines are read first, then machines never read, then failing ones in turn, oldest
+retry first. A failing launch price read retries 10 minutes later; a failing history read
+is tried at most six times, 10 minutes apart, then the launch price stays the estimate.
+A refused read (`UnauthorizedOperation`) stops every read of that machine: the Worker logs a
+warning naming `ec2:DescribeSpotPriceHistory`. A machine whose price was never read has no
+actual cost, and neither then does its run or provider: an actual figure is never a partial
+sum. A report window needs prices only for the machines that lived in it.
+Other providers, and AWS machines launched before this tracking, have none either.
 
 ## Inspection
 
@@ -565,7 +623,8 @@ six at a time, each for at most 5 seconds and all within 20 seconds:
   "runs": [
     {"run_id": "run_…", "app": "homebased", "name": "blob-beam", "class": "aws-96c-nvme",
      "provider": "aws", "state": "open", "created_at": "…", "ended_at": null,
-     "accrued_usd": "6.420000", "per_hour_usd": "3.210000", "deadline_at": "…",
+     "accrued_usd": "6.420000", "per_hour_usd": "3.210000", "actual_accrued_usd": "2.871400",
+     "actual_per_hour_usd": "1.402000", "deadline_at": "…",
      "max_machines": 4, "live_machines": 2, "spend_cap_usd": "25.000000"}
   ],
   "unanswered": []

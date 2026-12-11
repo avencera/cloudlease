@@ -14,7 +14,11 @@ use cloudlease_core::{
     time::UnixMillis,
 };
 
-use cloudlease_machines::{object::PENDING_EXPIRY, run::Admission};
+use cloudlease_machines::{
+    object::PENDING_EXPIRY,
+    run::Admission,
+    spot::{AwsSpot, SpotBill, SpotPricing},
+};
 
 use crate::world::{Health, World, elapsed, mins, ms};
 
@@ -265,8 +269,15 @@ fn alarms(world: &World) -> Result<(), String> {
                 Admission::Pending { .. } => true,
                 Admission::Admitted(admitted) => {
                     let holding = state.memory.holdings.get(generation);
-                    !admitted.permit_returned
-                        && (admitted.out_of_stock || holding.is_none_or(|h| h.is_released()))
+                    let gone = holding.is_none_or(|h| h.is_released());
+                    // a gone Spot machine's price history read retries on the alarm
+                    let unpriced = gone
+                        && !admitted.out_of_stock
+                        && admitted
+                            .aws_spot
+                            .as_deref()
+                            .is_some_and(AwsSpot::awaits_finalizing);
+                    unpriced || (!admitted.permit_returned && (admitted.out_of_stock || gone))
                 }
             };
             if waiting {
@@ -345,6 +356,7 @@ pub(crate) fn drained<'a>(
                 ));
             }
         }
+        actual_within_ceiling(owner, &state.memory)?;
     }
     let held: Vec<String> = world
         .gate
@@ -376,4 +388,41 @@ fn span(now: u64, since: UnixMillis) -> String {
 
 fn alarm_text(alarm: Option<u64>) -> String {
     alarm.map_or_else(|| "unset".to_owned(), elapsed)
+}
+
+/// Checks that no exactly priced Spot machine cost more than the ceiling its run's caps
+/// counted for it, give or take the two roundings up the actual cost makes
+fn actual_within_ceiling(owner: &OwnerId, tables: &crate::store::Tables) -> Result<(), String> {
+    let Some(run) = &tables.run else {
+        return Ok(());
+    };
+    for (generation, record) in &tables.records {
+        let Some(admitted) = record.admitted() else {
+            continue;
+        };
+        let gone_at = match tables.holdings.get(generation).map(|h| h.state()) {
+            Some(HoldingState::Released { at, .. }) => *at,
+            _ => continue,
+        };
+        let finalized = admitted
+            .aws_spot
+            .as_ref()
+            .is_some_and(|spot| matches!(spot.pricing, SpotPricing::Finalized { .. }));
+        let Some(bill) = SpotBill::of(admitted, Some(gone_at)).filter(|_| finalized) else {
+            continue;
+        };
+        let actual = bill.cost(gone_at).map_or(0, |cost| cost.amount().micros());
+        let ceiling = run
+            .billing
+            .billed(run.price_per_hour, admitted.created_at, gone_at)
+            .micros();
+        if actual > ceiling + 2 {
+            return Err(format!(
+                "{owner}/{generation} actually cost {actual} micro-dollars, over its ceiling \
+                 of {ceiling}"
+            ));
+        }
+    }
+
+    Ok(())
 }
