@@ -80,6 +80,10 @@ export function machinesConfig(include: string[], extraBindings: Record<string, 
               homebased: sha256("client-homebased"),
               other: sha256("client-other"),
             }),
+            // clear wrangler.jsonc's live GCP pins so bare/nodo suites see GCP unconfigured
+            // unless extraBindings supplies GCP_BINDINGS
+            GCP_PROJECT: "",
+            GCP_SERVICE_ACCOUNT_EMAIL: "",
             ...extraBindings,
             // an AWS Spot instance, billed per second; one fleet offers the two types of the
             // committed catalog that meet these requirements, Graviton c7g.4xlarge and x86

@@ -11,7 +11,9 @@ locals {
   network_path = "global/networks/${google_compute_network.machines.name}"
 }
 
-data "google_client_openid_userinfo" "caller" {}
+data "google_client_openid_userinfo" "caller" {
+  provider = google.caller_identity
+}
 
 data "google_client_config" "current" {}
 
