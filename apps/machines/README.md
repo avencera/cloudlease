@@ -252,43 +252,42 @@ limit for an instant fleet and 300 for the other fleet types, so the Worker keep
 
 The committed config in `wrangler.jsonc` keeps its AWS classes in four class vars (see
 Configuration). `MACHINES_CLASSES_AWS` holds `aws-4c` through `aws-192c` (4, 8, 16, 32, 48,
-64 and 96 vCPUs, and 128 to 192), x86_64 or Graviton, with at least 2 GiB per vCPU, SSD
-instance store or none, and a 50 GiB gp3 root. `MACHINES_CLASSES_AWS_NVME` holds
+64 and 96 vCPUs, and 128 to 192), x86_64 or Graviton, with at least 2 GiB per vCPU, and SSD
+instance store or none. `MACHINES_CLASSES_AWS_NVME` holds
 `aws-8c-nvme` through `aws-192c-nvme` with at least 400, 800, 1,600, 2,400, 3,500 and 5,000
-GB of local NVMe SSD (the 64 vCPU class takes 48 to 64 vCPUs), and a 40 GiB root.
+GB of local NVMe SSD (the 64 vCPU class takes 48 to 64 vCPUs). Every committed build AWS
+class has a 200 GiB gp3 root at its baseline, room for a Rust toolchain, the cargo registry
+and a target dir, for $0.03 an hour with the address, and may live 12 hours. A test keeps
+every build AWS root at 150 GiB or more, and checks that each x86 compute class of 16 to 96
+vCPUs offers `c8a`, `c7a`, `c7i` and `m7a` pools, so one family short of Spot capacity never
+stalls it.
 `MACHINES_CLASSES_AWS_X86` and `MACHINES_CLASSES_AWS_X86_NVME` hold the same classes on
 x86_64 only, named with `-x86`, for jobs that run x86 binaries.
 `MACHINES_CLASSES_AWS_X86_NVME` also holds `aws-96c-nvme-100g-x86`, 96 vCPUs with at least
 30,000 GB of NVMe and 100 Gbps, which is `i3en.24xlarge` (`i7ie` is left out for its price)
 at a Spot max of $3.20. Each of the other classes meets 41 to 285 pools in us-east-1f, 1b
 and 1d. `MACHINES_CLASSES_AWS` also holds `aws-2c` for tiny and idle jobs: 2 vCPUs with 4
-to 8 GiB, which allows the burstable `t3`, `t3a` and `t4g` types beside the c and m
-larges and others such as `im4gn.large` (193 pools), at a Spot max of $0.06. Its $0.18 price counts both vCPUs at the surplus
-credit rate as well, so the Worker's spend overstates an idle machine's bill several times
-over. `cargo test -p cloudlease-machines --test wrangler_config -- --nocapture` prints
-each class's pools. Check the max prices with `aws ec2 describe-spot-price-history` before
-a run.
+to 8 GiB, a 50 GiB gp3 root, and the burstable `t3`, `t3a` and `t4g` types beside the c and
+m larges and others such as `im4gn.large` (193 pools), at a Spot max of $0.06. Its $0.18
+price counts both vCPUs at the surplus credit rate as well, so the Worker's spend overstates
+an idle machine's bill several times over. `cargo test -p cloudlease-machines --test
+wrangler_config -- --nocapture` prints each class's pools. Check the max prices with `aws
+ec2 describe-spot-price-history` before a run.
 
-The committed `HOURLY_SPEND_CAP_CENTS` (600) and `run_spend_cap_usd` ($12) are the live
-limits, and the deploy uses the committed file as is. `HOURLY_SPEND_CAP_CENTS` is a rate, in
-cents per hour, over every machine not yet confirmed gone, so at 600 the Worker refuses
-every class above $6.00 an hour with `spend_cap_reached`. The four 192 vCPU classes
-(`aws-192c` and `aws-192c-x86` at $8.02, `aws-192c-nvme` and `aws-192c-nvme-x86` at $8.51)
-are above it and set `needs_raised_cap`. A run on one first commits a higher hourly cap,
-and `run_spend_cap_usd` too for more than an hour, drops the mark from each class the new
-caps admit, and deploys that commit; a mark left on a class that fits fails the config, and
-health answers `503`. `run_spend_cap_usd` is a total, the most one run may spend, and is the
-run's cap when its create sends no `spend_cap_cents`; a client may ask for less but never
-more. One `aws-96c` at $5.02 an
-hour needs an hourly cap of at least 502, and a two hour run of it needs a total of at least
-$10.04, from `run_spend_cap_usd` or the run's `spend_cap_cents`; a run whose total covers
-only one hour ends with reason `spend_cap` after about an hour.
-
-A raise to 1200 cents an hour, $120 a run, 12 hour runs and 4 machines a run is pending
-approval, together with the overnight classes (`do-c16`, `do-c32`, `pnap-s3-medium` and
-`pnap-d3-c3-large`, a 12 hour `max_hours` and a 200 GiB AWS root). Both were reverted from
-master before they were deployed; reverting those reverts (`git log --grep overnight`)
-and deleting this paragraph brings them back.
+The committed `HOURLY_SPEND_CAP_CENTS` (1200), `run_spend_cap_usd` ($120),
+`max_run_hours` (12) and `max_machines_per_run` (4) are the live limits, sized for overnight
+pools, and the deploy uses the committed file as is. `HOURLY_SPEND_CAP_CENTS` is a rate, in
+cents per hour, over every machine not yet confirmed gone across all runs, so at 1200 the
+Worker refuses a create that would take the machines held past $12.00 an hour with
+`spend_cap_reached`: one machine of any class fits, including the 192 vCPU classes at $8.03
+and $8.53, as do two `aws-96c` at $5.03. A class above either cap must set
+`needs_raised_cap`, and a run on one first commits higher caps, drops the mark from each class
+the new caps admit, and deploys that commit; a mark left on a class that fits fails the
+config, and health answers `503`. `run_spend_cap_usd` is a total, the most one run may spend,
+and is the run's cap when its create sends no `spend_cap_cents`; a client may ask for less but
+never more, and homebased's `--spend-cap` does. Ten hours of two `aws-64c` at $3.63 need
+$72.60 of it; a run whose total covers less ends with reason `spend_cap` when it runs out.
+AWS class prices are Spot maxima, so a run often accrues about twice what AWS bills.
 
 A build refuses a config in another build's form, such as AWS classes that name their own
 zones and launch template or a `class_vars` var left unset: health answers `503`, and

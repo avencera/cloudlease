@@ -38,14 +38,12 @@
     // every resource this Worker creates or sweeps carries tags with this prefix; no other
     // cloudlease app may use it
     "CLOUDLEASE_TAG_PREFIX": "clm",
-    // the most the machines not yet confirmed gone may cost per hour, in US cents: 600 fits
-    // one machine of every class up to aws-96c-nvme at $5.51 an hour. The four 192 vCPU
-    // classes ($8.02 and $8.51) are above it and set needs_raised_cap: a run on one first
-    // commits a higher rate and, for two hours, run_spend_cap_usd (one aws-192c-nvme for two
-    // hours needs 851 here and $17.02 there), drops the mark from each class the new caps
-    // admit, and deploys that commit. The config refuses a class above either cap that does
-    // not set needs_raised_cap, and a class that sets it but fits, so health answers 503
-    "HOURLY_SPEND_CAP_CENTS": "600",
+    // the most the machines not yet confirmed gone may cost per hour, in US cents, across
+    // every run: 1200 fits one machine of every class, the 192 vCPU classes at $8.53
+    // included, or two of aws-96c ($5.03) at once. The config refuses a class above this or
+    // above run_spend_cap_usd unless it sets needs_raised_cap, and a class that sets it but
+    // fits, so health answers 503
+    "HOURLY_SPEND_CAP_CENTS": "1200",
     // the regions the AWS classes launch in and the sweep lists; infra/aws-machines covers
     // only us-east-1
     "AWS_REGIONS": "us-east-1",
@@ -56,11 +54,12 @@
     "MACHINES_CONFIG": {
       // where machines renew: the deployed Worker on the Avencera account
       "api_base": "https://cloudlease-machines.avencera.workers.dev",
-      // the live limits: two machines per run, two hours, and $12, an hour of every class
-      // and two hours of one up to aws-96c-nvme at $5.51
-      "max_run_hours": 2,
-      "max_machines_per_run": 2,
-      "run_spend_cap_usd": "12.00",
+      // the live limits, sized for overnight pools: four machines per run, 12 hours, and
+      // $120, such as 10 hours of two aws-64c ($3.63) or 12 of one aws-96c-nvme ($5.53). A
+      // client's spend_cap_cents may only lower the cap for its run
+      "max_run_hours": 12,
+      "max_machines_per_run": 4,
+      "run_spend_cap_usd": "120.00",
       // a machine renews every 30 seconds; a run keeps the windows it was created with
       "heartbeat_ttl_secs": 180,
       // the boot grace of DigitalOcean classes; a phoenixNAP class waits 20 minutes, a
@@ -116,8 +115,10 @@
       ],
       // prices are list prices per hour; check DigitalOcean's with `doctl compute size list`
       // and phoenixNAP's with its product availability API before deploying. DigitalOcean's
-      // are from 2026-11-24. A homebased machine needs 10 GiB free disk by default to take CI
-      // jobs, so the 10 GB s-1vcpu-512mb-10gb size would never run one
+      // are from 2026-12-02. A homebased machine needs 10 GiB free disk by default to take CI
+      // jobs, so the 10 GB s-1vcpu-512mb-10gb size would never run one. Every DO, phoenixNAP
+      // and AWS class except the do-s1-1g smoke class may live 12 hours, for overnight pools;
+      // the run's own caps bound what it spends
       "classes": {
         "do-s1-1g": {
           "region": "nyc3",
@@ -125,6 +126,22 @@
           "image": "ubuntu-24-04-x64",
           "price_per_hour_usd": "0.00893",
           "max_hours": 1
+        },
+        // dedicated-CPU droplets, on demand: no Spot interruption, for a pool that must not
+        // lose a long job. c-16 is 16 vCPUs, 32 GB and 200 GB of local SSD; c-32 doubles each
+        "do-c16": {
+          "region": "nyc3",
+          "size": "c-16",
+          "image": "ubuntu-24-04-x64",
+          "price_per_hour_usd": "0.50",
+          "max_hours": 12
+        },
+        "do-c32": {
+          "region": "nyc3",
+          "size": "c-32",
+          "image": "ubuntu-24-04-x64",
+          "price_per_hour_usd": "1.00",
+          "max_hours": 12
         },
         // an E-2388G with 128 GB, billed every started hour; the locations are tried in
         // order when one is out of stock. Stock changes daily: on 2026-11-24 s3.c3.medium
@@ -138,27 +155,60 @@
           "ssh_key_ids": ["6b060c5309b1f2cb75cb85f3"],
           // $0.40 for the server and $0.007 for its /31 IP block, both billed per started hour
           "price_per_hour_usd": "0.407",
-          "max_hours": 1
+          "max_hours": 12
         },
         // the same E-2388G with 64 GB and one NVMe disk, the fallback when s2.c2.large has no stock
         "pnap-s2-small": {
           "provider": "phoenixnap",
           "server_type": "s2.c2.small",
-          "locations": ["SEA", "NLD"],
+          // on 2026-12-02 CHI and NLD each had one
+          "locations": ["CHI", "NLD", "SEA"],
           "os": "ubuntu/jammy",
           // the account key cloudlease-pnap; its private half is ~/.ssh/cloudlease-pnap on code
           "ssh_key_ids": ["6b060c5309b1f2cb75cb85f3"],
           // $0.31 for the server and $0.007 for its /31 IP block
           "price_per_hour_usd": "0.317",
-          "max_hours": 1
+          "max_hours": 12
+        },
+        // an i9-14900K (24 cores, 32 threads) with 128 GB and 2 x 2 TB NVMe, the fastest
+        // single-thread phoenixNAP type for Rust builds. On 2026-12-02 it had no stock in any
+        // location; it is offered in PHX, ASH, CHI and SEA among others
+        "pnap-s3-medium": {
+          "provider": "phoenixnap",
+          "server_type": "s3.c3.medium",
+          "locations": ["PHX", "ASH", "CHI"],
+          "os": "ubuntu/jammy",
+          // the account key cloudlease-pnap; its private half is ~/.ssh/cloudlease-pnap on code
+          "ssh_key_ids": ["6b060c5309b1f2cb75cb85f3"],
+          // $0.47 for the server and $0.007 for its /31 IP block
+          "price_per_hour_usd": "0.477",
+          "max_hours": 12
+        },
+        // dual Xeon Gold 6542Y (48 cores, 96 threads) with 256 GB and 2 x 2 TB NVMe: a 96
+        // thread machine at about a third of aws-96c's Spot max, with no interruption. On
+        // 2026-12-02 PHX had one
+        "pnap-d3-c3-large": {
+          "provider": "phoenixnap",
+          "server_type": "d3.c3.large",
+          "locations": ["PHX", "ASH", "CHI"],
+          "os": "ubuntu/jammy",
+          // the account key cloudlease-pnap; its private half is ~/.ssh/cloudlease-pnap on code
+          "ssh_key_ids": ["6b060c5309b1f2cb75cb85f3"],
+          // $1.47 for the server and $0.007 for its /31 IP block
+          "price_per_hour_usd": "1.477",
+          "max_hours": 12
         }
       },
       "apps": {
         "homebased": {
           "classes": [
             "do-s1-1g",
+            "do-c16",
+            "do-c32",
             "pnap-s2-large",
             "pnap-s2-small",
+            "pnap-s3-medium",
+            "pnap-d3-c3-large",
             "aws-2c",
             "aws-4c",
             "aws-8c",
@@ -200,13 +250,15 @@
     "MACHINES_CLASSES_AWS": {
       // AWS classes name what a job needs, and the Worker offers EC2 every pool (instance
       // type and zone) of crates/cloudlease-machines/catalog that meets it, x86_64 and
-      // Graviton alike, in one launch. Each has at least 2 GiB per vCPU, SSD instance store or
-      // none (never HDD), and a 50 GiB gp3 root; a type with instance store gets it as
-      // /scratch from scratch.sh. The max price was at or above the Spot price of 87% to 100%
-      // of a class's pools in 1f, 1b and 1d on 2026-12-01, and the median pool cost about
-      // half of it; EC2 skips a pool above it. A class's price adds the root and the public
-      // IPv4 address, rounded up to the cent ($0.02 an hour for 50 GiB, $0.01 for 40 GiB),
-      // which the config checks at load. `cargo test -p cloudlease-machines --test
+      // Graviton alike, in one launch. Each build class has at least 2 GiB per vCPU, SSD
+      // instance store or none (never HDD), and a 200 GiB gp3 root, room for a Rust
+      // toolchain, the cargo registry and a large target dir (aws-2c keeps a 50 GiB root for
+      // tiny and idle jobs); a boot with prepare.scratch gets a type's instance store, or a
+      // root directory, at /scratch. The max price was at or above the Spot price of 87% to
+      // 100% of a class's pools in 1f, 1b and 1d on 2026-12-01, and the median pool cost
+      // about half of it; EC2 skips a pool above it. A class's price adds the root and the
+      // public IPv4 address, rounded up to the cent ($0.03 an hour for 200 GiB, $0.02 for 50
+      // GiB), which the config checks at load. `cargo test -p cloudlease-machines --test
       // wrangler_config -- --nocapture` prints each class's pool count; aws-192c takes 128 to
       // 192 vCPUs and aws-64c-nvme 48 to 64, as few types have exactly 192 or 64 with that
       // much instance store
@@ -237,10 +289,10 @@
           "vcpus": { "min": 4, "max": 4 },
           "memory_gib": { "min": 8 }
         },
-        "root_volume_gib": 50,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "0.25",
-        "price_per_hour_usd": "0.27",
-        "max_hours": 4
+        "price_per_hour_usd": "0.28",
+        "max_hours": 12
       },
       "aws-8c": {
         "provider": "aws",
@@ -250,10 +302,10 @@
           "vcpus": { "min": 8, "max": 8 },
           "memory_gib": { "min": 16 }
         },
-        "root_volume_gib": 50,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "0.50",
-        "price_per_hour_usd": "0.52",
-        "max_hours": 4
+        "price_per_hour_usd": "0.53",
+        "max_hours": 12
       },
       "aws-16c": {
         "provider": "aws",
@@ -263,10 +315,10 @@
           "vcpus": { "min": 16, "max": 16 },
           "memory_gib": { "min": 32 }
         },
-        "root_volume_gib": 50,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "0.90",
-        "price_per_hour_usd": "0.92",
-        "max_hours": 4
+        "price_per_hour_usd": "0.93",
+        "max_hours": 12
       },
       "aws-32c": {
         "provider": "aws",
@@ -276,10 +328,10 @@
           "vcpus": { "min": 32, "max": 32 },
           "memory_gib": { "min": 64 }
         },
-        "root_volume_gib": 50,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "1.80",
-        "price_per_hour_usd": "1.82",
-        "max_hours": 4
+        "price_per_hour_usd": "1.83",
+        "max_hours": 12
       },
       "aws-48c": {
         "provider": "aws",
@@ -289,10 +341,10 @@
           "vcpus": { "min": 48, "max": 48 },
           "memory_gib": { "min": 96 }
         },
-        "root_volume_gib": 50,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "2.70",
-        "price_per_hour_usd": "2.72",
-        "max_hours": 2
+        "price_per_hour_usd": "2.73",
+        "max_hours": 12
       },
       "aws-64c": {
         "provider": "aws",
@@ -302,10 +354,10 @@
           "vcpus": { "min": 64, "max": 64 },
           "memory_gib": { "min": 128 }
         },
-        "root_volume_gib": 50,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "3.60",
-        "price_per_hour_usd": "3.62",
-        "max_hours": 2
+        "price_per_hour_usd": "3.63",
+        "max_hours": 12
       },
       "aws-96c": {
         "provider": "aws",
@@ -315,10 +367,10 @@
           "vcpus": { "min": 96, "max": 96 },
           "memory_gib": { "min": 192 }
         },
-        "root_volume_gib": 50,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "5.00",
-        "price_per_hour_usd": "5.02",
-        "max_hours": 2
+        "price_per_hour_usd": "5.03",
+        "max_hours": 12
       },
       "aws-192c": {
         "provider": "aws",
@@ -328,16 +380,14 @@
           "vcpus": { "min": 128, "max": 192 },
           "memory_gib": { "min": 256 }
         },
-        "root_volume_gib": 50,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "8.00",
-        "price_per_hour_usd": "8.02",
-        // above HOURLY_SPEND_CAP_CENTS; a run on it commits a higher cap without this mark
-        "needs_raised_cap": true,
-        "max_hours": 2
+        "price_per_hour_usd": "8.03",
+        "max_hours": 12
       }
     },
     "MACHINES_CLASSES_AWS_NVME": {
-      // the same with local NVMe SSD scratch of at least the size named, and a 40 GiB root
+      // the same with local NVMe SSD scratch of at least the size named, and the same root
       "aws-8c-nvme": {
         "provider": "aws",
         "region": "us-east-1",
@@ -347,10 +397,10 @@
           "memory_gib": { "min": 16 },
           "local_storage": { "min_total_gb": 400 }
         },
-        "root_volume_gib": 40,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "0.70",
-        "price_per_hour_usd": "0.71",
-        "max_hours": 4
+        "price_per_hour_usd": "0.73",
+        "max_hours": 12
       },
       "aws-16c-nvme": {
         "provider": "aws",
@@ -361,10 +411,10 @@
           "memory_gib": { "min": 32 },
           "local_storage": { "min_total_gb": 800 }
         },
-        "root_volume_gib": 40,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "1.30",
-        "price_per_hour_usd": "1.31",
-        "max_hours": 4
+        "price_per_hour_usd": "1.33",
+        "max_hours": 12
       },
       "aws-32c-nvme": {
         "provider": "aws",
@@ -375,10 +425,10 @@
           "memory_gib": { "min": 64 },
           "local_storage": { "min_total_gb": 1600 }
         },
-        "root_volume_gib": 40,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "2.60",
-        "price_per_hour_usd": "2.61",
-        "max_hours": 4
+        "price_per_hour_usd": "2.63",
+        "max_hours": 12
       },
       "aws-64c-nvme": {
         "provider": "aws",
@@ -389,10 +439,10 @@
           "memory_gib": { "min": 96 },
           "local_storage": { "min_total_gb": 2400 }
         },
-        "root_volume_gib": 40,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "3.80",
-        "price_per_hour_usd": "3.81",
-        "max_hours": 2
+        "price_per_hour_usd": "3.83",
+        "max_hours": 12
       },
       "aws-96c-nvme": {
         "provider": "aws",
@@ -403,10 +453,10 @@
           "memory_gib": { "min": 192 },
           "local_storage": { "min_total_gb": 3500 }
         },
-        "root_volume_gib": 40,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "5.50",
-        "price_per_hour_usd": "5.51",
-        "max_hours": 2
+        "price_per_hour_usd": "5.53",
+        "max_hours": 12
       },
       "aws-192c-nvme": {
         "provider": "aws",
@@ -417,12 +467,10 @@
           "memory_gib": { "min": 256 },
           "local_storage": { "min_total_gb": 5000 }
         },
-        "root_volume_gib": 40,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "8.50",
-        "price_per_hour_usd": "8.51",
-        // above HOURLY_SPEND_CAP_CENTS; a run on it commits a higher cap without this mark
-        "needs_raised_cap": true,
-        "max_hours": 2
+        "price_per_hour_usd": "8.53",
+        "max_hours": 12
       }
     },
     "MACHINES_CLASSES_AWS_X86": {
@@ -435,10 +483,10 @@
           "vcpus": { "min": 4, "max": 4 },
           "memory_gib": { "min": 8 }
         },
-        "root_volume_gib": 50,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "0.25",
-        "price_per_hour_usd": "0.27",
-        "max_hours": 4
+        "price_per_hour_usd": "0.28",
+        "max_hours": 12
       },
       "aws-8c-x86": {
         "provider": "aws",
@@ -448,10 +496,10 @@
           "vcpus": { "min": 8, "max": 8 },
           "memory_gib": { "min": 16 }
         },
-        "root_volume_gib": 50,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "0.50",
-        "price_per_hour_usd": "0.52",
-        "max_hours": 4
+        "price_per_hour_usd": "0.53",
+        "max_hours": 12
       },
       "aws-16c-x86": {
         "provider": "aws",
@@ -461,10 +509,10 @@
           "vcpus": { "min": 16, "max": 16 },
           "memory_gib": { "min": 32 }
         },
-        "root_volume_gib": 50,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "0.90",
-        "price_per_hour_usd": "0.92",
-        "max_hours": 4
+        "price_per_hour_usd": "0.93",
+        "max_hours": 12
       },
       "aws-32c-x86": {
         "provider": "aws",
@@ -474,10 +522,10 @@
           "vcpus": { "min": 32, "max": 32 },
           "memory_gib": { "min": 64 }
         },
-        "root_volume_gib": 50,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "1.80",
-        "price_per_hour_usd": "1.82",
-        "max_hours": 4
+        "price_per_hour_usd": "1.83",
+        "max_hours": 12
       },
       "aws-48c-x86": {
         "provider": "aws",
@@ -487,10 +535,10 @@
           "vcpus": { "min": 48, "max": 48 },
           "memory_gib": { "min": 96 }
         },
-        "root_volume_gib": 50,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "2.70",
-        "price_per_hour_usd": "2.72",
-        "max_hours": 2
+        "price_per_hour_usd": "2.73",
+        "max_hours": 12
       },
       "aws-64c-x86": {
         "provider": "aws",
@@ -500,10 +548,10 @@
           "vcpus": { "min": 64, "max": 64 },
           "memory_gib": { "min": 128 }
         },
-        "root_volume_gib": 50,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "3.60",
-        "price_per_hour_usd": "3.62",
-        "max_hours": 2
+        "price_per_hour_usd": "3.63",
+        "max_hours": 12
       },
       "aws-96c-x86": {
         "provider": "aws",
@@ -513,10 +561,10 @@
           "vcpus": { "min": 96, "max": 96 },
           "memory_gib": { "min": 192 }
         },
-        "root_volume_gib": 50,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "5.00",
-        "price_per_hour_usd": "5.02",
-        "max_hours": 2
+        "price_per_hour_usd": "5.03",
+        "max_hours": 12
       },
       "aws-192c-x86": {
         "provider": "aws",
@@ -526,12 +574,10 @@
           "vcpus": { "min": 128, "max": 192 },
           "memory_gib": { "min": 256 }
         },
-        "root_volume_gib": 50,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "8.00",
-        "price_per_hour_usd": "8.02",
-        // above HOURLY_SPEND_CAP_CENTS; a run on it commits a higher cap without this mark
-        "needs_raised_cap": true,
-        "max_hours": 2
+        "price_per_hour_usd": "8.03",
+        "max_hours": 12
       }
     },
     "MACHINES_CLASSES_AWS_X86_NVME": {
@@ -545,10 +591,10 @@
           "memory_gib": { "min": 16 },
           "local_storage": { "min_total_gb": 400 }
         },
-        "root_volume_gib": 40,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "0.70",
-        "price_per_hour_usd": "0.71",
-        "max_hours": 4
+        "price_per_hour_usd": "0.73",
+        "max_hours": 12
       },
       "aws-16c-nvme-x86": {
         "provider": "aws",
@@ -559,10 +605,10 @@
           "memory_gib": { "min": 32 },
           "local_storage": { "min_total_gb": 800 }
         },
-        "root_volume_gib": 40,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "1.30",
-        "price_per_hour_usd": "1.31",
-        "max_hours": 4
+        "price_per_hour_usd": "1.33",
+        "max_hours": 12
       },
       "aws-32c-nvme-x86": {
         "provider": "aws",
@@ -573,10 +619,10 @@
           "memory_gib": { "min": 64 },
           "local_storage": { "min_total_gb": 1600 }
         },
-        "root_volume_gib": 40,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "2.60",
-        "price_per_hour_usd": "2.61",
-        "max_hours": 4
+        "price_per_hour_usd": "2.63",
+        "max_hours": 12
       },
       "aws-64c-nvme-x86": {
         "provider": "aws",
@@ -587,10 +633,10 @@
           "memory_gib": { "min": 96 },
           "local_storage": { "min_total_gb": 2400 }
         },
-        "root_volume_gib": 40,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "3.80",
-        "price_per_hour_usd": "3.81",
-        "max_hours": 2
+        "price_per_hour_usd": "3.83",
+        "max_hours": 12
       },
       "aws-96c-nvme-x86": {
         "provider": "aws",
@@ -601,10 +647,10 @@
           "memory_gib": { "min": 192 },
           "local_storage": { "min_total_gb": 3500 }
         },
-        "root_volume_gib": 40,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "5.50",
-        "price_per_hour_usd": "5.51",
-        "max_hours": 2
+        "price_per_hour_usd": "5.53",
+        "max_hours": 12
       },
       // 30 TB of NVMe and a 100 Gbps floor for blob-beam's benchmarks: i3en.24xlarge, with
       // i7ie left out for its price
@@ -619,10 +665,10 @@
           "min_network_gbps": 100,
           "exclude_types": ["i7ie*"]
         },
-        "root_volume_gib": 40,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "3.20",
-        "price_per_hour_usd": "3.21",
-        "max_hours": 2
+        "price_per_hour_usd": "3.23",
+        "max_hours": 12
       },
       "aws-192c-nvme-x86": {
         "provider": "aws",
@@ -633,12 +679,10 @@
           "memory_gib": { "min": 256 },
           "local_storage": { "min_total_gb": 5000 }
         },
-        "root_volume_gib": 40,
+        "root_volume_gib": 200,
         "spot_max_price_usd": "8.50",
-        "price_per_hour_usd": "8.51",
-        // above HOURLY_SPEND_CAP_CENTS; a run on it commits a higher cap without this mark
-        "needs_raised_cap": true,
-        "max_hours": 2
+        "price_per_hour_usd": "8.53",
+        "max_hours": 12
       }
     },
     "MACHINES_CLASSES_GCP": {
