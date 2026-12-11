@@ -207,6 +207,10 @@ check_terraform_args() {
     fi
 
     if (( end_of_opts == 0 )); then
+      # Go's flag package accepts --flag identically to -flag; normalize before matching
+      if [[ "$arg" == --?* && "$arg" != "--" ]]; then
+        arg=${arg#-}
+      fi
       case "$arg" in
         --)
           if [[ "$subcmd" == "plan" || "$subcmd" == "apply" || "$subcmd" == "destroy" || "$subcmd" == "refresh" || "$subcmd" == "console" ]]; then

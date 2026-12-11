@@ -424,7 +424,10 @@ if [[ -n "$out_path" ]]; then
   [[ ! -e "$out_path" && ! -L "$out_path" ]] || die "refusing to overwrite existing path: $out_path"
   mv -- "$tmp_key" "$out_path"
   chmod 600 "$out_path"
-  final_key=$out_path
+  out_dir=$(dirname -- "$out_path")
+  out_base=$(basename -- "$out_path")
+  abs_out_dir=$(cd -- "$out_dir" && pwd)
+  final_key="${abs_out_dir%/}/${out_base}"
 fi
 
 # Disarm EXIT cleanup now that the validated key is ready for the operator to upload

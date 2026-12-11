@@ -220,6 +220,9 @@ EOF
 # Run a command with stub PATH and noisy ambient GCP/CLOUDSDK/TF_CLI_ARGS vars to verify scrubbing
 run_with_leaks() {
   env \
+    -u GCLOUD -u TERRAFORM -u TFVARS_FILE \
+    -u GCP_EXPECTED_ACCOUNT -u GCP_PROJECT_ID -u GCP_EXPECTED_BILLING_ACCOUNT \
+    -u TF_VAR_project_id -u TF_VAR_expected_account -u TF_VAR_expected_billing_account \
     PATH="$STUB_BIN:$PATH" \
     GOOGLE_APPLICATION_CREDENTIALS="/tmp/wrong-work-adc.json" \
     GOOGLE_CREDENTIALS='{"client_email":"wrong@work.example"}' \
@@ -521,8 +524,8 @@ test_tf_blocks_bypass_attempts() {
   : >"$glog"
 
   local rc=0
-  STUB_LOG="$glog" STUB_TF_LOG="$tflog" TF_VAR_project_id="other-proj-99" \
-    run_with_leaks "$TF_SH" --tfvars "$tfvars" plan >/dev/null 2>&1 || rc=$?
+  STUB_LOG="$glog" STUB_TF_LOG="$tflog" \
+    run_with_leaks env TF_VAR_project_id="other-proj-99" "$TF_SH" --tfvars "$tfvars" plan >/dev/null 2>&1 || rc=$?
   assert_eq "$rc" "1" "tf.sh must refuse conflicting TF_VAR_project_id" || return
 
   rc=0
@@ -532,8 +535,28 @@ test_tf_blocks_bypass_attempts() {
 
   rc=0
   STUB_LOG="$glog" STUB_TF_LOG="$tflog" \
+    run_with_leaks "$TF_SH" --tfvars "$tfvars" plan --var=project_id=other-proj-99 >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "1" "tf.sh must refuse --var=project_id override" || return
+
+  rc=0
+  STUB_LOG="$glog" STUB_TF_LOG="$tflog" \
+    run_with_leaks "$TF_SH" --tfvars "$tfvars" plan --var project_id=other-proj-99 >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "1" "tf.sh must refuse --var project_id override" || return
+
+  rc=0
+  STUB_LOG="$glog" STUB_TF_LOG="$tflog" \
+    run_with_leaks "$TF_SH" --tfvars "$tfvars" import --var=project_id=other-proj-99 google_compute_network.machines projects/other-proj-99/global/networks/default >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "1" "tf.sh must refuse import --var=project_id override" || return
+
+  rc=0
+  STUB_LOG="$glog" STUB_TF_LOG="$tflog" \
     run_with_leaks "$TF_SH" --tfvars "$tfvars" plan -var-file=/tmp/evil.tfvars >/dev/null 2>&1 || rc=$?
   assert_eq "$rc" "1" "tf.sh must refuse -var-file bypass" || return
+
+  rc=0
+  STUB_LOG="$glog" STUB_TF_LOG="$tflog" \
+    run_with_leaks "$TF_SH" --tfvars "$tfvars" plan --var-file=/tmp/evil.tfvars >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "1" "tf.sh must refuse --var-file bypass" || return
 
   rc=0
   STUB_LOG="$glog" STUB_TF_LOG="$tflog" \
@@ -627,6 +650,18 @@ test_mint_out_and_validation() {
     run_with_leaks "$MINT_SH" --tfvars "$tfvars" --out "$bad_out" 2>&1) || rc=$?
   assert_eq "$rc" "1" "mint-key.sh must fail when key JSON client_email mismatches" || return
   [[ ! -e "$bad_out" ]] || { fail "failed email validation must not leave key at --out"; return; }
+
+  # Relative --out must print an absolute path in instructions
+  local rel_out
+  if ! rel_out=$(cd "$case_dir" && STUB_LOG="$glog" STUB_KEY_LOG="$klog" \
+    run_with_leaks "$MINT_SH" --tfvars "$tfvars" --out "rel-worker-key.json" 2>&1); then
+    fail "mint-key.sh with relative --out should succeed: $rel_out"
+    return
+  fi
+  local abs_case_dir
+  abs_case_dir=$(cd "$case_dir" && pwd)
+  assert_contains "$rel_out" "Key file (mode 0600): ${abs_case_dir}/rel-worker-key.json" "relative --out must resolve to an absolute path" || return
+  rm -f -- "${abs_case_dir}/rel-worker-key.json"
 
   pass "mint-key.sh --out writes 0600 validated keys, refuses overwrite, and rejects bad JSON"
 }
