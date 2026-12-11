@@ -1,13 +1,14 @@
 //! The committed Worker config must parse, since a deploy that ships a config the code
 //! refuses answers `503` on every route until the next deploy
 
-use std::{collections::BTreeSet, fmt, path::Path};
+use std::{collections::BTreeSet, fmt, path::Path, time::Duration};
 
 use cloudlease_core::capacity::CapacityLimit;
 use cloudlease_machines::{
     config::{MachinesConfig, ProviderClass},
     ids::{AppName, ClassName},
 };
+use cloudlease_provider::gcp::{GcpDiskType, GcpProvisioningModel};
 use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
@@ -454,4 +455,85 @@ fn the_starter_gcp_example_parses_with_the_committed_config_and_fits_var_limits(
             );
         }
     }
+}
+
+/// GCP build, NVMe, and G4 GPU classes require Hyperdisk Balanced roots and gVNIC; C3D -lssd
+/// shapes bundle fixed Local SSDs automatically and must not request extra scratch disks
+#[test]
+fn committed_gcp_build_nvme_and_gpu_classes_match_hardware_requirements() {
+    let vars = wrangler_vars();
+    let raw = &vars["MACHINES_CONFIG"];
+    let config = MachinesConfig::parse_with_vars(&raw.to_string(), hourly_cap(&vars), |name| {
+        vars.get(name).map(Value::to_string)
+    })
+    .expect("MACHINES_CONFIG parses");
+    let homebased = AppName::parse("homebased").expect("app name");
+    let gcp_class = |name: &str| {
+        let class = config
+            .class_for(&homebased, &ClassName::parse(name).expect("class"))
+            .unwrap_or_else(|_| panic!("homebased may use {name}"));
+        let ProviderClass::Gcp(gcp) = &class.provider else {
+            panic!("{name} is not a GCP class");
+        };
+        (class, gcp)
+    };
+
+    for name in [
+        "gcp-4c",
+        "gcp-8c",
+        "gcp-16c",
+        "gcp-30c",
+        "gcp-60c",
+        "gcp-90c",
+        "gcp-32c-n4d",
+        "gcp-64c-n4d",
+        "gcp-16c-nvme",
+        "gcp-30c-nvme",
+        "gcp-60c-nvme",
+        "gcp-90c-nvme",
+    ] {
+        let (class, gcp) = gcp_class(name);
+        assert_eq!(gcp.provisioning, GcpProvisioningModel::Spot, "{name}");
+        assert!(
+            matches!(gcp.boot_disk.disk_type(), GcpDiskType::HyperdiskBalanced(_)),
+            "{name} needs hyperdisk-balanced"
+        );
+        assert!(gcp.boot_disk.size_gib() >= 200, "{name} root under 200 GiB");
+        assert!(gcp.network.gvnic, "{name} needs gvnic");
+        assert_eq!(
+            gcp.local_ssd_count, 0,
+            "{name} should not attach extra scratch disks"
+        );
+        assert!(
+            gcp.zones.as_slice().len() >= 3,
+            "{name} should span at least 3 zones"
+        );
+        assert_eq!(
+            class.max_lifetime,
+            Duration::from_secs(12 * 3600),
+            "{name} overnight max_hours"
+        );
+    }
+
+    let (rtx_class, rtx) = gcp_class("gcp-rtx6000-spot");
+    assert_eq!(rtx.machine_type.as_str(), "g4-standard-48");
+    assert_eq!(rtx.provisioning, GcpProvisioningModel::Spot);
+    assert!(matches!(
+        rtx.boot_disk.disk_type(),
+        GcpDiskType::HyperdiskBalanced(_)
+    ));
+    assert_eq!(rtx.boot_disk.size_gib(), 400);
+    assert!(rtx.network.gvnic);
+    assert!(
+        rtx.source_image
+            .as_str()
+            .starts_with("projects/deeplearning-platform-release/global/images/family/"),
+        "gcp-rtx6000-spot must use a driver-bundled image, got {}",
+        rtx.source_image.as_str()
+    );
+    assert!(
+        rtx.zones.as_slice()[0].as_str().starts_with("us-east1-"),
+        "gcp-rtx6000-spot should try cheaper us-east1 before us-central1"
+    );
+    assert_eq!(rtx_class.max_lifetime, Duration::from_secs(12 * 3600));
 }
