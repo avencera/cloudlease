@@ -9,7 +9,7 @@
 //! The run objects are the real handlers of [`cloudlease_machines::object`], over storage and
 //! alarms shaped like a Durable Object's that fail writes, lose unflushed writes on a reset
 //! and fire late, early or twice. They create through the real DigitalOcean, phoenixNAP,
-//! Latitude.sh and EC2 adapters, whose requests cross a seeded HTTP transport that answers
+//! Latitude.sh, EC2 and GCP adapters, whose requests cross a seeded HTTP transport that answers
 //! 5xx and 429, refuses, times out, and loses answers after the provider acted. The sweep is
 //! [`cloudlease_provider::sweep::run_sweep`]. What is simulated around them is the clients,
 //! the gate's storage, the network between objects and the providers.

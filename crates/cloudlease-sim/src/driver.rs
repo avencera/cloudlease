@@ -296,22 +296,26 @@ pub fn run(seed: u64, config: &Config) -> Result<Summary, Failure> {
     driver.schedule(ms(config.active), Event::Weather);
 
     let result = driver.run_loop(START + ms(config.active) + ms(config.drain));
-    let world = driver.sim.borrow();
-    result
-        .and_then(|()| check::drained(&world, driver.executor.acquiring()))
-        .map_err(|message| Failure {
-            seed,
-            replay: config.replay_command(seed),
-            at: elapsed(world.now),
-            message,
-            trace: world.trace(),
-        })?;
-
-    Ok(Summary {
-        resources: world.cloud.resources.len() as u64,
-        stats: world.stats,
-        ..driver.summary
-    })
+    let outcome = {
+        let world = driver.sim.borrow();
+        result
+            .and_then(|()| check::drained(&world, driver.executor.acquiring()))
+            .map_err(|message| Failure {
+                seed,
+                replay: config.replay_command(seed),
+                at: elapsed(world.now),
+                message,
+                trace: world.trace(),
+            })
+            .map(|()| Summary {
+                resources: world.cloud.resources.len() as u64,
+                stats: world.stats,
+                ..driver.summary
+            })
+    };
+    // break the World -> SharedGcp -> SimHttp -> Sim Rc cycle before returning
+    driver.sim.borrow_mut().gcp_clients.clear();
+    outcome
 }
 
 impl Driver {

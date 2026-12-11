@@ -177,6 +177,7 @@ impl World {
     ///
     /// The driver cancels the object's handlers.
     pub(crate) fn reset_object(&mut self, owner: &OwnerId) {
+        self.gcp_clients.remove(&Some(owner.clone()));
         let now = self.now;
         let state = self.object(owner);
         let lost = state.dirty();
