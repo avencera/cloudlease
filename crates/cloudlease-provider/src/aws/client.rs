@@ -144,7 +144,10 @@ impl<T: HttpTransport, R: Runtime> Ec2Client<T, R> {
         let mut attempt = 1_u8;
 
         loop {
-            let error = match self.send_once(action, &body).await {
+            let error = match self
+                .send_once(action, &body, self.options.request_timeout)
+                .await
+            {
                 Ok(response) => return Ok(response),
                 Err(error) => error,
             };
@@ -161,7 +164,43 @@ impl<T: HttpTransport, R: Runtime> Ec2Client<T, R> {
         }
     }
 
-    async fn send_once(&self, action: &str, body: &[u8]) -> ProviderResult<Ec2Response> {
+    /// Sends one read once, abandoning it at `deadline` in Unix milliseconds
+    ///
+    /// For an optional read whose caller retries on its own schedule: a slow or failing
+    /// endpoint costs one attempt that ends by the deadline, not the whole retry policy
+    pub async fn read_once_before(
+        &self,
+        action: &str,
+        parameters: Vec<(String, String)>,
+        deadline: u64,
+    ) -> ProviderResult<Ec2Response> {
+        let remaining = deadline.saturating_sub(self.runtime.now_millis());
+        if remaining == 0 {
+            return Err(ProviderError::new(
+                ProviderErrorCode::Timeout,
+                true,
+                format!("AWS EC2 {action} ran out of time"),
+            ));
+        }
+        let body = encode_query_body(action, parameters)?;
+        let timeout = self
+            .options
+            .request_timeout
+            .min(Duration::from_millis(remaining));
+        self.send_once(action, &body, timeout).await
+    }
+
+    /// Returns Unix time in milliseconds from the client runtime
+    pub fn now_millis(&self) -> u64 {
+        self.runtime.now_millis()
+    }
+
+    async fn send_once(
+        &self,
+        action: &str,
+        body: &[u8],
+        timeout: Duration,
+    ) -> ProviderResult<Ec2Response> {
         // each attempt is signed afresh because the signature covers the request time
         let headers = sign_query_request(
             &self.options.credentials,
@@ -175,7 +214,7 @@ impl<T: HttpTransport, R: Runtime> Ec2Client<T, R> {
             url: self.options.endpoint.clone(),
             headers,
             body: Some(body.to_vec()),
-            timeout: self.options.request_timeout,
+            timeout,
         };
 
         let response = self

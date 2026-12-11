@@ -216,6 +216,18 @@ impl AwsSpot {
         }
     }
 
+    /// Returns when a failed read put off the next one, or `None` when none has failed
+    ///
+    /// Due machines sorted by it read the never-failed ones first and the failing ones in
+    /// turn, oldest first, so a few failing pools never keep the rest from a price
+    #[must_use]
+    pub const fn retry_at(&self) -> Option<UnixMillis> {
+        match self.pricing {
+            SpotPricing::Open { retry_at, .. } => retry_at,
+            SpotPricing::Finalized { .. } | SpotPricing::Abandoned { .. } => None,
+        }
+    }
+
     /// Reports whether the machine's pool is known but its price is not yet, so the run
     /// object reads it while the machine lives
     #[must_use]

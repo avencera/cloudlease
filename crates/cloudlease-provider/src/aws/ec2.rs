@@ -6,6 +6,7 @@
 use std::{
     collections::HashSet,
     num::{NonZeroU16, NonZeroU32},
+    time::Duration,
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
@@ -33,6 +34,12 @@ const MAX_INVENTORY_PAGES: usize = 100;
 const SPOT_PRICE_PAGE_SIZE: &str = "1000";
 /// The only product a launch runs: Linux on the default VPC
 const SPOT_PRODUCT: &str = "Linux/UNIX";
+/// The longest one Spot price history read may take, across all its pages
+///
+/// A price read is optional and its caller retries later, so it gets one attempt a page
+/// and never the full retry policy, which keeps a stalled endpoint from holding up the
+/// caller for minutes
+pub const SPOT_PRICE_READ_BUDGET: Duration = Duration::from_secs(20);
 /// The largest user data EC2 accepts, before base64 encoding
 pub const MAX_USER_DATA_BYTES: usize = 16 * 1024;
 
@@ -1335,12 +1342,14 @@ impl<T: HttpTransport, R: Runtime> Ec2 for Ec2Client<T, R> {
             let mut points = Vec::new();
             let mut next_token = None;
             let mut seen_tokens = HashSet::new();
+            let budget = u64::try_from(SPOT_PRICE_READ_BUDGET.as_millis()).unwrap_or(u64::MAX);
+            let deadline = self.now_millis().saturating_add(budget);
             for _ in 0..MAX_INVENTORY_PAGES {
                 let response = self
-                    .call(
+                    .read_once_before(
                         "DescribeSpotPriceHistory",
                         spot_price_parameters(&query, next_token.as_deref()),
-                        AwsRequestSafety::ReadOnly,
+                        deadline,
                     )
                     .await?;
                 let page = parse_spot_price_page(&response.body)?;
@@ -1598,7 +1607,8 @@ mod tests {
         AmiId, Architecture, AvailabilityZone, AwsSpotInstanceRequestType, AwsTag,
         CreateFleetRequest, CreateFleetResponse, Ec2, Gp3Error, Gp3Performance, Gp3RootVolume,
         InstanceFilter, InstanceType, LaunchImage, LaunchPools, LaunchTemplate, LaunchTemplateId,
-        SpotMaxPrice, SpotPool, SpotPriceQuery, SubnetId, TcpIngress, UserData,
+        SPOT_PRICE_READ_BUDGET, SpotMaxPrice, SpotPool, SpotPriceQuery, SubnetId, TcpIngress,
+        UserData,
     };
     use cloudlease_core::time::UnixMillis;
 
@@ -1738,6 +1748,21 @@ mod tests {
         let error =
             block_on(client(transport).describe_spot_price_history(spot_query())).unwrap_err();
         assert_eq!(error.code, ProviderErrorCode::PermissionDenied);
+    }
+
+    #[test]
+    fn a_failing_spot_price_read_is_sent_once_within_its_budget() {
+        // the caller retries a price read later, so a failure costs one bounded attempt
+        let unavailable = br"<Response><Errors><Error><Code>Unavailable</Code><Message>slow down</Message></Error></Errors></Response>";
+        let transport = FakeTransport::with([status(503, unavailable), status(503, unavailable)]);
+
+        let error = block_on(client(transport.clone()).describe_spot_price_history(spot_query()))
+            .unwrap_err();
+
+        assert!(error.retryable);
+        let requests = transport.requests.borrow();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].timeout, SPOT_PRICE_READ_BUDGET);
     }
 
     fn fleet_request() -> CreateFleetRequest {

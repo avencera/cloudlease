@@ -703,8 +703,9 @@ where
                 })
             })
             .collect();
-        // gone machines first, so a live one's failing reads never starve their final bills
-        due.sort_by_key(|due| due.gone_at.is_none());
+        // gone machines first, so a live one's failing reads never starve their final bills,
+        // then reads that never failed, then failing ones in turn so none starves the rest
+        due.sort_by_key(|due| (due.gone_at.is_none(), due.spot.retry_at()));
 
         // at most one EC2 call a pass, since a stalled read holds up the next pass and its
         // deadlines; a gone machine left over wakes the next pass at once, and a live one is

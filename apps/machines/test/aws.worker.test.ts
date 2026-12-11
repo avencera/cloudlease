@@ -592,6 +592,27 @@ describe("AWS Spot machines in miniflare", () => {
     expect((await readRun(run.run_id)).actual_cost_final).toBe(true);
   });
 
+  it("reads a machine's launch price before retrying an older machine whose read failed", async () => {
+    const run = await spotRun();
+    const older = await createMachine(run, "hb-spot-turn-1");
+    ec2.failSpotPrices = true;
+    await runDurableObjectAlarm(runStub(run.run_id));
+    expect(ec2.spotPriceReads()).toHaveLength(1);
+    ec2.failSpotPrices = false;
+
+    const newer = await createMachine(run, "hb-spot-turn-2");
+    await retryPricingNow(older);
+    // both are due and a pass reads one price: the machine never read goes first
+    await runDurableObjectAlarm(runStub(run.run_id));
+    expect(ec2.spotPriceReads()).toHaveLength(2);
+    expect((await readLease(newer.lease_id)).spot?.spot_price_per_hour_usd).toBe(DEFAULT_SPOT_PRICE);
+    expect((await readLease(older.lease_id)).spot?.spot_price_per_hour_usd).toBeUndefined();
+
+    await runDurableObjectAlarm(runStub(run.run_id));
+    expect(ec2.spotPriceReads()).toHaveLength(3);
+    expect((await readLease(older.lease_id)).spot?.spot_price_per_hour_usd).toBe(DEFAULT_SPOT_PRICE);
+  });
+
   it("reports aws on health", async () => {
     const response = await call("GET", "/v1/health", null);
     expect(response.status).toBe(200);

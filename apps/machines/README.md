@@ -552,12 +552,14 @@ providers, and the runs listing, add `actual_accrued_usd` and `actual_per_hour_u
 over the same window as `accrued_usd`.
 
 A failed read never holds up a launch, a release or a permit, and an alarm pass makes at
-most one price read. A failing launch price read retries 10 minutes later; a failing
-history read is tried at most six times, 10 minutes apart, then the launch price stays the
-estimate. A refused read (`UnauthorizedOperation`) stops every read of that machine: the
-Worker logs a warning naming `ec2:DescribeSpotPriceHistory`. A machine whose price was never
-read has no actual cost, and neither then does its run or provider: an actual figure is
-never a partial sum. A report window needs prices only for the machines that lived in it.
+most one price read: a single attempt that gives up after 20 seconds, across all its pages.
+Gone machines are read first, then machines never read, then failing ones in turn, oldest
+retry first. A failing launch price read retries 10 minutes later; a failing history read
+is tried at most six times, 10 minutes apart, then the launch price stays the estimate.
+A refused read (`UnauthorizedOperation`) stops every read of that machine: the Worker logs a
+warning naming `ec2:DescribeSpotPriceHistory`. A machine whose price was never read has no
+actual cost, and neither then does its run or provider: an actual figure is never a partial
+sum. A report window needs prices only for the machines that lived in it.
 Other providers, and AWS machines launched before this tracking, have none either.
 
 ## Inspection

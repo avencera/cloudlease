@@ -1134,7 +1134,10 @@ mod tests {
             end: UnixMillis::new(now + mins(300)).unwrap(),
         };
         let region = AwsRegion::parse(REGION).unwrap();
-        let history = block_on(&sim, providers.spot_price_history(&region, query.clone())).unwrap();
+        // a price read is one bounded attempt that its caller retries later, as here
+        let history = (0..5)
+            .find_map(|_| block_on(&sim, providers.spot_price_history(&region, query.clone())).ok())
+            .expect("a price read answers within five tries");
         let steps = (now + mins(300)) / super::PRICE_STEP - now / super::PRICE_STEP + 1;
         assert_eq!(history.len() as u64, steps);
         assert!(history[0].timestamp.as_millis() <= now);
