@@ -55,6 +55,15 @@ describe("a Worker without phoenixNAP or Latitude.sh credentials and with broken
     expect(body.error.message).toContain("AWS_SECRET_ACCESS_KEY");
   });
 
+  it("refuses a GCP class without credentials with a clear error", async () => {
+    const response = await call("POST", "/v1/runs", CLIENT, runBody({ class: "gcp-spot" }));
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error: { code: string; message: string } };
+    expect(body.error.code).toBe("unknown_class");
+    expect(body.error.message).toContain("GCP_SERVICE_ACCOUNT_KEY");
+    expect(body.error.message).toContain("GCP_PROJECT");
+  });
+
   it("reports the missing credentials on health, since a class needs them", async () => {
     const response = await call("GET", "/v1/health", null);
     expect(response.status).toBe(503);
@@ -64,6 +73,7 @@ describe("a Worker without phoenixNAP or Latitude.sh credentials and with broken
       phoenixnap: false,
       latitude: false,
       aws: false,
+      gcp: false,
       // the spend report is optional, so an unset operator token is no failure
       operator: null,
     });

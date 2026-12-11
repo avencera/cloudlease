@@ -59,6 +59,16 @@ lto = true
 [profile.dev]
 debug = "line-tables-only"
 
+# pure-Rust RSA signing runs on every simulated GCP request in DST
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+
+[profile.dev.package.crypto-primes]
+opt-level = 3
+
+[profile.dev.package.rsa]
+opt-level = 3
+
 # the cloudlease CLI hashes and moves terabytes, so it trades the Workers' size tuning for speed
 [profile.dist]
 inherits = "release"

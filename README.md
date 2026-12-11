@@ -11,8 +11,8 @@ existed, such as leftovers from a crashed create.
 | Crate | What it holds | Runtime |
 | --- | --- | --- |
 | `cloudlease-core` | Lease, holding, tag, capacity and sweep rules. No I/O, no clock | any |
-| `cloudlease-provider` | The `CloudProvider` trait, the reaper, the owner's save, create and alarm rules over any `OwnerStore`, the sweep over any owners and gate, the DigitalOcean, phoenixNAP, Latitude.sh, AWS and Vast.ai adapters, and the `IngressPolicy` firewall extension | any, given an HTTP transport |
-| `cloudlease-worker` | workers-rs glue: the owner store and alarm over Durable Object storage, the capacity gate, the sweep's calls to owner and gate objects, and building the DigitalOcean, phoenixNAP, Latitude.sh, AWS and Vast.ai adapters from bindings | Cloudflare Workers (`worker =0.9.0`) |
+| `cloudlease-provider` | The `CloudProvider` trait, the reaper, the owner's save, create and alarm rules over any `OwnerStore`, the sweep over any owners and gate, the DigitalOcean, phoenixNAP, Latitude.sh, AWS, GCP Compute Engine and Vast.ai adapters, and the `IngressPolicy` firewall extension | any, given an HTTP transport |
+| `cloudlease-worker` | workers-rs glue: the owner store and alarm over Durable Object storage, the capacity gate, the sweep's calls to owner and gate objects, and building the DigitalOcean, phoenixNAP, Latitude.sh, AWS, GCP and Vast.ai adapters from bindings | Cloudflare Workers (`worker =0.9.0`) |
 | `cloudlease-queue` | The leased-work queue: units, leases, progress, artifacts, capability handshakes, worker profiles, managed pools with optional spend caps, the external adapter contract, and the Vast.ai profile-to-`VastInstanceSpec` conversion. Work protocols v2 and v3 match CloudDeck's byte for byte | any, including `wasm32-unknown-unknown` |
 | `cloudlease-client` | Async HTTP client for workers and operators over the work protocols, including managed bootstrap | native |
 | `cloudlease-worker-runtime` | A reusable worker loop: claim, renew, heartbeat, artifacts, observations and log push. See its [README](crates/cloudlease-worker-runtime/README.md) | native |
@@ -20,12 +20,14 @@ existed, such as leftovers from a crashed create.
 | `cloudlease-smoke` | `cloudlease-smoke`, which drives a live queue deployment over real HTTP | native |
 | `cloudlease-sim` | Deterministic simulation of the machines run objects, the sweep and the capacity gate over the real provider adapters and faulty fake provider APIs; tests only | any |
 
-`infra/` holds the AWS side as Terraform: `aws-machines` (the machines Worker's network, launch
-template and IAM user), `aws-operator` (permissions boundaries and the operator's IAM grants)
-and `aws-staging` (a private S3 bucket and a signed CloudFront distribution that machines stage
-outputs through). The `cloudlease` CLI drives the operational side of it: minting a run's
-credentials, staging and pulling (through [blob-beam](https://crates.io/crates/blob-beam),
-resumable both ways) and mounting scratch.
+`infra/` holds the cloud infrastructure as Terraform: `aws-machines` (the machines Worker's AWS
+network, launch template and IAM user), `aws-operator` (permissions boundaries and the
+operator's IAM grants), `aws-staging` (a private S3 bucket and a signed CloudFront distribution
+that machines stage outputs through), and `gcp-machines` (a single-project dedicated VPC,
+zero-privilege VM service account, and least-privilege Worker custom IAM role + service account
+guarded against wrong account/project/billing). The `cloudlease` CLI drives the operational side
+of it: minting a run's credentials, staging and pulling (through
+[blob-beam](https://crates.io/crates/blob-beam), resumable both ways) and mounting scratch.
 
 The app declares its own Durable Object classes and wraps the handlers in
 `cloudlease-worker`, so it keeps its own class names, bindings and settings.
@@ -38,7 +40,7 @@ adapter:
 
 | App | Trust | What it is |
 | --- | --- | --- |
-| `apps/machines` (`cloudlease-machines`, rules in `crates/cloudlease-machines`) | trusted | Temporary DigitalOcean, phoenixNAP, Latitude.sh and AWS Spot machines for client apps such as homebased: runs, leases renewed by the machine, a provider per machine class, spend caps, an operator spend report across runs (`GET /v1/spend`) and ntfy alerts. See its [README](apps/machines/README.md) |
+| `apps/machines` (`cloudlease-machines`, rules in `crates/cloudlease-machines`) | trusted | Temporary DigitalOcean, phoenixNAP, Latitude.sh, AWS Spot and GCP Compute Engine (Spot, On-Demand and Flex-start) machines for client apps such as homebased: runs, leases renewed by the machine, a provider per machine class, spend caps, an operator spend report across runs (`GET /v1/spend`) and ntfy alerts. See its [README](apps/machines/README.md) |
 | `apps/queue` (`cloudlease-queue`, rules in `crates/cloudlease-queue`) | untrusted | CloudDeck's leased-work queues and the managed Vast.ai and Modal worker pools that drain them, with an hourly spend gate, per-pool spend caps, a 5-minute Vast.ai label sweep and ntfy alerts. See its [README](apps/queue/README.md) |
 | `apps/queue-dashboard` | operator | The SvelteKit queue dashboard, behind Cloudflare Access, which reads `apps/queue` with the operator token. See its [README](apps/queue-dashboard/README.md) |
 | `providers/modal` | untrusted | The command-only Modal adapter `apps/queue` calls with four operations: ensure, inspect, terminate and prove absence. See its [README](providers/modal/README.md) |
@@ -123,7 +125,7 @@ data, so the compiler refuses a mismatch:
 
 | Zone | Providers | Boot data |
 | --- | --- | --- |
-| `Trusted` | DigitalOcean, phoenixNAP, Latitude.sh, AWS, and the machines app's `Providers` | `TrustedBoot`: files to write and commands to run as root, read only by the cloud account and the machine |
+| `Trusted` | DigitalOcean, phoenixNAP, Latitude.sh, AWS, GCP, and the machines app's `Providers` | `TrustedBoot`: files to write and commands to run as root, read only by the cloud account and the machine |
 | `Untrusted` | Vast.ai | `UntrustedBoot`: a digest-pinned `ImageRef`, its command, an optional pull-only `ImageLogin`, and a `BootstrapEnv` |
 
 A Vast.ai host and every holder of the account key can read an instance's image, command
@@ -210,8 +212,8 @@ the cloudlease sweep deletes only Vast.ai instances labelled with its own
 3. A cron trigger that calls `sweep::run_sweep` with a `SweepConfig` naming the owner
    namespace and the capacity object.
 4. A provider built with `digitalocean::from_env`, or `phoenixnap::from_env`,
-   `latitude::from_env` or `vast::from_env`, which return `None` when the Worker has no
-   settings for them.
+   `latitude::from_env`, `aws::from_env`, `gcp::from_env` or `vast::from_env`, which return
+   `None` when the Worker has no settings for them.
 
 ## Development
 
@@ -243,8 +245,8 @@ and is not part of `just check`.
 gate against a fake cloud, all from one seed, on a clock that jumps to the next event. The
 run objects are the real handlers of `cloudlease_machines::object`, which the Worker's `Run`
 Durable Object wraps, over simulated storage, alarms, gate and network. They create through
-the real DigitalOcean, phoenixNAP, Latitude.sh and EC2 adapters, which send their requests to
-fake provider APIs over a seeded HTTP transport, and the sweep is the same
+the real DigitalOcean, phoenixNAP, Latitude.sh, EC2 and GCP Compute Engine adapters, which send
+their requests to fake provider APIs over a seeded HTTP transport, and the sweep is the same
 `cloudlease_provider::sweep::run_sweep`. Clients open runs of a random class, ask for
 machines, renew and release leases with the token hashes the objects stored, and release
 runs. Each seed runs six simulated hours of work and four of drain.

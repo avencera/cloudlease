@@ -11,7 +11,8 @@ use cloudlease_worker::{
     aws::{self, WorkersAws},
     capacity,
     digitalocean::{self, WorkersDigitalOcean},
-    error::CloudleaseResult,
+    error::{CloudleaseError, CloudleaseResult},
+    gcp::{self, WorkersGcp},
     http::{HttpError, json_response},
     latitude::{self, WorkersLatitude},
     phoenixnap::{self, WorkersPhoenixNap},
@@ -20,13 +21,13 @@ use serde::Serialize;
 use worker::{Env, Response};
 
 use crate::{
-    AWS, CLIENT_TOKENS, CONFIG_VAR, DIGITALOCEAN, GATE_CONFIG, LATITUDE, OPERATOR_TOKEN_SHA256,
-    PHOENIXNAP,
+    AWS, CLIENT_TOKENS, CONFIG_VAR, DIGITALOCEAN, GATE_CONFIG, GCP, LATITUDE,
+    OPERATOR_TOKEN_SHA256, PHOENIXNAP,
 };
 
 /// Every provider the Worker has credentials for
 pub type MachineProviders =
-    Providers<WorkersDigitalOcean, WorkersPhoenixNap, WorkersLatitude, WorkersAws>;
+    Providers<WorkersDigitalOcean, WorkersPhoenixNap, WorkersLatitude, WorkersAws, WorkersGcp>;
 
 pub use cloudlease_machines::object::internal;
 
@@ -98,6 +99,65 @@ pub fn aws(env: &Env) -> CloudleaseResult<Option<WorkersAws>> {
     aws::from_env(env, AWS)
 }
 
+/// Builds the GCP Compute Engine adapter pinned to `GCP_PROJECT`, or `None` when no GCP
+/// credentials or pins are set
+pub fn gcp(env: &Env) -> CloudleaseResult<Option<WorkersGcp>> {
+    gcp::from_env(env, GCP)
+}
+
+/// Builds the GCP adapter and verifies it matches `gcp_launch` when GCP credentials are set
+///
+/// Fails closed if `MACHINES_CONFIG` cannot be read or if `GCP_PROJECT` /
+/// `GCP_SERVICE_ACCOUNT_EMAIL` disagrees with `gcp_launch`, so alarms, deletes, and sweeps
+/// never query the wrong project and falsely prove a live VM absent.
+pub fn pinned_gcp(env: &Env) -> CloudleaseResult<Option<WorkersGcp>> {
+    let Some(adapter) = gcp(env)? else {
+        return Ok(None);
+    };
+    let parsed = config(env).map_err(|error| {
+        CloudleaseError::Config(format!(
+            "cannot verify GCP project pin because {CONFIG_VAR} is broken: {}",
+            error.message
+        ))
+    })?;
+    if let Some(launch) = parsed.gcp_launch() {
+        verify_gcp_pin(
+            &adapter,
+            &launch.project,
+            launch.service_account_email.as_ref(),
+        )
+        .map_err(CloudleaseError::Config)?;
+    }
+
+    Ok(Some(adapter))
+}
+
+/// Checks that a built GCP adapter matches the pinned project and optional service account
+/// from `gcp_launch`
+pub fn verify_gcp_pin(
+    adapter: &WorkersGcp,
+    project: &cloudlease_provider::gcp::GcpProjectId,
+    service_account_email: Option<&cloudlease_provider::gcp::GcpServiceAccountEmail>,
+) -> Result<(), String> {
+    if adapter.project() != project {
+        return Err(format!(
+            "GCP_PROJECT ({}) does not match gcp_launch.project ({})",
+            adapter.project().as_str(),
+            project.as_str()
+        ));
+    }
+    if let Some(expected) = service_account_email
+        && adapter.service_account_email() != expected
+    {
+        return Err(format!(
+            "GCP service account ({}) does not match gcp_launch.service_account_email ({})",
+            adapter.service_account_email().as_str(),
+            expected.as_str()
+        ));
+    }
+    Ok(())
+}
+
 /// Builds the provider of every class, each from its own settings
 ///
 /// Broken settings, such as a missing DigitalOcean token or one AWS secret set without the
@@ -111,6 +171,7 @@ pub fn provider(env: &Env) -> MachineProviders {
         optional("phoenixNAP", phoenixnap(env)),
         optional("Latitude.sh", latitude(env)),
         optional("AWS", aws(env)),
+        optional("GCP", pinned_gcp(env)),
     )
 }
 
@@ -153,6 +214,19 @@ pub fn require_provider(env: &Env, name: &ClassName, class: &MachineClass) -> Re
         ProviderClass::Aws(instance) => {
             aws(env).map(|built| built.is_some_and(|aws| aws.has_region(&instance.region)))
         }
+        // the Worker's pinned project and service account must match gcp_launch
+        ProviderClass::Gcp(instance) => gcp(env).and_then(|built| match built {
+            Some(adapter) => {
+                verify_gcp_pin(
+                    &adapter,
+                    &instance.project,
+                    instance.service_account_email.as_ref(),
+                )
+                .map_err(CloudleaseError::Config)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }),
     };
     match configured {
         Ok(true) => return Ok(()),
@@ -176,6 +250,10 @@ pub fn require_provider(env: &Env, name: &ClassName, class: &MachineClass) -> Re
         ProviderClass::Aws(instance) => format!(
             "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, with {} in AWS_REGIONS",
             instance.region
+        ),
+        ProviderClass::Gcp(instance) => format!(
+            "GCP_SERVICE_ACCOUNT_KEY and GCP_PROJECT ({})",
+            instance.project.as_str()
         ),
     };
     Err(ApiError::new(

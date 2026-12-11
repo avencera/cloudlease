@@ -27,9 +27,12 @@
   "observability": { "enabled": true },
   // secrets, set with `wrangler secret put`: DIGITALOCEAN_TOKEN, CLIENT_TOKENS, NTFY_URL,
   // optionally NTFY_TOKEN, PNAP_CLIENT_ID with PNAP_CLIENT_SECRET for phoenixNAP classes,
-  // LATITUDE_API_KEY with LATITUDE_PROJECT (the project's proj_ ID) for Latitude.sh classes, and
+  // LATITUDE_API_KEY with LATITUDE_PROJECT (the project's proj_ ID) for Latitude.sh classes,
   // AWS_ACCESS_KEY_ID with AWS_SECRET_ACCESS_KEY (the cloudlease-machines IAM user from
-  // infra/aws-machines) for AWS classes, which also need the var AWS_REGIONS, and optionally
+  // infra/aws-machines) for AWS classes (which also need the var AWS_REGIONS),
+  // GCP_SERVICE_ACCOUNT_KEY with GCP_PROJECT and optional GCP_SERVICE_ACCOUNT_EMAIL (from
+  // infra/gcp-machines) for GCP classes (which also need `gcp_launch` and
+  // `MACHINES_CLASSES_GCP`; see apps/machines/wrangler.gcp.example.jsonc), and optionally
   // OPERATOR_TOKEN_SHA256, the sha256 hex of the read-only bearer of GET /v1/spend
   "vars": {
     // every resource this Worker creates or sweeps carries tags with this prefix; no other

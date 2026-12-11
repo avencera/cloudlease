@@ -832,8 +832,10 @@ dependencies = [
  "cloudlease-core",
  "cloudlease-machines",
  "cloudlease-provider",
+ "rsa",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "url",
 ]
 

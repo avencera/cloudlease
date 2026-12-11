@@ -2,6 +2,7 @@ import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeDigitalOcean } from "../../../tests/worker/test/fake-digitalocean";
 import { DEFAULT_SPOT_PRICE, FakeEc2, type Instance, instanceTags } from "./fake-ec2";
+import { FakeGcp } from "./fake-gcp";
 import { FakeLatitude } from "./fake-latitude";
 import { FakeNtfy } from "./fake-ntfy";
 import { FakePhoenixNap } from "./fake-phoenixnap";
@@ -83,6 +84,7 @@ describe("AWS Spot machines in miniflare", () => {
     new FakeLatitude().install();
     ec2 = new FakeEc2();
     ec2.install();
+    new FakeGcp().install();
     ntfy = new FakeNtfy();
     ntfy.install();
 

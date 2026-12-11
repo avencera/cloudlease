@@ -1,0 +1,76 @@
+{
+  // Starter GCP configuration for apps/machines/wrangler.jsonc.
+  //
+  // Apply infra/gcp-machines first, mint a key with infra/gcp-machines/mint-key.sh, and set:
+  //   wrangler secret put GCP_SERVICE_ACCOUNT_KEY
+  // Then paste the vars below into apps/machines/wrangler.jsonc (copying all four fields —
+  // project, service_account_email, network, and vm_service_account — from
+  // `terraform output -json class_fields`), add "MACHINES_CLASSES_GCP" to
+  // MACHINES_CONFIG.class_vars, add `gcp_launch` to MACHINES_CONFIG, and list the class names
+  // under MACHINES_CONFIG.apps.<app>.classes.
+  "GCP_PROJECT": "cloudlease-machines-example",
+  "GCP_SERVICE_ACCOUNT_EMAIL": "cloudlease-machines-worker@cloudlease-machines-example.iam.gserviceaccount.com",
+  "gcp_launch": {
+    "project": "cloudlease-machines-example",
+    "service_account_email": "cloudlease-machines-worker@cloudlease-machines-example.iam.gserviceaccount.com",
+    "network": "global/networks/cloudlease-machines",
+    "vm_service_account": "cloudlease-machines-vm@cloudlease-machines-example.iam.gserviceaccount.com",
+    "external_ip": true,
+    "image": "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64",
+    "boot_disk_type": "pd-balanced"
+  },
+  "MACHINES_CLASSES_GCP": {
+    // Hourly prices are conservative spend-cap ceilings covering compute, boot disk, local SSD,
+    // external IP, and regional/daily Spot price variation across the listed zones. Adjust if you
+    // change regions or disk sizes.
+    //
+    // Spot CPU: 4 vCPU, 16 GiB RAM, multi-zone stockout fallback
+    "gcp-n2-4c-spot": {
+      "provider": "gcp",
+      "machine_type": "n2-standard-4",
+      "zones": ["us-central1-a", "us-central1-b", "us-east1-b"],
+      "provisioning": "spot",
+      "boot_disk_gib": 50,
+      "price_per_hour_usd": "0.12",
+      "max_hours": 4
+    },
+    // On-Demand CPU: 4 vCPU, 16 GiB RAM, non-preemptible
+    "gcp-e2-4c-od": {
+      "provider": "gcp",
+      "machine_type": "e2-standard-4",
+      "zones": ["us-central1-a", "us-central1-b", "us-east1-b"],
+      "provisioning": "on_demand",
+      "boot_disk_gib": 50,
+      "price_per_hour_usd": "0.18",
+      "max_hours": 4
+    },
+    // Spot GPU: 1x NVIDIA L4 (g2-standard-4 includes its L4), 1x 375 GiB local NVMe SSD,
+    // Ubuntu 24.04 Accelerator Optimized image with pre-installed NVIDIA drivers
+    "gcp-l4-spot": {
+      "provider": "gcp",
+      "machine_type": "g2-standard-4",
+      "zones": ["us-central1-a", "us-east1-b", "us-west1-b"],
+      "provisioning": "spot",
+      "image": "projects/ubuntu-os-accelerator-images/global/images/family/ubuntu-accelerator-2404-amd64-with-nvidia-580",
+      "boot_disk_gib": 100,
+      "local_ssd_count": 1,
+      "gvnic": true,
+      "price_per_hour_usd": "0.60",
+      "max_hours": 4
+    },
+    // Flex-start GPU: 1x NVIDIA L4 queued up to 10 minutes via Dynamic Workload Scheduler,
+    // Ubuntu 24.04 Accelerator Optimized image with pre-installed NVIDIA drivers
+    "gcp-l4-flex": {
+      "provider": "gcp",
+      "machine_type": "g2-standard-4",
+      "zones": ["us-central1-a", "us-east1-b", "us-west1-b"],
+      "provisioning": "flex_start",
+      "flex_queue_secs": 600,
+      "image": "projects/ubuntu-os-accelerator-images/global/images/family/ubuntu-accelerator-2404-amd64-with-nvidia-580",
+      "boot_disk_gib": 100,
+      "gvnic": true,
+      "price_per_hour_usd": "0.80",
+      "max_hours": 4
+    }
+  }
+}

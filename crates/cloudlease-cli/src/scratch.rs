@@ -75,14 +75,20 @@ impl Display for LsblkDisk {
 #[error("lsblk listed instance store as {0:?}, which is not a /dev path")]
 pub struct NotADevice(pub String);
 
-/// Picks the instance-store disks from `lsblk -dnpo NAME,MODEL` output, in lsblk's order
+/// Picks the local NVMe scratch disks (AWS instance store or GCP local SSD) from
+/// `lsblk -dnpo NAME,MODEL` output, in lsblk's order
 ///
-/// Like `awk '/Amazon EC2 NVMe Instance Storage/ { print $1 }'`, a line counts when the model
-/// text appears anywhere in it, and its first whitespace-separated column is the device
+/// Matches AWS's `Amazon EC2 NVMe Instance Storage`, GCP's `Google EphemeralDisk`, and GCP's
+/// exact NVMe local SSD model `nvme_card` (never `nvme_card-pd` Persistent Disks).
 pub fn instance_store_disks(lsblk: &str) -> Result<Vec<LsblkDisk>, NotADevice> {
     lsblk
         .lines()
-        .filter(|line| line.contains(INSTANCE_STORE_MODEL))
+        .filter(|line| {
+            line.contains(INSTANCE_STORE_MODEL) || line.contains("Google EphemeralDisk") || {
+                let mut cols = line.split_whitespace();
+                cols.next().is_some() && cols.next() == Some("nvme_card") && cols.next().is_none()
+            }
+        })
         .map(|line| match line.split_whitespace().next() {
             Some(device) if device.starts_with("/dev/") => Ok(LsblkDisk(device.to_owned())),
             _ => Err(NotADevice(line.to_owned())),

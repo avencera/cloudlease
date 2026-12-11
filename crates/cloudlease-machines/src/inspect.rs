@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use cloudlease_core::time::UnixMillis;
-use cloudlease_provider::aws::Architecture;
+use cloudlease_provider::{aws::Architecture, gcp::GcpProvisioningModel};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -137,6 +137,57 @@ pub struct AwsSpecs {
     pub spot_max_price_usd: String,
 }
 
+/// A GCP Compute Engine VM's provisioning model, as `GET /v1/classes` reports it
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GcpProvisioningView {
+    /// A Spot VM
+    Spot,
+    /// An On-Demand VM
+    OnDemand,
+    /// A Flex-start VM from the Dynamic Workload Scheduler
+    FlexStart,
+}
+
+/// An N1 VM's attached GPU accelerator, as `GET /v1/classes` reports it
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct GcpAcceleratorView {
+    /// The accelerator type, such as `nvidia-tesla-t4`
+    #[serde(rename = "type")]
+    pub accelerator_type: String,
+    /// How many GPUs
+    pub count: u8,
+}
+
+/// A GCP Compute Engine class's machine
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct GcpSpecs {
+    /// The pinned GCP project
+    pub project: String,
+    /// The explicit machine type, such as `n2-standard-8` or `g2-standard-4`
+    pub machine_type: String,
+    /// The ordered zones tried on stockout
+    pub zones: Vec<String>,
+    /// Spot, On-Demand or Flex-start
+    pub provisioning: GcpProvisioningView,
+    /// How long a Flex-start request waits for capacity, in seconds; absent for Spot and On-Demand
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flex_queue_secs: Option<u32>,
+    /// Optional attached GPU accelerator (for N1 types)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accelerator: Option<GcpAcceleratorView>,
+    /// The boot image
+    pub image: String,
+    /// The boot disk size, in GiB
+    pub boot_disk_gib: u32,
+    /// The boot disk type, such as `pd-balanced` or `hyperdisk-balanced`
+    pub boot_disk_type: String,
+    /// Local NVMe SSDs attached as scratch disks
+    pub local_ssd_count: u8,
+    /// Whether the network interface uses gVNIC
+    pub gvnic: bool,
+}
+
 /// The provider of a class and the machine it asks that provider for
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "provider", content = "specs")]
@@ -153,6 +204,9 @@ pub enum ClassSpecs {
     /// An AWS Spot instance
     #[serde(rename = "aws")]
     Aws(AwsSpecs),
+    /// A GCP Compute Engine VM
+    #[serde(rename = "gcp")]
+    Gcp(GcpSpecs),
 }
 
 impl ClassSpecs {
@@ -164,6 +218,7 @@ impl ClassSpecs {
             Self::PhoenixNap(_) => ProviderName::PhoenixNap,
             Self::Latitude(_) => ProviderName::Latitude,
             Self::Aws(_) => ProviderName::Aws,
+            Self::Gcp(_) => ProviderName::Gcp,
         }
     }
 
@@ -221,6 +276,31 @@ impl ClassSpecs {
                     pools: pools.len(),
                     root_volume_gib: class.root_volume.size_gib().get(),
                     spot_max_price_usd: class.spot_max_price.as_str().to_owned(),
+                })
+            }
+            ProviderClass::Gcp(class) => {
+                let (provisioning, flex_queue_secs) = match class.provisioning {
+                    GcpProvisioningModel::Spot => (GcpProvisioningView::Spot, None),
+                    GcpProvisioningModel::OnDemand => (GcpProvisioningView::OnDemand, None),
+                    GcpProvisioningModel::FlexStart(queue) => {
+                        (GcpProvisioningView::FlexStart, Some(queue.as_secs()))
+                    }
+                };
+                Self::Gcp(GcpSpecs {
+                    project: class.project.as_str().to_owned(),
+                    machine_type: class.machine_type.as_str().to_owned(),
+                    zones: strings(class.zones.as_slice(), |zone| zone.as_str()),
+                    provisioning,
+                    flex_queue_secs,
+                    accelerator: class.accelerator.as_ref().map(|acc| GcpAcceleratorView {
+                        accelerator_type: acc.accelerator_type.as_str().to_owned(),
+                        count: acc.count.get(),
+                    }),
+                    image: class.source_image.as_str().to_owned(),
+                    boot_disk_gib: class.boot_disk.size_gib(),
+                    boot_disk_type: class.boot_disk.disk_type().api_name().to_owned(),
+                    local_ssd_count: class.local_ssd_count,
+                    gvnic: class.network.gvnic,
                 })
             }
         }
@@ -669,6 +749,65 @@ mod tests {
         // the report reads back as the same typed value
         let parsed: ClassesReport = serde_json::from_value(json).unwrap();
         assert_eq!(parsed, report);
+    }
+
+    #[test]
+    fn a_gcp_class_reports_its_provisioning_accelerator_and_disks() {
+        let mut raw = sample();
+        raw["gcp_launch"] = json!({
+            "project": "my-gcp-project",
+            "network": "global/networks/cloudlease-machines",
+            "vm_service_account": "cloudlease-vm@my-gcp-project.iam.gserviceaccount.com",
+            "image": "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64",
+        });
+        raw["classes"]["gcp-l4-flex"] = json!({
+            "provider": "gcp",
+            "machine_type": "g2-standard-4",
+            "zones": ["us-central1-a", "us-east1-b"],
+            "provisioning": "flex_start",
+            "flex_queue_secs": 300,
+            "accelerator": { "type": "nvidia-l4", "count": 1 },
+            "boot_disk_gib": 100,
+            "local_ssd_count": 1,
+            "gvnic": true,
+            "price_per_hour_usd": "0.70",
+            "max_hours": 4,
+        });
+        raw["apps"]["homebased"]["classes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("gcp-l4-flex"));
+        let cfg = MachinesConfig::parse(&raw.to_string(), hourly_cap()).unwrap();
+        let report = ClassesReport::build(&cfg, AccessScope::Operator, "0.1.0".into());
+
+        let gcp = report
+            .classes
+            .iter()
+            .find(|class| class.name.as_str() == "gcp-l4-flex")
+            .expect("gcp-l4-flex listed");
+        assert_eq!(gcp.provider(), ProviderName::Gcp);
+        let ClassSpecs::Gcp(specs) = &gcp.specs else {
+            panic!("expected GCP specs");
+        };
+        assert_eq!(specs.project, "my-gcp-project");
+        assert_eq!(specs.machine_type, "g2-standard-4");
+        assert_eq!(specs.zones, ["us-central1-a", "us-east1-b"]);
+        assert_eq!(specs.flex_queue_secs, Some(300));
+        assert_eq!(
+            specs
+                .accelerator
+                .as_ref()
+                .map(|acc| (acc.accelerator_type.as_str(), acc.count)),
+            Some(("nvidia-l4", 1))
+        );
+        assert_eq!(specs.boot_disk_gib, 100);
+        assert_eq!(specs.boot_disk_type, "pd-balanced");
+        assert_eq!(specs.local_ssd_count, 1);
+        assert!(specs.gvnic);
+
+        let wire = serde_json::to_value(&report).unwrap();
+        let round_trip: ClassesReport = serde_json::from_value(wire).unwrap();
+        assert_eq!(round_trip, report);
     }
 
     #[test]

@@ -1,13 +1,7 @@
 #!/bin/sh
-# Mounts build scratch at /scratch (or $1), as root, when a machine's boot data asks for
-# prepare.scratch; cloudlease installs it as /usr/local/sbin/cloudlease-scratch.
-#
-# Every local NVMe instance-store disk of an AWS type is striped into one RAID 0 array (a
-# single disk is used as is) and formatted ext4. A type without instance store, such as c8a or
-# c7a, and any other provider's machine get a plain directory on the root volume instead, so
-# one boot works for every type a class offers.
-# Instance store is erased when the instance stops or terminates, which a one-time Spot
-# machine only does at its end, so nothing on it outlives the lease.
+# Mounts build scratch at /scratch (or $1), as root, when prepare.scratch is set;
+# installed as /usr/local/sbin/cloudlease-scratch. Stripes local NVMe scratch disks
+# (AWS instance store or GCP local SSD) into RAID 0 ext4, or uses a root directory.
 set -eu
 
 mount_point=${1:-/scratch}
@@ -16,10 +10,20 @@ if mountpoint -q "$mount_point"; then
 	exit 0
 fi
 
-# EC2 reports instance-store disks with this model and EBS volumes as Amazon Elastic Block
-# Store, so the root volume is never picked up; lsblk runs alone so its failure stops us
+# EC2 instance store: "Amazon EC2 NVMe Instance Storage" (not EBS).
+# GCP local SSD: exact model "nvme_card" (not "nvme_card-pd") or "Google EphemeralDisk",
+# with /dev/disk/by-id/google-local-nvme-ssd-* fallback. lsblk runs alone so failure stops us.
 devices=$(lsblk -dnpo NAME,MODEL)
-disks=$(printf '%s\n' "$devices" | awk '/Amazon EC2 NVMe Instance Storage/ { print $1 }')
+disks=$(printf '%s\n' "$devices" | awk '/Amazon EC2 NVMe Instance Storage|Google EphemeralDisk/ || ($2 == "nvme_card" && NF == 2) { print $1 }')
+if [ -z "$disks" ]; then
+	for link in /dev/disk/by-id/google-local-nvme-ssd-*; do
+		[ -e "$link" ] || continue
+		case "$link" in *-part*) continue ;; esac
+		dev=$(readlink -f "$link") || continue
+		disks=$(printf '%s\n%s' "$disks" "$dev")
+	done
+	disks=$(printf '%s\n' "$disks" | awk 'NF && !seen[$0]++')
+fi
 count=$(printf '%s\n' "$disks" | grep -c . || true)
 
 mkdir -p "$mount_point"

@@ -3,6 +3,7 @@
 
 pub(crate) mod aws;
 pub(crate) mod digitalocean;
+pub(crate) mod gcp;
 pub(crate) mod latitude;
 pub(crate) mod phoenixnap;
 
@@ -29,6 +30,7 @@ pub(crate) type SimProviders = Providers<
     PhoenixNap<SimHttp, SimRuntime>,
     Latitude<SimHttp, SimRuntime>,
     aws::SimAws,
+    gcp::SharedGcp,
 >;
 
 /// Builds the providers whose requests leave through `owner`'s output gate, or through none
@@ -85,11 +87,13 @@ pub(crate) fn providers(sim: &Sim, owner: Option<&OwnerId>) -> SimProviders {
     );
 
     let aws = aws::SimAws::new(http(Rc::new(aws::Ec2Api)), runtime);
+    let gcp = gcp::cached_provider(sim, owner);
 
     Providers::new(
         Optional::Configured(digitalocean),
         Optional::Configured(phoenixnap),
         Optional::Configured(latitude),
         Optional::Configured(aws),
+        Optional::Configured(gcp),
     )
 }

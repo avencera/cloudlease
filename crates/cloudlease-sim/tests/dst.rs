@@ -83,6 +83,10 @@ fn fixed_seeds_hold_every_invariant() {
         lost(|count| count.ec2) > 0,
         "no EC2 launch lost its response"
     );
+    assert!(
+        lost(|count| count.gcp) > 0,
+        "no GCP create lost its response"
+    );
     for (name, count) in [
         (
             "duplicated request",
@@ -329,11 +333,13 @@ fn the_sweep_removes_twins_of_a_create_delivered_twice() {
         twins.phoenixnap += made.phoenixnap;
         twins.latitude += made.latitude;
         twins.ec2 += made.ec2;
+        twins.gcp += made.gcp;
     }
 
     assert!(twins.digitalocean > 0, "no droplet twin: {twins:?}");
     assert!(twins.phoenixnap > 0, "no phoenixNAP twin: {twins:?}");
     assert!(twins.latitude > 0, "no Latitude.sh twin: {twins:?}");
-    // a launch's client token makes a repeated CreateFleet return the first answer
+    // a launch's client token / requestId makes repeated EC2 and GCP creates return the first answer
     assert_eq!(twins.ec2, 0, "{twins:?}");
+    assert_eq!(twins.gcp, 0, "{twins:?}");
 }

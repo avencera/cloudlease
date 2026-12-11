@@ -29,7 +29,7 @@ use crate::{
 };
 
 const MACHINES_POINTER: &str = "temporary cloud machines (DigitalOcean, phoenixNAP, Latitude.sh, \
-                                AWS) are rented with `homebased pool`; list classes with \
+                                AWS, GCP) are rented with `homebased pool`; list classes with \
                                 `cloudlease machines classes` and runs with `cloudlease machines \
                                 runs`";
 const QUEUE_POINTER: &str = "Vast.ai and Modal managed queue pools are under `cloudlease queue \
