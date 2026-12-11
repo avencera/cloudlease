@@ -23,7 +23,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    num::{NonZeroU16, NonZeroU32, NonZeroU64},
+    num::{NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64},
     time::Duration,
 };
 
@@ -39,6 +39,12 @@ use cloudlease_provider::{
         UserData,
     },
     digitalocean::{BootScript, DropletImage, Slug},
+    gcp::{
+        GcpAccelerator, GcpAcceleratorType, GcpBootDisk, GcpDiskType, GcpFlexQueue,
+        GcpHyperdiskPerformance, GcpImageRef, GcpMachineType, GcpNetworkConfig, GcpNetworkName,
+        GcpProjectId, GcpProvisioningModel, GcpServiceAccountEmail, GcpStartupScript, GcpZone,
+        GcpZones, MIN_FLEX_RUN_DURATION,
+    },
     latitude,
     phoenixnap::{Location, OsImage, ServerType, SshKeyIds},
 };
@@ -80,6 +86,14 @@ pub const LATITUDE_BOOT_GRACE: Duration = Duration::from_secs(15 * 60);
 /// A Spot instance from a stock Ubuntu AMI is usually running a minute after launch and
 /// has run its user data a minute or two later.
 pub const AWS_BOOT_GRACE: Duration = Duration::from_secs(8 * 60);
+
+/// The boot grace of a GCP class that sets none (before adding any queued Flex-start wait)
+///
+/// A Compute Engine VM from a stock Ubuntu image is usually running within a minute or two.
+pub const GCP_BOOT_GRACE: Duration = Duration::from_secs(8 * 60);
+
+/// The most attachable local NVMe SSD partitions Compute Engine allows on one VM
+pub const MAX_GCP_LOCAL_SSDS: u8 = 24;
 
 /// The root device of Canonical's Ubuntu AMIs, used when an AWS class names none
 pub const UBUNTU_ROOT_DEVICE: &str = "/dev/sda1";
@@ -140,6 +154,9 @@ struct RawConfig {
     // keyed by region; every AWS class of the region launches with these
     #[serde(default)]
     aws_launch: BTreeMap<String, RawAwsLaunch>,
+    // single pinned GCP project and VPC; every GCP class launches with these
+    #[serde(default)]
+    gcp_launch: Option<RawGcpLaunch>,
     #[serde(default)]
     class_vars: Vec<String>,
     classes: UniqueClasses,
@@ -315,6 +332,96 @@ struct RawAwsZone {
     subnet_id: String,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
+// the class_fields output of infra/gcp-machines, plus optional launch defaults
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGcpLaunch {
+    project: String,
+    #[serde(default)]
+    service_account_email: Option<String>,
+    network: String,
+    #[serde(default)]
+    subnetwork: Option<String>,
+    #[serde(default)]
+    vm_service_account: Option<String>,
+    #[serde(default = "default_true")]
+    external_ip: bool,
+    #[serde(default)]
+    image: Option<String>,
+    #[serde(default)]
+    boot_disk_type: Option<RawGcpDiskType>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGcpClass {
+    machine_type: String,
+    zones: Vec<String>,
+    provisioning: RawGcpProvisioning,
+    #[serde(default)]
+    flex_queue_secs: Option<u32>,
+    #[serde(default)]
+    accelerator: Option<RawGcpAccelerator>,
+    #[serde(default)]
+    image: Option<String>,
+    boot_disk_gib: u32,
+    #[serde(default)]
+    boot_disk_type: Option<RawGcpDiskType>,
+    #[serde(default)]
+    boot_disk_iops: Option<NonZeroU32>,
+    #[serde(default)]
+    boot_disk_throughput_mibps: Option<NonZeroU32>,
+    #[serde(default)]
+    local_ssd_count: u8,
+    #[serde(default)]
+    gvnic: bool,
+    #[serde(default)]
+    boot_grace_secs: Option<u64>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawGcpProvisioning {
+    Spot,
+    OnDemand,
+    FlexStart,
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+enum RawGcpDiskType {
+    PdBalanced,
+    PdSsd,
+    PdStandard,
+    HyperdiskBalanced,
+}
+
+impl RawGcpDiskType {
+    const fn default_disk_type(self) -> GcpDiskType {
+        match self {
+            Self::PdBalanced => GcpDiskType::PdBalanced,
+            Self::PdSsd => GcpDiskType::PdSsd,
+            Self::PdStandard => GcpDiskType::PdStandard,
+            Self::HyperdiskBalanced => GcpDiskType::HyperdiskBalanced(GcpHyperdiskPerformance {
+                provisioned_iops: None,
+                provisioned_throughput_mibps: None,
+            }),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGcpAccelerator {
+    #[serde(rename = "type")]
+    accelerator_type: String,
+    count: NonZeroU8,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawApp {
@@ -397,6 +504,62 @@ pub struct AwsClass {
     pub spot_max_price: SpotMaxPrice,
 }
 
+/// The single pinned GCP project, VPC and launch defaults every GCP class shares
+///
+/// Mirrors `terraform output -json class_fields` from `infra/gcp-machines`, plus optional
+/// image, disk type and network defaults.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GcpLaunch {
+    /// The single pinned GCP project every GCP class launches into
+    pub project: GcpProjectId,
+    /// Optional extra pin for the Worker's own service account email
+    pub service_account_email: Option<GcpServiceAccountEmail>,
+    /// The VPC network name in the pinned project
+    pub network: GcpNetworkName,
+    /// Optional subnetwork name in each zone's region
+    pub subnetwork: Option<GcpNetworkName>,
+    /// Optional zero-privilege VM runtime service account in the pinned project
+    pub vm_service_account: Option<GcpServiceAccountEmail>,
+    /// Whether VMs get an ephemeral public IPv4 address
+    pub external_ip: bool,
+    /// Optional default boot image for GCP classes that omit `image`
+    pub image: Option<GcpImageRef>,
+    /// Optional default boot disk type for GCP classes that omit `boot_disk_type`
+    pub boot_disk_type: Option<GcpDiskType>,
+}
+
+/// A GCP Compute Engine VM, billed per second (minimum 60 seconds)
+///
+/// Launches a Spot, On-Demand or Flex-start VM into the single pinned project from
+/// `gcp_launch`, trying its ordered `zones` in turn on stockout. Its boot disk and local
+/// NVMe SSDs are deleted with the VM, and Compute Engine deletes it at `maxRunDuration` as a
+/// backstop even if every sweep fails.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GcpClass {
+    /// The single pinned GCP project, from `gcp_launch`
+    pub project: GcpProjectId,
+    /// Optional pinned Worker service account email, from `gcp_launch`
+    pub service_account_email: Option<GcpServiceAccountEmail>,
+    /// The explicit machine type, such as `n2-standard-8` or `g2-standard-4`
+    pub machine_type: GcpMachineType,
+    /// The ordered zones tried in turn on stockout
+    pub zones: GcpZones,
+    /// Spot, On-Demand or Flex-start (immediate or queued)
+    pub provisioning: GcpProvisioningModel,
+    /// Optional GPU accelerator attached to an N1 VM
+    pub accelerator: Option<GcpAccelerator>,
+    /// The boot image
+    pub source_image: GcpImageRef,
+    /// The boot disk, deleted with the VM
+    pub boot_disk: GcpBootDisk,
+    /// Local NVMe SSDs attached as scratch disks
+    pub local_ssd_count: u8,
+    /// The network interface in the pinned project
+    pub network: GcpNetworkConfig,
+    /// Optional zero-privilege VM runtime service account in the pinned project
+    pub vm_service_account: Option<GcpServiceAccountEmail>,
+}
+
 /// The provider a class uses and the machine it asks that provider for
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProviderClass {
@@ -408,6 +571,8 @@ pub enum ProviderClass {
     Latitude(LatitudeClass),
     /// An AWS Spot instance
     Aws(AwsClass),
+    /// A GCP Compute Engine VM
+    Gcp(GcpClass),
 }
 
 impl ProviderClass {
@@ -419,16 +584,18 @@ impl ProviderClass {
             Self::PhoenixNap(_) => ProviderName::PhoenixNap,
             Self::Latitude(_) => ProviderName::Latitude,
             Self::Aws(_) => ProviderName::Aws,
+            Self::Gcp(_) => ProviderName::Gcp,
         }
     }
 
     /// Returns what the boot script records about the machine before the client's files:
-    /// on AWS the instance type, zone and architecture EC2 chose among the class's pools
+    /// on AWS and GCP the instance type, zone and architecture read from instance metadata
     #[must_use]
     pub const fn machine_report(&self) -> MachineReport {
         match self {
             Self::DigitalOcean(_) | Self::PhoenixNap(_) | Self::Latitude(_) => MachineReport::None,
             Self::Aws(_) => MachineReport::Aws,
+            Self::Gcp(_) => MachineReport::Gcp,
         }
     }
 
@@ -447,6 +614,10 @@ impl ProviderClass {
                 .map_err(|_| BootError::UserDataTooLarge),
             // EC2 takes at most 16 KiB of user data before its base64 encoding
             Self::Aws(_) => UserData::parse(script.as_str())
+                .map(drop)
+                .map_err(|_| BootError::UserDataTooLarge),
+            // Compute Engine takes at most 256 KiB of startup-script metadata
+            Self::Gcp(_) => GcpStartupScript::parse(script.as_str())
                 .map(drop)
                 .map_err(|_| BootError::UserDataTooLarge),
         }
@@ -566,6 +737,7 @@ pub struct MachinesConfig {
     /// The configured `HOURLY_SPEND_CAP_CENTS` the classes were checked against; the gate's
     /// override may hold it lower
     pub hourly_spend_cap: CapacityLimit,
+    gcp_launch: Option<GcpLaunch>,
     classes: BTreeMap<ClassName, MachineClass>,
     apps: BTreeMap<AppName, BTreeSet<ClassName>>,
 }
@@ -630,10 +802,12 @@ impl MachinesConfig {
                 Ok((region, launch))
             })
             .collect::<Result<BTreeMap<_, _>, ConfigError>>()?;
+        let gcp_launch = raw.gcp_launch.map(gcp_launch).transpose()?;
         let defaults = ClassDefaults {
             heartbeat_ttl,
             digitalocean_boot_grace,
             aws_launch: &aws_launch,
+            gcp_launch: gcp_launch.as_ref(),
             caps: Caps {
                 hourly: hourly_cap,
                 run: run_spend_cap,
@@ -670,9 +844,16 @@ impl MachinesConfig {
             run_spend_cap,
             heartbeat_ttl,
             hourly_spend_cap: hourly_cap,
+            gcp_launch,
             classes,
             apps,
         })
+    }
+
+    /// Returns the pinned GCP launch configuration, when `gcp_launch` is set
+    #[must_use]
+    pub const fn gcp_launch(&self) -> Option<&GcpLaunch> {
+        self.gcp_launch.as_ref()
     }
 
     /// Returns every provider some class uses
@@ -780,6 +961,7 @@ struct ClassDefaults<'a> {
     heartbeat_ttl: Duration,
     digitalocean_boot_grace: Duration,
     aws_launch: &'a BTreeMap<AwsRegion, AwsLaunch>,
+    gcp_launch: Option<&'a GcpLaunch>,
     caps: Caps,
 }
 
@@ -917,7 +1099,7 @@ fn machine_class(
         Some(value) => ProviderName::deserialize(value).map_err(|_| {
             ConfigError::invalid(
                 field("provider"),
-                "must be digitalocean, phoenixnap, latitude or aws",
+                "must be digitalocean, phoenixnap, latitude, aws or gcp",
             )
         })?,
     };
@@ -927,6 +1109,7 @@ fn machine_class(
         .filter_map(|key| raw.remove_entry(*key))
         .collect();
     let common: RawCommon = parse_class(name, Value::Object(common))?;
+    let max_lifetime = hours(&field("max_hours"), common.max_hours)?;
     let raw = Value::Object(raw);
 
     let (provider, billing, boot_grace) = match provider {
@@ -954,6 +1137,16 @@ fn machine_class(
             Billing::AWS,
             AWS_BOOT_GRACE,
         ),
+        ProviderName::Gcp => {
+            let (class, boot_grace) = gcp_class(
+                name,
+                parse_class(name, raw)?,
+                defaults.gcp_launch,
+                defaults.heartbeat_ttl,
+                max_lifetime,
+            )?;
+            (ProviderClass::Gcp(class), Billing::GCP, boot_grace)
+        }
     };
 
     let price_per_hour = MicroUsd::parse_dollars(&common.price_per_hour_usd)
@@ -1024,7 +1217,7 @@ fn machine_class(
         gate_units,
         billing,
         heartbeat,
-        max_lifetime: hours(&field("max_hours"), common.max_hours)?,
+        max_lifetime,
         needs_raised_cap: common.needs_raised_cap,
     };
     heartbeat
@@ -1187,6 +1380,237 @@ fn aws_class(
         spot_max_price: SpotMaxPrice::parse(raw.spot_max_price_usd)
             .map_err(invalid("spot_max_price_usd"))?,
     })
+}
+
+fn gcp_launch(raw: RawGcpLaunch) -> Result<GcpLaunch, ConfigError> {
+    let field = |key: &str| format!("gcp_launch.{key}");
+    let invalid = |key: &str| {
+        let field = field(key);
+        move |error: cloudlease_provider::error::ProviderError| {
+            ConfigError::invalid(field, error.message())
+        }
+    };
+
+    let project = GcpProjectId::parse(raw.project).map_err(invalid("project"))?;
+    let service_account_email = raw
+        .service_account_email
+        .map(|email| {
+            let email =
+                GcpServiceAccountEmail::parse(email).map_err(invalid("service_account_email"))?;
+            if !email.belongs_to(&project) {
+                return Err(ConfigError::invalid(
+                    field("service_account_email"),
+                    format!("must belong to project {}", project.as_str()),
+                ));
+            }
+            Ok(email)
+        })
+        .transpose()?;
+    // accept either a bare VPC name or the partial GCE path `global/networks/<name>` that
+    // `infra/gcp-machines` outputs; stripping once rejects `projects/...` and nested paths
+    let network_name = raw
+        .network
+        .strip_prefix("global/networks/")
+        .unwrap_or(&raw.network);
+    let network = GcpNetworkName::parse(network_name).map_err(invalid("network"))?;
+    let subnetwork = raw
+        .subnetwork
+        .map(|name| GcpNetworkName::parse(name).map_err(invalid("subnetwork")))
+        .transpose()?;
+    let vm_service_account = raw
+        .vm_service_account
+        .map(|email| {
+            let email =
+                GcpServiceAccountEmail::parse(email).map_err(invalid("vm_service_account"))?;
+            if !email.belongs_to(&project) {
+                return Err(ConfigError::invalid(
+                    field("vm_service_account"),
+                    format!("must belong to project {}", project.as_str()),
+                ));
+            }
+            Ok(email)
+        })
+        .transpose()?;
+    let image = raw
+        .image
+        .map(|image| GcpImageRef::parse(image).map_err(invalid("image")))
+        .transpose()?;
+    let boot_disk_type = raw.boot_disk_type.map(RawGcpDiskType::default_disk_type);
+
+    Ok(GcpLaunch {
+        project,
+        service_account_email,
+        network,
+        subnetwork,
+        vm_service_account,
+        external_ip: raw.external_ip,
+        image,
+        boot_disk_type,
+    })
+}
+
+fn gcp_class(
+    name: &ClassName,
+    raw: RawGcpClass,
+    launch: Option<&GcpLaunch>,
+    heartbeat_ttl: Duration,
+    max_lifetime: Duration,
+) -> Result<(GcpClass, Duration), ConfigError> {
+    let field = |key: &str| format!("classes.{name}.{key}");
+    let invalid = |key: &str| {
+        let field = field(key);
+        move |error: cloudlease_provider::error::ProviderError| {
+            ConfigError::invalid(field, error.message())
+        }
+    };
+
+    let launch = launch.ok_or_else(|| {
+        ConfigError::invalid(
+            field("provider"),
+            "gcp_launch must be configured for gcp classes",
+        )
+    })?;
+    let machine_type = GcpMachineType::parse(raw.machine_type).map_err(invalid("machine_type"))?;
+    let zones = raw
+        .zones
+        .into_iter()
+        .map(|zone| GcpZone::parse(zone).map_err(invalid("zones")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let zones = GcpZones::new(zones).map_err(invalid("zones"))?;
+
+    let provisioning = match (raw.provisioning, raw.flex_queue_secs) {
+        (RawGcpProvisioning::Spot, None) => GcpProvisioningModel::Spot,
+        (RawGcpProvisioning::OnDemand, None) => GcpProvisioningModel::OnDemand,
+        (RawGcpProvisioning::Spot | RawGcpProvisioning::OnDemand, Some(_)) => {
+            return Err(ConfigError::invalid(
+                field("flex_queue_secs"),
+                "is allowed only when provisioning is flex_start",
+            ));
+        }
+        (RawGcpProvisioning::FlexStart, None | Some(0)) => {
+            GcpProvisioningModel::FlexStart(GcpFlexQueue::IMMEDIATE)
+        }
+        (RawGcpProvisioning::FlexStart, Some(seconds)) => {
+            let queue = GcpFlexQueue::new(Duration::from_secs(u64::from(seconds)))
+                .map_err(invalid("flex_queue_secs"))?;
+            GcpProvisioningModel::FlexStart(queue)
+        }
+    };
+
+    if let GcpProvisioningModel::FlexStart(queue) = provisioning {
+        let queue_duration = Duration::from_secs(u64::from(queue.as_secs()));
+        let minimum = queue_duration.saturating_add(MIN_FLEX_RUN_DURATION);
+        if max_lifetime < minimum {
+            return Err(ConfigError::invalid(
+                field("max_hours"),
+                format!(
+                    "must leave at least {} minutes after flex_queue_secs ({} seconds)",
+                    MIN_FLEX_RUN_DURATION.as_secs() / 60,
+                    queue.as_secs()
+                ),
+            ));
+        }
+    }
+
+    let accelerator = raw
+        .accelerator
+        .map(|acc| {
+            Ok(GcpAccelerator {
+                accelerator_type: GcpAcceleratorType::parse(acc.accelerator_type)
+                    .map_err(invalid("accelerator.type"))?,
+                count: acc.count,
+            })
+        })
+        .transpose()?;
+    let source_image = match raw.image {
+        Some(image) => GcpImageRef::parse(image).map_err(invalid("image"))?,
+        None => launch.image.clone().ok_or_else(|| {
+            ConfigError::invalid(field("image"), "must be set on the class or in gcp_launch")
+        })?,
+    };
+
+    let base_disk_type = raw
+        .boot_disk_type
+        .map(RawGcpDiskType::default_disk_type)
+        .or(launch.boot_disk_type)
+        .unwrap_or(GcpDiskType::PdBalanced);
+    let disk_type = match (
+        base_disk_type,
+        raw.boot_disk_iops,
+        raw.boot_disk_throughput_mibps,
+    ) {
+        (GcpDiskType::HyperdiskBalanced(_), iops, throughput) => {
+            GcpDiskType::HyperdiskBalanced(GcpHyperdiskPerformance {
+                provisioned_iops: iops.map(NonZeroU32::get),
+                provisioned_throughput_mibps: throughput.map(NonZeroU32::get),
+            })
+        }
+        (_, Some(_), _) => {
+            return Err(ConfigError::invalid(
+                field("boot_disk_iops"),
+                "is allowed only when boot_disk_type is hyperdisk-balanced",
+            ));
+        }
+        (_, _, Some(_)) => {
+            return Err(ConfigError::invalid(
+                field("boot_disk_throughput_mibps"),
+                "is allowed only when boot_disk_type is hyperdisk-balanced",
+            ));
+        }
+        (disk_type, None, None) => disk_type,
+    };
+    let boot_disk =
+        GcpBootDisk::new(raw.boot_disk_gib, disk_type).map_err(invalid("boot_disk_gib"))?;
+
+    if raw.local_ssd_count > MAX_GCP_LOCAL_SSDS {
+        return Err(ConfigError::invalid(
+            field("local_ssd_count"),
+            format!("must be at most {MAX_GCP_LOCAL_SSDS}"),
+        ));
+    }
+
+    let queue_wait = provisioning.queue().map_or(Duration::ZERO, |queue| {
+        Duration::from_secs(u64::from(queue.as_secs()))
+    });
+    let boot_grace = match raw.boot_grace_secs {
+        Some(seconds) => {
+            let grace = Duration::from_secs(seconds);
+            let min_grace = queue_wait.saturating_add(heartbeat_ttl);
+            if !queue_wait.is_zero() && grace < min_grace {
+                return Err(ConfigError::invalid(
+                    field("boot_grace_secs"),
+                    format!(
+                        "must be at least {} seconds to cover flex_queue_secs plus heartbeat_ttl_secs",
+                        min_grace.as_secs()
+                    ),
+                ));
+            }
+            grace
+        }
+        None => GCP_BOOT_GRACE.saturating_add(queue_wait),
+    };
+
+    Ok((
+        GcpClass {
+            project: launch.project.clone(),
+            service_account_email: launch.service_account_email.clone(),
+            machine_type,
+            zones,
+            provisioning,
+            accelerator,
+            source_image,
+            boot_disk,
+            local_ssd_count: raw.local_ssd_count,
+            network: GcpNetworkConfig {
+                network: launch.network.clone(),
+                subnetwork: launch.subnetwork.clone(),
+                assign_public_ip: launch.external_ip,
+                gvnic: raw.gvnic,
+            },
+            vm_service_account: launch.vm_service_account.clone(),
+        },
+        boot_grace,
+    ))
 }
 
 fn requirements(
@@ -2088,5 +2512,195 @@ pub(crate) mod tests {
             "$1.25 an hour fits HOURLY_SPEND_CAP_CENTS 125 and run_spend_cap_usd $25.00; \
              remove the mark",
         );
+    }
+
+    #[test]
+    fn gcp_launch_and_classes_parse_spot_on_demand_and_flex_start() {
+        let mut config = sample();
+        config["gcp_launch"] = json!({
+            "project": "cl-gcp-project",
+            "service_account_email": "cloudlease-worker@cl-gcp-project.iam.gserviceaccount.com",
+            "network": "global/networks/cloudlease-machines",
+            "vm_service_account": "cloudlease-vm@cl-gcp-project.iam.gserviceaccount.com",
+            "image": "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64",
+            "boot_disk_type": "pd-balanced"
+        });
+        config["classes"]["gcp-spot"] = json!({
+            "provider": "gcp",
+            "machine_type": "g2-standard-4",
+            "zones": ["us-central1-a", "us-east1-b"],
+            "provisioning": "spot",
+            "boot_disk_gib": 100,
+            "local_ssd_count": 1,
+            "gvnic": true,
+            "price_per_hour_usd": "0.35",
+            "max_hours": 6
+        });
+        config["classes"]["gcp-od"] = json!({
+            "provider": "gcp",
+            "machine_type": "n1-standard-8",
+            "zones": ["us-central1-a"],
+            "provisioning": "on_demand",
+            "accelerator": { "type": "nvidia-tesla-t4", "count": 1 },
+            "boot_disk_gib": 50,
+            "boot_disk_type": "hyperdisk-balanced",
+            "boot_disk_iops": 4000,
+            "boot_disk_throughput_mibps": 250,
+            "price_per_hour_usd": "0.80",
+            "max_hours": 4
+        });
+        config["classes"]["gcp-flex"] = json!({
+            "provider": "gcp",
+            "machine_type": "a3-highgpu-1g",
+            "zones": ["us-central1-a", "us-west1-b"],
+            "provisioning": "flex_start",
+            "flex_queue_secs": 600,
+            "boot_disk_gib": 200,
+            "price_per_hour_usd": "2.50",
+            "max_hours": 4
+        });
+        config["apps"]["homebased"]["classes"] =
+            json!(["do-c16", "gcp-spot", "gcp-od", "gcp-flex"]);
+
+        let parsed = MachinesConfig::parse(&config.to_string(), hourly_cap()).unwrap();
+        let launch = parsed.gcp_launch().unwrap();
+        assert_eq!(launch.project.as_str(), "cl-gcp-project");
+        assert_eq!(launch.network.as_str(), "cloudlease-machines");
+        assert!(launch.external_ip);
+
+        let homebased = AppName::parse("homebased").unwrap();
+        let spot = parsed
+            .class_for(&homebased, &ClassName::parse("gcp-spot").unwrap())
+            .unwrap();
+        assert_eq!(spot.billing, Billing::GCP);
+        assert_eq!(spot.heartbeat.boot_grace(), Duration::from_secs(480));
+        let ProviderClass::Gcp(gcp) = &spot.provider else {
+            panic!("gcp-spot is a GCP class");
+        };
+        assert_eq!(gcp.machine_type.as_str(), "g2-standard-4");
+        assert_eq!(gcp.local_ssd_count, 1);
+        assert!(gcp.network.gvnic);
+        assert_eq!(
+            gcp.provisioning,
+            cloudlease_provider::gcp::GcpProvisioningModel::Spot
+        );
+
+        let od = parsed
+            .class_for(&homebased, &ClassName::parse("gcp-od").unwrap())
+            .unwrap();
+        let ProviderClass::Gcp(od_gcp) = &od.provider else {
+            panic!("gcp-od is a GCP class");
+        };
+        assert_eq!(
+            od_gcp
+                .accelerator
+                .as_ref()
+                .unwrap()
+                .accelerator_type
+                .as_str(),
+            "nvidia-tesla-t4"
+        );
+        assert_eq!(
+            od_gcp.boot_disk.disk_type(),
+            cloudlease_provider::gcp::GcpDiskType::HyperdiskBalanced(
+                cloudlease_provider::gcp::GcpHyperdiskPerformance {
+                    provisioned_iops: Some(4000),
+                    provisioned_throughput_mibps: Some(250),
+                }
+            )
+        );
+
+        // queued flex_start adds its queue window to default GCP boot grace
+        let flex = parsed
+            .class_for(&homebased, &ClassName::parse("gcp-flex").unwrap())
+            .unwrap();
+        assert_eq!(flex.heartbeat.boot_grace(), Duration::from_secs(480 + 600));
+    }
+
+    #[test]
+    fn invalid_gcp_launch_and_classes_are_refused() {
+        let base = || {
+            let mut config = sample();
+            config["gcp_launch"] = json!({
+                "project": "cl-gcp-project",
+                "network": "cloudlease-machines",
+                "image": "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64"
+            });
+            config["classes"]["gcp-spot"] = json!({
+                "provider": "gcp",
+                "machine_type": "n2-standard-4",
+                "zones": ["us-central1-a"],
+                "provisioning": "spot",
+                "boot_disk_gib": 50,
+                "price_per_hour_usd": "0.10",
+                "max_hours": 2
+            });
+            config
+        };
+
+        // GCP class without gcp_launch
+        let mut missing_launch = base();
+        missing_launch.as_object_mut().unwrap().remove("gcp_launch");
+        assert!(MachinesConfig::parse(&missing_launch.to_string(), hourly_cap()).is_err());
+
+        // projects/... path in network is refused
+        let mut bad_net = base();
+        bad_net["gcp_launch"]["network"] = json!("projects/other-proj/global/networks/default");
+        assert!(MachinesConfig::parse(&bad_net.to_string(), hourly_cap()).is_err());
+
+        // cross-project vm_service_account and default Compute Engine SA are refused
+        for bad_sa in [
+            "vm@other-project-1.iam.gserviceaccount.com",
+            "123456-compute@developer.gserviceaccount.com",
+        ] {
+            let mut cfg = base();
+            cfg["gcp_launch"]["vm_service_account"] = json!(bad_sa);
+            assert!(
+                MachinesConfig::parse(&cfg.to_string(), hourly_cap()).is_err(),
+                "{bad_sa}"
+            );
+        }
+
+        // flex_queue_secs on spot or on_demand is refused
+        let mut spot_queue = base();
+        spot_queue["classes"]["gcp-spot"]["flex_queue_secs"] = json!(600);
+        assert!(MachinesConfig::parse(&spot_queue.to_string(), hourly_cap()).is_err());
+
+        // flex_queue_secs out of bounds (e.g. 30s) or leaving < 10m before max_hours is refused
+        let mut flex_short_queue = base();
+        flex_short_queue["classes"]["gcp-spot"]["provisioning"] = json!("flex_start");
+        flex_short_queue["classes"]["gcp-spot"]["flex_queue_secs"] = json!(30);
+        assert!(MachinesConfig::parse(&flex_short_queue.to_string(), hourly_cap()).is_err());
+
+        let mut flex_too_short_run = base();
+        flex_too_short_run["classes"]["gcp-spot"]["provisioning"] = json!("flex_start");
+        flex_too_short_run["classes"]["gcp-spot"]["flex_queue_secs"] = json!(3600);
+        flex_too_short_run["classes"]["gcp-spot"]["max_hours"] = json!(1);
+        assert!(MachinesConfig::parse(&flex_too_short_run.to_string(), hourly_cap()).is_err());
+
+        // explicit boot_grace_secs shorter than queue + heartbeat_ttl is refused
+        let mut flex_short_grace = base();
+        flex_short_grace["classes"]["gcp-spot"]["provisioning"] = json!("flex_start");
+        flex_short_grace["classes"]["gcp-spot"]["flex_queue_secs"] = json!(600);
+        flex_short_grace["classes"]["gcp-spot"]["boot_grace_secs"] = json!(650);
+        assert!(MachinesConfig::parse(&flex_short_grace.to_string(), hourly_cap()).is_err());
+
+        // hyperdisk IOPS on pd-balanced is refused
+        let mut pd_iops = base();
+        pd_iops["classes"]["gcp-spot"]["boot_disk_iops"] = json!(4000);
+        assert!(MachinesConfig::parse(&pd_iops.to_string(), hourly_cap()).is_err());
+
+        // missing image on both launch and class is refused
+        let mut no_image = base();
+        no_image["gcp_launch"]
+            .as_object_mut()
+            .unwrap()
+            .remove("image");
+        assert!(MachinesConfig::parse(&no_image.to_string(), hourly_cap()).is_err());
+
+        // too many local SSDs refused
+        let mut too_many_ssds = base();
+        too_many_ssds["classes"]["gcp-spot"]["local_ssd_count"] = json!(25);
+        assert!(MachinesConfig::parse(&too_many_ssds.to_string(), hourly_cap()).is_err());
     }
 }

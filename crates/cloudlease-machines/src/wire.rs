@@ -421,6 +421,9 @@ pub struct HealthReport {
     pub latitude: Option<bool>,
     /// The AWS keys and regions
     pub aws: Option<bool>,
+    /// The GCP service account key and pinned project
+    #[serde(default)]
+    pub gcp: Option<bool>,
     /// Whether `NTFY_URL` is set; alerts still reach the log without it
     pub ntfy: bool,
     /// `OPERATOR_TOKEN_SHA256`
@@ -442,6 +445,8 @@ pub struct HealthChecks {
     pub latitude: Option<bool>,
     /// The AWS keys and regions, `None` when unset and unused
     pub aws: Option<bool>,
+    /// The GCP service account key and pinned project, `None` when unset and unused
+    pub gcp: Option<bool>,
     /// Whether `NTFY_URL` is set
     pub ntfy: bool,
     /// `OPERATOR_TOKEN_SHA256`, `None` when unset
@@ -459,6 +464,7 @@ impl HealthReport {
             && checks.phoenixnap != Some(false)
             && checks.latitude != Some(false)
             && checks.aws != Some(false)
+            && checks.gcp != Some(false)
             && checks.operator != Some(false);
 
         Self {
@@ -470,6 +476,7 @@ impl HealthReport {
             phoenixnap: checks.phoenixnap,
             latitude: checks.latitude,
             aws: checks.aws,
+            gcp: checks.gcp,
             ntfy: checks.ntfy,
             operator: checks.operator,
         }
@@ -532,6 +539,7 @@ mod tests {
             phoenixnap: None,
             latitude: Some(true),
             aws: None,
+            gcp: None,
             ntfy: false,
             operator: None,
         };
@@ -548,12 +556,18 @@ mod tests {
                 "phoenixnap": null,
                 "latitude": true,
                 "aws": null,
+                "gcp": null,
                 "ntfy": false,
                 "operator": null,
             })
         );
         let broken = HealthChecks {
             aws: Some(false),
+            ..checks
+        };
+        assert!(!HealthReport::new(broken, "0.1.0".into()).ok);
+        let broken = HealthChecks {
+            gcp: Some(false),
             ..checks
         };
         assert!(!HealthReport::new(broken, "0.1.0".into()).ok);

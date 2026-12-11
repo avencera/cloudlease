@@ -35,6 +35,7 @@ use cloudlease_provider::{
     },
     digitalocean::{BootScript, DoSpec, DropletSpec, ResourceName},
     error::{ProviderError, ProviderErrorCode},
+    gcp::{GcpInstanceSpec, GcpStartupScript},
     http::Runtime,
     latitude::{self, UserDataSpec},
     owner::{self, OwnerError, OwnerStore},
@@ -48,8 +49,8 @@ use crate::{
     alert::{Alert, Priority},
     boot::{LeaseFile, MachineReport, TrustedBoot, check_fits, render_user_data},
     config::{
-        AwsClass, DigitalOceanClass, LatitudeClass, MAX_RUN_LIFETIME, MachineClass, MachinesConfig,
-        PhoenixNapClass, ProviderClass, aws_overhead_per_hour,
+        AwsClass, DigitalOceanClass, GcpClass, LatitudeClass, MAX_RUN_LIFETIME, MachineClass,
+        MachinesConfig, PhoenixNapClass, ProviderClass, aws_overhead_per_hour,
     },
     ids::{AppName, ClassName, RequestId, RunId},
     inspect::{RunSummary, SummaryRequest, run_summary},
@@ -1008,6 +1009,7 @@ where
             Some(record) => record,
             None => {
                 admit(&loaded.run, &loaded.entries(), now)?;
+                check_gcp_duration(&loaded.run, class, now)?;
                 if let Some(min_runtime) = min_runtime {
                     check_runtime(
                         &loaded.run,
@@ -1110,6 +1112,7 @@ where
         }
 
         let started = confirm(&loaded.run, &loaded.entries(), now).and_then(|()| {
+            check_gcp_duration(&loaded.run, class, now)?;
             // other creates may have taken the room the need was checked against
             if let Some(min_runtime) = min_runtime {
                 check_runtime(
@@ -1212,6 +1215,7 @@ where
             ProviderClass::PhoenixNap(server) => provisioning.server(server).await,
             ProviderClass::Latitude(server) => provisioning.latitude(server).await,
             ProviderClass::Aws(instance) => provisioning.aws(instance).await,
+            ProviderClass::Gcp(instance) => provisioning.gcp(instance).await,
         };
         provisioned.map_err(|error| CreateFailure {
             out_of_stock: !provisioning.created.get() && is_out_of_stock(&error),
@@ -2072,6 +2076,60 @@ where
 
         Ok(())
     }
+
+    /// Creates the Compute Engine VM, trying its ordered zones in turn on stockout
+    async fn gcp(&self, class: &GcpClass) -> ObjectResult<()> {
+        let user_data = self.user_data(MachineReport::Gcp)?;
+        let spec = MachineSpec::Gcp(Box::new(GcpInstanceSpec {
+            zones: class.zones.clone(),
+            machine_type: class.machine_type.clone(),
+            provisioning: class.provisioning,
+            source_image: class.source_image.clone(),
+            boot_disk: class.boot_disk,
+            local_ssd_count: class.local_ssd_count,
+            accelerators: class.accelerator.clone().into_iter().collect(),
+            network: class.network.clone(),
+            vm_service_account: class.vm_service_account.clone(),
+            startup_script: GcpStartupScript::parse(user_data.as_str())?,
+        }));
+        self.create(&spec).await?;
+
+        Ok(())
+    }
+}
+
+/// Refuses a GCP create whose remaining lease ceiling is shorter than Compute Engine's
+/// minimum `maxRunDuration` (plus any Flex-start queue window) before taking a permit
+fn check_gcp_duration(
+    run: &RunRecord,
+    class: &MachineClass,
+    now: UnixMillis,
+) -> Result<(), ApiError> {
+    let ProviderClass::Gcp(gcp) = &class.provider else {
+        return Ok(());
+    };
+    let hard_deadline = run.deadline_at.min(now.saturating_add(class.max_lifetime));
+    // matches `Ceiling::at_or_before` and `cloudlease_provider::gcp::run_duration`
+    let left_secs =
+        (hard_deadline.as_millis() / 1_000).saturating_sub(now.as_millis().div_ceil(1_000));
+    let queue_secs = gcp
+        .provisioning
+        .queue()
+        .map_or(0, |queue| u64::from(queue.as_secs()));
+    let (minimum, _) = gcp.provisioning.run_duration_bounds();
+    if left_secs.saturating_sub(queue_secs) < minimum.as_secs() {
+        let needed = queue_secs.saturating_add(minimum.as_secs());
+        return Err(ApiError::new(
+            ErrorCode::RunEnded,
+            format!(
+                "a GCP {} VM needs at least {needed} seconds before its lease deadline, \
+                 but only {left_secs} seconds remain",
+                gcp.provisioning.api_name()
+            ),
+        ));
+    }
+
+    Ok(())
 }
 
 fn hourly_cap_alert(run: &RunRecord) -> Alert {

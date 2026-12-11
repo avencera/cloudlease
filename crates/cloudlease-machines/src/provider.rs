@@ -16,9 +16,12 @@
 //! with it. It is a one-time request that terminates on interruption, so EC2 never leaves a
 //! stopped instance or a volume behind for the sweep; cleanup tries to cancel a one-time
 //! request EC2 left open after its instance terminated, but never waits on that cancel. One
-//! launch offers
-//! EC2 every pool of the class at once, and EC2's `price-capacity-optimized` allocation picks
-//! the pool least likely to be interrupted.
+//! launch offers EC2 every pool of the class at once, and EC2's `price-capacity-optimized`
+//! allocation picks the pool least likely to be interrupted.
+//!
+//! A GCP machine is one Compute Engine VM (Spot, On-Demand or Flex-start) in a single pinned
+//! project whose boot disk and local SSDs are deleted with it. The GCP adapter tries the
+//! class's ordered zones in turn on stockout within its create budget.
 
 use std::{fmt, future::Future};
 
@@ -34,6 +37,7 @@ use cloudlease_provider::{
     },
     digitalocean::{DoKind, DoSpec},
     error::{ProviderError, ProviderErrorCode, ProviderResult},
+    gcp::{GcpInstanceSpec, GcpKind},
     latitude::{self, LatKind, LatSpec},
     phoenixnap::{Location, PnapKind, PnapSpec, ServerSpec},
     provider::{CloudProvider, CreateSpec, Presence},
@@ -64,6 +68,8 @@ pub enum ProviderName {
     Latitude,
     /// AWS EC2 Spot instances
     Aws,
+    /// Google Cloud Compute Engine VMs
+    Gcp,
 }
 
 impl ProviderName {
@@ -75,17 +81,19 @@ impl ProviderName {
             Self::PhoenixNap => "phoenixnap",
             Self::Latitude => "latitude",
             Self::Aws => "aws",
+            Self::Gcp => "gcp",
         }
     }
 
     /// Reports whether the provider may take a machine back while its lease is live, as EC2
-    /// does with a Spot instance when it needs the capacity
+    /// and Compute Engine do with Spot VMs when they need the capacity back (or when a
+    /// queued Flex-start VM fails provisioning asynchronously)
     ///
     /// The run object checks such a machine's presence while it is leased, so a lease whose
     /// machine was taken ends as `interrupted` instead of waiting for its heartbeat to lapse.
     #[must_use]
     pub const fn reclaims_machines(self) -> bool {
-        matches!(self, Self::Aws)
+        matches!(self, Self::Aws | Self::Gcp)
     }
 
     /// Returns the provider's billing increment when it is long enough for an idle machine to
@@ -97,7 +105,7 @@ impl ProviderName {
     pub const fn paid_time(self) -> Option<PaidTime> {
         match self {
             Self::PhoenixNap | Self::Latitude => Some(PaidTime::HOURLY),
-            Self::DigitalOcean | Self::Aws => None,
+            Self::DigitalOcean | Self::Aws | Self::Gcp => None,
         }
     }
 }
@@ -122,6 +130,8 @@ pub enum MachineKind {
     LatUserData,
     /// An AWS EC2 Spot instance, with its root volume
     AwsInstance,
+    /// A GCP Compute Engine VM, with its boot disk and local SSDs
+    GcpInstance,
 }
 
 impl MachineKind {
@@ -133,6 +143,7 @@ impl MachineKind {
             Self::PnapServer => ProviderName::PhoenixNap,
             Self::LatServer | Self::LatUserData => ProviderName::Latitude,
             Self::AwsInstance => ProviderName::Aws,
+            Self::GcpInstance => ProviderName::Gcp,
         }
     }
 
@@ -141,7 +152,11 @@ impl MachineKind {
     pub const fn is_machine(self) -> bool {
         matches!(
             self,
-            Self::Droplet | Self::PnapServer | Self::LatServer | Self::AwsInstance
+            Self::Droplet
+                | Self::PnapServer
+                | Self::LatServer
+                | Self::AwsInstance
+                | Self::GcpInstance
         )
     }
 
@@ -162,11 +177,12 @@ impl ResourceKind for MachineKind {
         Self::LatServer,
         Self::LatUserData,
         Self::AwsInstance,
+        Self::GcpInstance,
     ];
 
     // each provider writes and parses its own kind tags, so these only have to match them;
-    // Latitude.sh's `server` repeats phoenixNAP's, so nothing may parse a machine kind with
-    // `from_tag_name`
+    // Latitude.sh's `server` repeats phoenixNAP's and GCP's `instance` repeats AWS's, so
+    // nothing may parse a machine kind with `from_tag_name`
     fn tag_name(self) -> &'static str {
         match self {
             Self::Droplet => DoKind::Droplet.tag_name(),
@@ -174,6 +190,7 @@ impl ResourceKind for MachineKind {
             Self::LatServer => LatKind::Server.tag_name(),
             Self::LatUserData => LatKind::UserData.tag_name(),
             Self::AwsInstance => AwsKind::Instance.tag_name(),
+            Self::GcpInstance => GcpKind::Instance.tag_name(),
         }
     }
 
@@ -184,6 +201,7 @@ impl ResourceKind for MachineKind {
             Self::LatServer => LatKind::Server.delete_rank(),
             Self::LatUserData => LatKind::UserData.delete_rank(),
             Self::AwsInstance => AwsKind::Instance.delete_rank(),
+            Self::GcpInstance => GcpKind::Instance.delete_rank(),
         }
     }
 }
@@ -208,6 +226,14 @@ impl From<AwsKind> for MachineKind {
     fn from(kind: AwsKind) -> Self {
         match kind {
             AwsKind::Instance => Self::AwsInstance,
+        }
+    }
+}
+
+impl From<GcpKind> for MachineKind {
+    fn from(kind: GcpKind) -> Self {
+        match kind {
+            GcpKind::Instance => Self::GcpInstance,
         }
     }
 }
@@ -299,6 +325,8 @@ pub enum MachineSpec {
     Latitude(LatitudeSpec),
     /// An AWS Spot instance, launched in whichever of its pools EC2 picks
     Aws(RegionalSpec),
+    /// A GCP Compute Engine VM, tried across its ordered zones on stockout
+    Gcp(Box<GcpInstanceSpec>),
 }
 
 impl CreateSpec for MachineSpec {
@@ -312,6 +340,7 @@ impl CreateSpec for MachineSpec {
             Self::Latitude(LatitudeSpec::UserData(_)) => MachineKind::LatUserData,
             Self::Latitude(LatitudeSpec::Server(_)) => MachineKind::LatServer,
             Self::Aws(_) => MachineKind::AwsInstance,
+            Self::Gcp(_) => MachineKind::GcpInstance,
         }
     }
 }
@@ -369,19 +398,21 @@ fn broken(name: &str, error: &str) -> ProviderError {
 /// creates, deletes or sweep: without a provider, its own creates, deletes, reads and tag
 /// searches fail with a validation error. The inventory leaves an unset provider out, and
 /// lists a broken one as unlisted, since it may still have machines.
-pub struct Providers<D, P, L, A> {
+pub struct Providers<D, P, L, A, G> {
     digitalocean: Optional<D>,
     phoenixnap: Optional<P>,
     latitude: Optional<L>,
     aws: Optional<A>,
+    gcp: Optional<G>,
 }
 
-impl<D, P, L, A> Providers<D, P, L, A>
+impl<D, P, L, A, G> Providers<D, P, L, A, G>
 where
     D: CloudProvider<Trust = Trusted, Kind = DoKind, Spec = DoSpec>,
     P: CloudProvider<Trust = Trusted, Kind = PnapKind, Spec = PnapSpec>,
     L: CloudProvider<Trust = Trusted, Kind = LatKind, Spec = LatSpec>,
     A: CloudProvider<Trust = Trusted, Kind = AwsKind, Spec = RegionalSpec>,
+    G: CloudProvider<Trust = Trusted, Kind = GcpKind, Spec = GcpInstanceSpec>,
 {
     /// Combines the configured adapters
     pub const fn new(
@@ -389,12 +420,14 @@ where
         phoenixnap: Optional<P>,
         latitude: Optional<L>,
         aws: Optional<A>,
+        gcp: Optional<G>,
     ) -> Self {
         Self {
             digitalocean,
             phoenixnap,
             latitude,
             aws,
+            gcp,
         }
     }
 
@@ -406,6 +439,7 @@ where
             ProviderName::PhoenixNap => matches!(self.phoenixnap, Optional::Configured(_)),
             ProviderName::Latitude => matches!(self.latitude, Optional::Configured(_)),
             ProviderName::Aws => matches!(self.aws, Optional::Configured(_)),
+            ProviderName::Gcp => matches!(self.gcp, Optional::Configured(_)),
         }
     }
 
@@ -421,6 +455,11 @@ where
             "AWS",
             "AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_REGIONS",
         )
+    }
+
+    fn gcp(&self) -> ProviderResult<&G> {
+        self.gcp
+            .get("GCP", "GCP_SERVICE_ACCOUNT_KEY and GCP_PROJECT")
     }
 
     fn latitude(&self) -> ProviderResult<&L> {
@@ -532,12 +571,13 @@ pub trait SpotCalls {
     ) -> impl Future<Output = ProviderResult<AwsInstance>>;
 }
 
-impl<D, P, L, A> SpotCalls for Providers<D, P, L, A>
+impl<D, P, L, A, G> SpotCalls for Providers<D, P, L, A, G>
 where
     D: CloudProvider<Trust = Trusted, Kind = DoKind, Spec = DoSpec>,
     P: CloudProvider<Trust = Trusted, Kind = PnapKind, Spec = PnapSpec>,
     L: CloudProvider<Trust = Trusted, Kind = LatKind, Spec = LatSpec>,
     A: AwsSpotProvider,
+    G: CloudProvider<Trust = Trusted, Kind = GcpKind, Spec = GcpInstanceSpec>,
 {
     async fn launch_aws(
         &self,
@@ -570,6 +610,7 @@ enum ProviderKind {
     PhoenixNap(PnapKind),
     Latitude(LatKind),
     Aws(AwsKind),
+    Gcp(GcpKind),
 }
 
 impl From<MachineKind> for ProviderKind {
@@ -580,6 +621,7 @@ impl From<MachineKind> for ProviderKind {
             MachineKind::LatServer => Self::Latitude(LatKind::Server),
             MachineKind::LatUserData => Self::Latitude(LatKind::UserData),
             MachineKind::AwsInstance => Self::Aws(AwsKind::Instance),
+            MachineKind::GcpInstance => Self::Gcp(GcpKind::Instance),
         }
     }
 }
@@ -632,12 +674,13 @@ fn add<K: Into<MachineKind>>(
     into.unlisted.extend(inventory.unlisted);
 }
 
-impl<D, P, L, A> CloudProvider for Providers<D, P, L, A>
+impl<D, P, L, A, G> CloudProvider for Providers<D, P, L, A, G>
 where
     D: CloudProvider<Trust = Trusted, Kind = DoKind, Spec = DoSpec>,
     P: CloudProvider<Trust = Trusted, Kind = PnapKind, Spec = PnapSpec>,
     L: CloudProvider<Trust = Trusted, Kind = LatKind, Spec = LatSpec>,
     A: CloudProvider<Trust = Trusted, Kind = AwsKind, Spec = RegionalSpec>,
+    G: CloudProvider<Trust = Trusted, Kind = GcpKind, Spec = GcpInstanceSpec>,
 {
     type Trust = Trusted;
     type Kind = MachineKind;
@@ -657,6 +700,8 @@ where
             }
             // one launch offers every pool, so there is nothing to fall through to here
             MachineSpec::Aws(spec) => self.aws()?.create(owner, spec).await,
+            // the GCP adapter tries the spec's ordered zones in turn on stockout
+            MachineSpec::Gcp(spec) => self.gcp()?.create(owner, spec).await,
         }
     }
 
@@ -666,6 +711,7 @@ where
             ProviderKind::PhoenixNap(kind) => self.phoenixnap()?.delete(kind, id).await,
             ProviderKind::Latitude(kind) => self.latitude()?.delete(kind, id).await,
             ProviderKind::Aws(kind) => self.aws()?.delete(kind, id).await,
+            ProviderKind::Gcp(kind) => self.gcp()?.delete(kind, id).await,
         }
     }
 
@@ -675,6 +721,7 @@ where
             ProviderKind::PhoenixNap(kind) => self.phoenixnap()?.presence(kind, id).await,
             ProviderKind::Latitude(kind) => self.latitude()?.presence(kind, id).await,
             ProviderKind::Aws(kind) => self.aws()?.presence(kind, id).await,
+            ProviderKind::Gcp(kind) => self.gcp()?.presence(kind, id).await,
         }
     }
 
@@ -693,6 +740,7 @@ where
             }
             ProviderKind::Latitude(kind) => self.latitude()?.find(owner, generation, kind).await,
             ProviderKind::Aws(kind) => self.aws()?.find(owner, generation, kind).await,
+            ProviderKind::Gcp(kind) => self.gcp()?.find(owner, generation, kind).await,
         }
     }
 
@@ -717,6 +765,7 @@ where
         add_optional(&mut inventory, ProviderName::PhoenixNap, &self.phoenixnap).await;
         add_optional(&mut inventory, ProviderName::Latitude, &self.latitude).await;
         add_optional(&mut inventory, ProviderName::Aws, &self.aws).await;
+        add_optional(&mut inventory, ProviderName::Gcp, &self.gcp).await;
 
         Ok(inventory)
     }

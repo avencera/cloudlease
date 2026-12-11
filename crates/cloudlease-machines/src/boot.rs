@@ -12,9 +12,9 @@
 //!    and, through systemd's `DefaultLimitNOFILE`, for every service started after, then
 //!    checks both took effect; a machine whose limit stays low stops here, so it never
 //!    renews and takes no work
-//! 3. on AWS, writes `/etc/cloudlease/machine.json` (mode 0644): the instance type, zone and
-//!    architecture EC2 chose from the class's pools, read from the instance metadata service,
-//!    so the client's jobs can record what they ran on
+//! 3. on AWS or GCP, writes `/etc/cloudlease/machine.json` (mode 0644): the instance type,
+//!    zone and architecture read from the instance metadata service, so the client's jobs can
+//!    record what they ran on
 //! 4. when the client asks for `prepare`, installs and runs cloudlease's own helpers: the
 //!    scratch mount at [`SCRATCH_DIR`] and the build toolchain, so a pool's jobs need not
 //!    install them each time
@@ -41,7 +41,7 @@ use crate::time::Timestamp;
 /// Where the machine finds its lease and lease token
 pub const LEASE_FILE: &str = "/etc/cloudlease/lease.json";
 
-/// Where an AWS machine finds the instance type, zone and architecture it launched as
+/// Where an AWS or GCP machine finds the instance type, zone and architecture it launched as
 pub const MACHINE_FILE: &str = "/etc/cloudlease/machine.json";
 
 /// Where the boot script logs
@@ -105,6 +105,10 @@ pub enum MachineReport {
     /// pools, read with IMDSv2 into [`MACHINE_FILE`]; a failed read is logged and the boot
     /// goes on
     Aws,
+    /// A Compute Engine instance's name, machine type, zone, architecture and IPs, read from
+    /// the GCE metadata server into [`MACHINE_FILE`]; a failed read is logged and the boot
+    /// goes on
+    Gcp,
 }
 
 // `uname -m` says aarch64 where EC2 says arm64
@@ -123,6 +127,31 @@ const AWS_MACHINE_REPORT: &str = r#"cloudlease_aws_machine() {
 	echo "cloudlease boot: $instance_type ($architecture) in $zone"
 }
 cloudlease_aws_machine || echo 'cloudlease boot: no instance metadata, so no /etc/cloudlease/machine.json'
+"#;
+
+const GCP_MACHINE_REPORT: &str = r#"cloudlease_gcp_machine() {
+	mds=http://metadata.google.internal/computeMetadata/v1/instance
+	get() { curl -fsS -m 5 -H 'Metadata-Flavor: Google' "$mds/$1"; }
+	name=$(get name) || return 1
+	machine_type=$(get machine-type) || return 1
+	machine_type=${machine_type##*/}
+	zone=$(get zone) || return 1
+	zone=${zone##*/}
+	private_ip=$(get network-interfaces/0/ip 2>/dev/null || true)
+	public_ip=$(get network-interfaces/0/access-configs/0/external-ip 2>/dev/null || true)
+	case "$(uname -m)" in aarch64) architecture=arm64 ;; *) architecture=$(uname -m) ;; esac
+	mkdir -p /etc/cloudlease
+	if [ -n "$public_ip" ]; then
+		pub_json=$(printf '"%s"' "$public_ip")
+	else
+		pub_json=null
+	fi
+	printf '{"provider":"gcp","instance_name":"%s","machine_type":"%s","zone":"%s","architecture":"%s","private_ip":"%s","public_ip":%s}
+' 		"$name" "$machine_type" "$zone" "$architecture" "$private_ip" "$pub_json" >/etc/cloudlease/machine.json
+	chmod 0644 /etc/cloudlease/machine.json
+	echo "cloudlease boot: $machine_type ($architecture) in $zone"
+}
+cloudlease_gcp_machine || echo 'cloudlease boot: no instance metadata, so no /etc/cloudlease/machine.json'
 "#;
 
 /// Renders the machine's user data
@@ -160,6 +189,7 @@ pub fn render_user_data(
     match report {
         MachineReport::None => {}
         MachineReport::Aws => script.push_str(AWS_MACHINE_REPORT),
+        MachineReport::Gcp => script.push_str(GCP_MACHINE_REPORT),
     }
 
     render_prepare(&mut script, boot.payload().prepare);
@@ -932,5 +962,128 @@ INSTALLER"#,
         assert_eq!(lease_json["hard_deadline_at"], "2026-11-25T02:00:00Z");
         assert_eq!(lease_json["heartbeat_ttl_secs"], 600);
         assert_eq!(encoded("config.toml"), payload().files[0].content);
+    }
+
+    #[test]
+    fn a_gcp_machine_records_its_type_zone_and_ips_from_metadata() {
+        let script = render_user_data(
+            &lease(),
+            &TrustedBoot::new(payload()).unwrap(),
+            MachineReport::Gcp,
+        )
+        .unwrap();
+        let script = script.as_str();
+        let report_at = script.find("cloudlease_gcp_machine()").unwrap();
+        assert!(script.find("lease.json").unwrap() < report_at);
+        assert!(report_at < script.find("'/etc/homebased/config.toml'").unwrap());
+
+        let report = super::GCP_MACHINE_REPORT;
+        let dir = std::env::temp_dir().join(format!("cloudlease-gcp-mds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = |name: &str, body: &str| {
+            let path = bin.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+        };
+        fake(
+            "curl",
+            r#"case "$*" in
+  *"Metadata-Flavor: Google"*/instance/name) echo clm-0123456789abcdef ;;
+  *"Metadata-Flavor: Google"*/instance/machine-type) echo projects/12345/machineTypes/g2-standard-4 ;;
+  *"Metadata-Flavor: Google"*/instance/zone) echo projects/12345/zones/us-central1-a ;;
+  *"Metadata-Flavor: Google"*/network-interfaces/0/ip) echo 10.128.0.5 ;;
+  *"Metadata-Flavor: Google"*/access-configs/0/external-ip) echo 34.120.1.2 ;;
+  *) exit 22 ;;
+esac"#,
+        );
+        fake("uname", "echo x86_64");
+        let run = |script: &str| {
+            let script = script.replace("/etc/cloudlease", dir.to_str().unwrap());
+            Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap()
+        };
+
+        let output = run(report);
+        assert!(output.status.success());
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("machine.json")).unwrap()).unwrap();
+        assert_eq!(
+            written,
+            serde_json::json!({
+                "provider": "gcp",
+                "instance_name": "clm-0123456789abcdef",
+                "machine_type": "g2-standard-4",
+                "zone": "us-central1-a",
+                "architecture": "x86_64",
+                "private_ip": "10.128.0.5",
+                "public_ip": "34.120.1.2"
+            })
+        );
+
+        // when external_ip is false, access-configs/0/external-ip returns 404 -> public_ip null
+        fake(
+            "curl",
+            r#"case "$*" in
+  *"Metadata-Flavor: Google"*/instance/name) echo clm-0123456789abcdef ;;
+  *"Metadata-Flavor: Google"*/instance/machine-type) echo projects/12345/machineTypes/e2-standard-4 ;;
+  *"Metadata-Flavor: Google"*/instance/zone) echo projects/12345/zones/us-east1-b ;;
+  *"Metadata-Flavor: Google"*/network-interfaces/0/ip) echo 10.142.0.9 ;;
+  *) exit 22 ;;
+esac"#,
+        );
+        let output = run(report);
+        assert!(output.status.success());
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("machine.json")).unwrap()).unwrap();
+        assert_eq!(written["public_ip"], serde_json::Value::Null);
+        assert_eq!(written["private_ip"], "10.142.0.9");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn scratch_helper_formats_gcp_local_ssds_and_ignores_persistent_disks() {
+        let dir = std::env::temp_dir().join(format!("cloudlease-gcp-ssd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fakes = dir.join("fakes");
+        std::fs::create_dir_all(&fakes).unwrap();
+        let calls = dir.join("calls.log");
+        let fake = |name: &str, body: &str| {
+            let path = fakes.join(name);
+            let log = format!("echo \"{name} $*\" >>'{}'", calls.display());
+            std::fs::write(&path, format!("#!/bin/sh\n{log}\n{body}\n")).unwrap();
+            Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+        };
+        fake(
+            "lsblk",
+            "echo '/dev/nvme0n1 nvme_card-pd'\n\
+             echo '/dev/sda PersistentDisk'\n\
+             echo '/dev/nvme1n1 nvme_card'",
+        );
+        fake("mountpoint", "exit 1");
+        fake("blkid", "exit 2");
+        fake("mkfs.ext4", "exit 0");
+        fake("mount", "exit 0");
+        let scratch = dir.join("scratch");
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(SCRATCH_SCRIPT)
+            .arg("helper")
+            .arg(scratch.display().to_string())
+            .env("PATH", format!("{}:/usr/bin:/bin", fakes.display()))
+            .output()
+            .unwrap();
+        let log = std::fs::read_to_string(&calls).unwrap();
+        assert!(output.status.success(), "{log}");
+        assert!(log.contains("/dev/nvme1n1"), "{log}");
+        assert!(!log.contains("/dev/nvme0n1"), "{log}");
+        assert!(!log.contains("/dev/sda"), "{log}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

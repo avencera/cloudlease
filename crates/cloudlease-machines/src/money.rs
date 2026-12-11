@@ -15,6 +15,9 @@
 //!   IOPS and throughput it provisions above gp3's baseline, and the public IPv4 address
 //!   bill separately, so an AWS class's price includes them. Data sent out to the internet,
 //!   about $0.09 per GB, is billed too but not counted here.
+//! - Google Compute Engine bills VMs per second with a minimum of 60 seconds (Spot, On-Demand
+//!   and Flex-start). Boot disks, local SSDs and ephemeral external IPv4 addresses bill
+//!   separately, so a GCP class's price includes them.
 //!
 //! Spend counts from the lease's creation, before the provider create, until its resources
 //! are confirmed gone, so it never undercounts what the provider bills.
@@ -194,6 +197,9 @@ impl Billing {
         minimum_secs: 60,
         minimum_charge: MicroUsd::ZERO,
     };
+
+    /// Google Compute Engine: every started second, at least 60 seconds, with no minimum charge
+    pub const GCP: Self = Self::AWS;
 
     /// The length of one billed increment
     #[must_use]
