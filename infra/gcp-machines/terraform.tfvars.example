@@ -1,0 +1,11 @@
+project_id               = "my-gcp-project"
+expected_account         = "you@example.com"
+expected_billing_account = "billingAccounts/000000-000000-000000"
+
+# Optional overrides (defaults shown)
+# tag_prefix                = "clm"
+# network_name              = "cloudlease-machines"
+# worker_service_account_id = "cloudlease-machines-worker"
+# vm_service_account_id     = "cloudlease-machines-vm"
+# allow_iap_ssh             = false
+# enable_apis               = true

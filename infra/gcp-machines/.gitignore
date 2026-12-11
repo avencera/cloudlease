@@ -1,0 +1,5 @@
+# Keep local service account keys and extra tfvars files out of git
+*.json
+*.auto.tfvars
+*.auto.tfvars.json
+terraform.tfvars.json
