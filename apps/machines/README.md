@@ -1,10 +1,11 @@
 # cloudlease machines
 
 A Cloudflare Worker that creates temporary machines on DigitalOcean, phoenixNAP Bare Metal
-Cloud, Latitude.sh bare metal or AWS EC2 Spot for a client app and deletes them when their
-lease ends. Each machine class names its provider. homebased uses it for batch pools: the client opens a
-run, asks for machines in it, and each machine renews its own lease. Cloudflare enforces
-every machine's lifetime, so a client or agent that dies leaves nothing running.
+Cloud, Latitude.sh bare metal, AWS EC2 Spot or GCP Compute Engine (Spot, On-Demand and
+Flex-start) for a client app and deletes them when their lease ends. Each machine class names
+its provider. homebased uses it for batch pools: the client opens a run, asks for machines in
+it, and each machine renews its own lease. Cloudflare enforces every machine's lifetime, so a
+client or agent that dies leaves nothing running.
 
 The rules live in `crates/cloudlease-machines`; this crate is the Worker around them. The run
 object's handlers live there too (`object.rs`), reaching Durable Object storage, the alarm,
@@ -31,7 +32,7 @@ spend report, classes and runs of every app (see [Inspection](#inspection)).
 | `GET /v1/spend?since=<RFC 3339>` | operator | `200` spend report (see [Spend report](#spend-report)); a client token answers `403` |
 | `GET /v1/classes` | operator or client | `200` caps and the classes the caller may see (see [Inspection](#inspection)) |
 | `GET /v1/runs?state=active\|all&since=<RFC 3339>` | operator or client | `200` the runs the caller may see, newest first (see [Inspection](#inspection)) |
-| `GET /v1/health` | none | `200` or `503` with the build `version` and one boolean per setting; `phoenixnap`, `latitude` and `aws` are `null` when the Worker has no settings for that provider and no class needs them, and `operator` when `OPERATOR_TOKEN_SHA256` is unset |
+| `GET /v1/health` | none | `200` or `503` with the build `version` and one boolean per setting; `phoenixnap`, `latitude`, `aws` and `gcp` are `null` when the Worker has no settings for that provider and no class needs them, and `operator` when `OPERATOR_TOKEN_SHA256` is unset |
 
 Bodies:
 
@@ -96,22 +97,24 @@ it, with a core holding.
    object is broken.
 2. **Heartbeat.** The machine must renew within the heartbeat window, 3 minutes by
    default, and first within its class's boot grace: 8 minutes after create for
-   DigitalOcean and AWS, 20 for phoenixNAP and 15 for Latitude.sh by default. A provisioning lease's
+   DigitalOcean, AWS and immediate GCP classes (queued GCP Flex-start adds `flex_queue_secs`
+   on top), 20 for phoenixNAP and 15 for Latitude.sh by default. A provisioning lease's
    `heartbeat_deadline_at` is that boot deadline. homebased renews every 30 seconds. A run
    keeps the windows its config and class had when the run was created, so renews never
    read the config. A missed heartbeat ends the lease on the alarm, or on any earlier read
    or renew of it; a release ends it at once.
 3. **Tag sweep.** Every 5 minutes the cron trigger lists every droplet and
    phoenixNAP server tagged with `CLOUDLEASE_TAG_PREFIX`, every Latitude.sh server and
-   user data record in `LATITUDE_PROJECT`, and every EC2 instance carrying the
-   `{prefix}-managed` tag key in each region of `AWS_REGIONS`. It first deletes every one past
+   user data record in `LATITUDE_PROJECT`, every EC2 instance carrying the
+   `{prefix}-managed` tag key in each region of `AWS_REGIONS`, and every Compute Engine
+   instance in `GCP_PROJECT` (failing closed if any zone is reported unreachable). It first deletes every one past
    its `until` tag, without asking any run object, then asks each run object which of the
    rest it claims and deletes those no live lease claims. A run object that does not answer
    within 5 seconds keeps its other resources until the next sweep. If one provider's list
    fails, the sweep still deletes what the others listed but returns no hourly-gate permit
    that pass, since a permit's resource may sit at the provider it could not see. Each
    provider that fails to list keeps its own alert streak.
-4. **Presence.** On a provider that takes machines back, which is AWS only, the run object
+4. **Presence.** On a provider that takes machines back (AWS Spot and GCP), the run object
    reads each live lease's machine at every whole minute, from 2 minutes after the lease
    began (EC2 reads are eventually consistent, so a describe just after the launch may miss
    it). One minute grid serves every machine of the run, so one pass reads them all. A
@@ -680,6 +683,9 @@ alarm for every priority 5 message.
 | `LATITUDE_API_KEY`, `LATITUDE_PROJECT` | secrets, optional | a Latitude.sh API key and the project ID (`proj_…`) the Worker creates and sweeps in; set both or neither |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | secrets, optional | the access key of the Worker's own IAM user (`infra/aws-machines`); set both or neither |
 | `AWS_REGIONS` | var, with the AWS keys | the regions the Worker launches in and sweeps, comma separated, such as `us-east-1` |
+| `GCP_SERVICE_ACCOUNT_KEY` | secret, optional | JSON key of the Worker's dedicated GCP service account (`infra/gcp-machines/mint-key.sh`), set together with `GCP_PROJECT` |
+| `GCP_PROJECT` | var, with `GCP_SERVICE_ACCOUNT_KEY` | the single pinned GCP project the Worker creates, finds and sweeps VMs in; must match the key's `project_id` and `gcp_launch.project` |
+| `GCP_SERVICE_ACCOUNT_EMAIL` | var, optional | extra pin for the Worker's service account email; must match the key's `client_email` and `gcp_launch.service_account_email` when set |
 | `CLIENT_TOKENS` | secret | JSON `{app: sha256 hex of its client token}` |
 | `NTFY_URL` | secret | the alert topic URL |
 | `NTFY_TOKEN` | secret, optional | an ntfy access token |
@@ -712,6 +718,26 @@ override. Then by `provider`:
   `{region: {zones: [{zone, subnet_id}], images: {x86_64?: {image_id, root_device_name?},
   arm64?: {...}}, exclude_types?, launch_template_id, launch_template_version}}`; see AWS
   above
+- `gcp`: `{machine_type, zones, provisioning, flex_queue_secs?, accelerator?, image?,
+  boot_disk_gib, boot_disk_type?, boot_disk_iops?, boot_disk_throughput_mibps?,
+  local_ssd_count?, gvnic?, boot_grace_secs?}` with top-level `gcp_launch` holding
+  `{project, service_account_email?, network, subnetwork?, vm_service_account?,
+  external_ip?, image?, boot_disk_type?}` (aligned with `terraform output -json class_fields`
+  from `infra/gcp-machines`). `provisioning` is `"spot"`, `"on_demand"`, or `"flex_start"`;
+  `flex_queue_secs` (`0` for immediate, or `90..=7200` for queued DWS capacity) is allowed
+  only on `"flex_start"`. Every GCP VM runs in the single pinned project with auto-deleted
+  boot disk and local NVMe SSDs, `enable-oslogin=FALSE`, `block-project-ssh-keys=TRUE`,
+  zero OAuth scopes on its optional `vm_service_account` (never the default Compute SA),
+  and `maxRunDuration` + `instanceTerminationAction=DELETE` as a server-side deadline
+  backstop. GPU classes should override `image` to a driver-bundled family such as
+  `projects/ubuntu-os-accelerator-images/global/images/family/ubuntu-accelerator-2404-amd64-with-nvidia-580`
+  (or install NVIDIA drivers in boot commands), and `price_per_hour_usd` should be set as a
+  conservative ceiling covering compute, boot disk, local SSDs, external IP, and
+  regional/daily Spot price variation. Every GCP alarm, delete, presence check, and sweep
+  verifies `GCP_PROJECT` (and `GCP_SERVICE_ACCOUNT_EMAIL` when set) against `gcp_launch`
+  and fails closed on mismatch; drain active GCP leases before rotating to a new project.
+  See `apps/machines/wrangler.gcp.example.jsonc` for ready-to-paste starter classes (Spot
+  CPU, On-Demand CPU, Spot GPU L4, Flex-start GPU L4).
 
 Cloudflare caps each Worker variable at 5 KB, so `class_vars` may name more variables,
 each starting with `MACHINES_CLASSES_` and holding a JSON object of classes in the same

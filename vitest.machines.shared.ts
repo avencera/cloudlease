@@ -1,8 +1,39 @@
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { cloudflareTest } from "@cloudflare/vitest-pool-workers";
 import { defineConfig } from "vitest/config";
 
 export const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
+
+const TEST_GCP_RSA_PEM = generateKeyPairSync("rsa", {
+  modulusLength: 2048,
+  privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  publicKeyEncoding: { type: "spki", format: "pem" },
+}).privateKey;
+
+export function makeGcpKeyJson(project: string, email: string): string {
+  return JSON.stringify({
+    type: "service_account",
+    project_id: project,
+    private_key_id: "0123456789abcdef",
+    private_key: TEST_GCP_RSA_PEM,
+    client_email: email,
+    client_id: "100000000000000000001",
+    auth_uri: "https://accounts.google.com/o/oauth2/auth",
+    token_uri: "https://oauth2.googleapis.com/token",
+  });
+}
+
+// the GCP service account key, single pinned project and fake endpoints
+export const GCP_BINDINGS = {
+  GCP_SERVICE_ACCOUNT_KEY: makeGcpKeyJson(
+    "cl-test-project",
+    "cloudlease-worker@cl-test-project.iam.gserviceaccount.com",
+  ),
+  GCP_PROJECT: "cl-test-project",
+  GCP_SERVICE_ACCOUNT_EMAIL: "cloudlease-worker@cl-test-project.iam.gserviceaccount.com",
+  GCP_API_BASE: "https://compute.gcp.test/",
+  GCP_TOKEN_URL: "https://oauth2.gcp.test/token",
+};
 
 // the phoenixNAP credentials and fake API; a Worker without them refuses phoenixNAP classes
 export const PHOENIXNAP_BINDINGS = {
@@ -72,6 +103,47 @@ export function machinesConfig(include: string[], extraBindings: Record<string, 
                 max_hours: 12,
               },
             },
+            MACHINES_CLASSES_GCP: {
+              "gcp-spot": {
+                provider: "gcp",
+                machine_type: "n2-standard-4",
+                zones: ["us-central1-a", "us-east1-b"],
+                provisioning: "spot",
+                boot_disk_gib: 50,
+                price_per_hour_usd: "0.02",
+                max_hours: 12,
+              },
+              "gcp-od": {
+                provider: "gcp",
+                machine_type: "e2-standard-4",
+                zones: ["us-central1-a"],
+                provisioning: "on_demand",
+                boot_disk_gib: 50,
+                price_per_hour_usd: "0.02",
+                max_hours: 12,
+              },
+              "gcp-flex": {
+                provider: "gcp",
+                machine_type: "g2-standard-4",
+                zones: ["us-central1-a", "us-east1-b"],
+                provisioning: "flex_start",
+                boot_disk_gib: 100,
+                local_ssd_count: 1,
+                gvnic: true,
+                price_per_hour_usd: "0.03",
+                max_hours: 12,
+              },
+              "gcp-flex-q": {
+                provider: "gcp",
+                machine_type: "g2-standard-4",
+                zones: ["us-central1-a", "us-east1-b"],
+                provisioning: "flex_start",
+                flex_queue_secs: 600,
+                boot_disk_gib: 100,
+                price_per_hour_usd: "0.03",
+                max_hours: 12,
+              },
+            },
             MACHINES_CONFIG: {
               api_base: "https://machines.test",
               max_run_hours: 24,
@@ -114,8 +186,17 @@ export function machinesConfig(include: string[], extraBindings: Record<string, 
                   max_hours: 12,
                 },
               },
-              // the AWS class comes from a class var, as the deployed catalog's do
-              class_vars: ["MACHINES_CLASSES_SPOT"],
+              // the AWS and GCP classes come from class vars, as the deployed catalog's do
+              class_vars: ["MACHINES_CLASSES_SPOT", "MACHINES_CLASSES_GCP"],
+              gcp_launch: {
+                project: "cl-test-project",
+                service_account_email: "cloudlease-worker@cl-test-project.iam.gserviceaccount.com",
+                network: "global/networks/cloudlease-machines",
+                vm_service_account: "cloudlease-vm@cl-test-project.iam.gserviceaccount.com",
+                external_ip: true,
+                image: "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64",
+                boot_disk_type: "pd-balanced",
+              },
               aws_launch: {
                 "us-east-1": {
                   zones: [
@@ -131,7 +212,9 @@ export function machinesConfig(include: string[], extraBindings: Record<string, 
                 },
               },
               apps: {
-                homebased: { classes: ["small", "huge", "metal", "lat", "spot"] },
+                homebased: {
+                  classes: ["small", "huge", "metal", "lat", "spot", "gcp-spot", "gcp-od", "gcp-flex", "gcp-flex-q"],
+                },
                 other: { classes: ["small"] },
               },
             },

@@ -58,13 +58,15 @@ pub struct PerProvider {
     pub latitude: u64,
     /// EC2 Spot instances
     pub ec2: u64,
+    /// GCP Compute Engine VMs
+    pub gcp: u64,
 }
 
 impl PerProvider {
     /// The count across every provider
     #[must_use]
     pub const fn total(&self) -> u64 {
-        self.digitalocean + self.phoenixnap + self.latitude + self.ec2
+        self.digitalocean + self.phoenixnap + self.latitude + self.ec2 + self.gcp
     }
 
     pub(crate) fn add(&mut self, provider: &str) {
@@ -73,6 +75,7 @@ impl PerProvider {
             "phoenixnap" => &mut self.phoenixnap,
             "latitude" => &mut self.latitude,
             "ec2" => &mut self.ec2,
+            "gcp" => &mut self.gcp,
             other => panic!("no count for provider {other}"),
         };
         *count += 1;
@@ -151,6 +154,9 @@ pub(crate) struct World {
     pub(crate) gate: Gate,
     /// Every run object, by owner
     pub(crate) objects: BTreeMap<OwnerId, ObjectState>,
+    /// Live isolate GCP adapters keyed by owner (or `None` for the sweep), dropped on reset
+    /// and cleared when a run finishes
+    pub(crate) gcp_clients: BTreeMap<Option<OwnerId>, crate::api::gcp::SharedGcp>,
     /// Objects a failed write or flush reset, which the driver resets before polling again
     pub(crate) resets: Vec<OwnerId>,
     /// Runs whose clients heard they were created, for the driver to start using
@@ -193,6 +199,7 @@ impl World {
             cloud: Cloud::default(),
             gate,
             objects: BTreeMap::new(),
+            gcp_clients: BTreeMap::new(),
             resets: Vec::new(),
             opened: Vec::new(),
             ended_machines: Vec::new(),

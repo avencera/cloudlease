@@ -5,6 +5,7 @@ import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeDigitalOcean } from "../../../tests/worker/test/fake-digitalocean";
 import { FakeEc2 } from "./fake-ec2";
+import { FakeGcp } from "./fake-gcp";
 import { FakeLatitude } from "./fake-latitude";
 import { FakeNtfy } from "./fake-ntfy";
 import { FakePhoenixNap } from "./fake-phoenixnap";
@@ -114,6 +115,7 @@ describe("the inspection routes", () => {
     new FakePhoenixNap().install();
     new FakeLatitude().install();
     new FakeEc2().install();
+    new FakeGcp().install();
     new FakeNtfy().install();
 
     // permits of earlier tests' machines would count against the hourly cap
@@ -147,7 +149,17 @@ describe("the inspection routes", () => {
       max_machines_per_run: 8,
       heartbeat_ttl_secs: 180,
     });
-    expect(report.classes.map((view) => view.name)).toEqual(["huge", "lat", "metal", "small", "spot"]);
+    expect(report.classes.map((view) => view.name)).toEqual([
+      "gcp-flex",
+      "gcp-flex-q",
+      "gcp-od",
+      "gcp-spot",
+      "huge",
+      "lat",
+      "metal",
+      "small",
+      "spot",
+    ]);
 
     const byName = Object.fromEntries(report.classes.map((view) => [view.name, view]));
     expect(byName.small).toEqual({
@@ -167,6 +179,28 @@ describe("the inspection routes", () => {
       boot_grace_secs: 1200,
     });
     expect(byName.lat).toMatchObject({ provider: "latitude", boot_grace_secs: 900 });
+    expect(byName["gcp-spot"]).toMatchObject({
+      provider: "gcp",
+      boot_grace_secs: 480,
+      specs: {
+        project: "cl-test-project",
+        machine_type: "n2-standard-4",
+        zones: ["us-central1-a", "us-east1-b"],
+        provisioning: "spot",
+        boot_disk_gib: 50,
+        boot_disk_type: "pd-balanced",
+        local_ssd_count: 0,
+        gvnic: false,
+      },
+    });
+    expect(byName["gcp-flex-q"]).toMatchObject({
+      provider: "gcp",
+      boot_grace_secs: 1080,
+      specs: {
+        provisioning: "flex_start",
+        flex_queue_secs: 600,
+      },
+    });
     expect(byName.spot).toMatchObject({
       provider: "aws",
       price_per_hour_usd: "0.030000",
@@ -194,7 +228,17 @@ describe("the inspection routes", () => {
 
     const homebased = await classes(CLIENT);
     expect(homebased.scope).toEqual({ role: "client", app: "homebased" });
-    expect(homebased.classes.map((view) => view.name)).toEqual(["huge", "lat", "metal", "small", "spot"]);
+    expect(homebased.classes.map((view) => view.name)).toEqual([
+      "gcp-flex",
+      "gcp-flex-q",
+      "gcp-od",
+      "gcp-spot",
+      "huge",
+      "lat",
+      "metal",
+      "small",
+      "spot",
+    ]);
     expect(homebased.classes.every((view) => view.apps.length === 1 && view.apps[0] === "homebased")).toBe(true);
   });
 

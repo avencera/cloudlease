@@ -69,7 +69,7 @@ with its own embedded helper before this binary is installed (`infra/aws-machine
 | `cloudlease machines spend [--since <time>]` | shows accrued spend per provider and per run since `<time>` (default 24h ago); needs the machines operator token |
 
 `<time>` is an RFC 3339 time such as `2026-12-07T15:00:00Z` or a duration ago such as `90m`,
-`24h`, `7d` or `2w`. `--provider` is `digitalocean`, `phoenixnap`, `latitude` or `aws`.
+`24h`, `7d` or `2w`. `--provider` is `digitalocean`, `phoenixnap`, `latitude`, `aws` or `gcp`.
 
 `runs` and `spend` show `ACCRUED`, the spend the caps count at each class's price, and beside
 it `ACTUAL`, what EC2 bills for AWS Spot runs from each machine's pool price history

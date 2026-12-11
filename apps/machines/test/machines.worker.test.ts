@@ -2,6 +2,7 @@ import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeDigitalOcean, tags } from "../../../tests/worker/test/fake-digitalocean";
 import { FakeEc2 } from "./fake-ec2";
+import { FakeGcp } from "./fake-gcp";
 import { FakeLatitude } from "./fake-latitude";
 import { FakeNtfy } from "./fake-ntfy";
 import { FakePhoenixNap } from "./fake-phoenixnap";
@@ -64,6 +65,7 @@ describe("cloudlease machines in miniflare", () => {
     new FakePhoenixNap().install();
     new FakeLatitude().install();
     new FakeEc2().install();
+    new FakeGcp().install();
     ntfy = new FakeNtfy();
     ntfy.install();
 
@@ -95,6 +97,7 @@ describe("cloudlease machines in miniflare", () => {
       phoenixnap: true,
       latitude: true,
       aws: true,
+      gcp: true,
       ntfy: true,
       operator: true,
     });

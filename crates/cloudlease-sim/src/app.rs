@@ -27,7 +27,7 @@ use serde_json::json;
 
 use crate::{
     Sabotage,
-    api::{SimProviders, aws, providers},
+    api::{SimProviders, aws, gcp, providers},
     gate::{CallError, Delivery, ObjectGate, SimGate},
     http::SimRuntime,
     store::{SimAlarm, SimStorage, output_gate},
@@ -43,8 +43,17 @@ pub(crate) const OWNER_TIMEOUT: u64 = secs(2);
 /// The most retries Cloudflare gives an alarm handler that keeps failing
 const ALARM_RETRIES: u32 = 6;
 
-/// The classes of the simulated app, one per provider
-pub(crate) const CLASSES: [&str; 4] = ["droplet", "metal", "lat", "spot"];
+/// The classes of the simulated app, covering every provider and GCP's provisioning models
+pub(crate) const CLASSES: [&str; 8] = [
+    "droplet",
+    "metal",
+    "lat",
+    "spot",
+    "gcp-spot",
+    "gcp-od",
+    "gcp-flex",
+    "gcp-flex-q",
+];
 
 /// The configuration of the simulated app: one class per provider, shaped like the test
 /// Worker's, each lease at most an hour, and an hourly cap a few machines fill
@@ -95,6 +104,54 @@ pub(crate) fn config(hourly_cap: CapacityLimit) -> MachinesConfig {
                 "price_per_hour_usd": "0.03",
                 "max_hours": 1,
             },
+            "gcp-spot": {
+                "provider": "gcp",
+                "machine_type": "n2-standard-4",
+                "zones": ["us-central1-a", "us-east1-b"],
+                "provisioning": "spot",
+                "boot_disk_gib": 50,
+                "price_per_hour_usd": "0.02",
+                "max_hours": 1,
+            },
+            "gcp-od": {
+                "provider": "gcp",
+                "machine_type": "e2-standard-4",
+                "zones": ["us-central1-a", "us-east1-b"],
+                "provisioning": "on_demand",
+                "boot_disk_gib": 50,
+                "price_per_hour_usd": "0.02",
+                "max_hours": 1,
+            },
+            "gcp-flex": {
+                "provider": "gcp",
+                "machine_type": "g2-standard-4",
+                "zones": ["us-central1-a", "us-east1-b"],
+                "provisioning": "flex_start",
+                "boot_disk_gib": 100,
+                "local_ssd_count": 1,
+                "gvnic": true,
+                "price_per_hour_usd": "0.03",
+                "max_hours": 1,
+            },
+            "gcp-flex-q": {
+                "provider": "gcp",
+                "machine_type": "g2-standard-4",
+                "zones": ["us-central1-a", "us-east1-b"],
+                "provisioning": "flex_start",
+                "flex_queue_secs": 300,
+                "boot_disk_gib": 100,
+                "price_per_hour_usd": "0.03",
+                "max_hours": 1,
+            },
+        },
+        "gcp_launch": {
+            "project": gcp::PROJECT,
+            "service_account_email": gcp::ACCOUNT,
+            "network": "global/networks/cloudlease-machines",
+            "vm_service_account": gcp::VM_ACCOUNT,
+            "external_ip": true,
+            "image": "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64",
+            "boot_disk_type": "pd-balanced",
         },
         "aws_launch": {
             aws::REGION: {

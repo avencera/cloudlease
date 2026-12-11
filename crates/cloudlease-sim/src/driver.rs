@@ -305,13 +305,12 @@ pub fn run(seed: u64, config: &Config) -> Result<Summary, Failure> {
             at: elapsed(world.now),
             message,
             trace: world.trace(),
-        })?;
-
-    Ok(Summary {
-        resources: world.cloud.resources.len() as u64,
-        stats: world.stats,
-        ..driver.summary
-    })
+        })
+        .map(|()| Summary {
+            resources: world.cloud.resources.len() as u64,
+            stats: world.stats,
+            ..driver.summary
+        })
 }
 
 impl Driver {
@@ -757,7 +756,12 @@ impl Driver {
             .borrow()
             .cloud
             .live(now)
-            .filter(|(_, resource)| resource.tags.kind.is_machine())
+            .filter(|(_, resource)| {
+                resource.tags.kind.is_machine()
+                    && (resource.tags.kind
+                        != cloudlease_machines::provider::MachineKind::GcpInstance
+                        || crate::api::gcp::instance_status(now, &resource.wire) == "RUNNING")
+            })
             .map(|(_, resource)| (resource.tags.owner.clone(), resource.tags.generation))
             .collect();
         for key in servers {

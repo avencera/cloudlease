@@ -309,3 +309,74 @@ fn every_committed_aws_class_fits_the_machines_stack_launch_policy() {
     assert!(iam_like(b"m?id.*", b"m6id.2xlarge"));
     assert!(matches_any(&denied, "inf2.xlarge") && matches_any(&allowed, "inf2.xlarge"));
 }
+
+#[test]
+fn the_starter_gcp_example_parses_with_the_committed_config_and_fits_var_limits() {
+    let example_jsonc = repo_file("apps/machines/wrangler.gcp.example.jsonc");
+    let stripped = strip_comments(&example_jsonc);
+    serde_json::from_str::<NoRepeatedKeys>(&stripped)
+        .unwrap_or_else(|error| panic!("wrangler.gcp.example.jsonc: {error}"));
+    let example: Value =
+        serde_json::from_str(&stripped).expect("wrangler.gcp.example.jsonc parses");
+
+    let gcp_classes = &example["MACHINES_CLASSES_GCP"];
+    assert!(
+        gcp_classes.to_string().len() <= VAR_SIZE_LIMIT,
+        "MACHINES_CLASSES_GCP is {} bytes",
+        gcp_classes.to_string().len()
+    );
+
+    let mut vars = wrangler_vars();
+    vars.insert("MACHINES_CLASSES_GCP".to_owned(), gcp_classes.clone());
+    let mut raw = vars["MACHINES_CONFIG"].clone();
+    raw["gcp_launch"] = example["gcp_launch"].clone();
+    raw["class_vars"]
+        .as_array_mut()
+        .expect("class_vars")
+        .push(Value::String("MACHINES_CLASSES_GCP".to_owned()));
+    let homebased_classes = raw["apps"]["homebased"]["classes"]
+        .as_array_mut()
+        .expect("homebased classes");
+    for name in gcp_classes.as_object().expect("gcp classes").keys() {
+        homebased_classes.push(Value::String(name.clone()));
+    }
+
+    let config = MachinesConfig::parse_with_vars(&raw.to_string(), hourly_cap(&vars), |name| {
+        vars.get(name).map(Value::to_string)
+    })
+    .expect("merged GCP starter config parses");
+
+    let launch = config.gcp_launch().expect("gcp_launch present");
+    assert_eq!(
+        launch.project.as_str(),
+        example["GCP_PROJECT"].as_str().expect("GCP_PROJECT")
+    );
+    assert_eq!(
+        launch.service_account_email.as_ref().map(|e| e.as_str()),
+        example["GCP_SERVICE_ACCOUNT_EMAIL"].as_str()
+    );
+
+    let app = AppName::parse("homebased").expect("app");
+    for name in [
+        "gcp-n2-4c-spot",
+        "gcp-e2-4c-od",
+        "gcp-l4-spot",
+        "gcp-l4-flex",
+    ] {
+        let class = config
+            .class_for(&app, &ClassName::parse(name).expect("class"))
+            .expect("starter GCP class");
+        let ProviderClass::Gcp(gcp) = &class.provider else {
+            panic!("{name} is not a GCP class");
+        };
+        if name.contains("l4") {
+            assert!(
+                gcp.source_image
+                    .as_str()
+                    .starts_with("projects/ubuntu-os-accelerator-images/global/images/family/"),
+                "{name} must use a GPU driver image, got {}",
+                gcp.source_image.as_str()
+            );
+        }
+    }
+}

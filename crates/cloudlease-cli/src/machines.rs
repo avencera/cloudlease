@@ -11,8 +11,8 @@ use cloudlease_core::time::UnixMillis;
 use cloudlease_machines::{
     catalog::{LocalStorage, Range},
     inspect::{
-        AccessScope, CapsView, ClassSpecs, ClassView, ClassesReport, RunFilter, RunSummary,
-        RunsReport,
+        AccessScope, CapsView, ClassSpecs, ClassView, ClassesReport, GcpProvisioningView,
+        RunFilter, RunSummary, RunsReport,
     },
     money::Dollars,
     provider::ProviderName,
@@ -46,7 +46,7 @@ pub enum MachinesCommand {
 /// Arguments for `cloudlease machines classes`
 #[derive(Clone, Debug, ClapArgs)]
 pub struct ClassesArgs {
-    /// Only classes of this provider: digitalocean, phoenixnap, latitude or aws
+    /// Only classes of this provider: digitalocean, phoenixnap, latitude, aws or gcp
     #[arg(long, value_name = "PROVIDER", value_parser = parse_provider)]
     pub provider: Option<ProviderName>,
 }
@@ -130,7 +130,8 @@ fn parse_provider(raw: &str) -> Result<ProviderName, String> {
         "phoenixnap" => Ok(ProviderName::PhoenixNap),
         "latitude" => Ok(ProviderName::Latitude),
         "aws" => Ok(ProviderName::Aws),
-        _ => Err("provider must be digitalocean, phoenixnap, latitude or aws".to_owned()),
+        "gcp" => Ok(ProviderName::Gcp),
+        _ => Err("provider must be digitalocean, phoenixnap, latitude, aws or gcp".to_owned()),
     }
 }
 
@@ -338,6 +339,31 @@ pub(crate) fn specs(specs: &ClassSpecs) -> String {
                 range(specs.memory_gib),
                 specs.spot_max_price_usd,
                 specs.region
+            )
+        }
+        ClassSpecs::Gcp(specs) => {
+            let model = match specs.provisioning {
+                GcpProvisioningView::Spot => "spot".to_owned(),
+                GcpProvisioningView::OnDemand => "on_demand".to_owned(),
+                GcpProvisioningView::FlexStart => match specs.flex_queue_secs {
+                    Some(secs) if secs > 0 => format!("flex_start, queue {secs}s"),
+                    _ => "flex_start".to_owned(),
+                },
+            };
+            let gpu = specs
+                .accelerator
+                .as_ref()
+                .map(|acc| format!(" + {}x {}", acc.count, acc.accelerator_type))
+                .unwrap_or_default();
+            let ssd = if specs.local_ssd_count > 0 {
+                format!(", {}x local SSD", specs.local_ssd_count)
+            } else {
+                String::new()
+            };
+            format!(
+                "{}{gpu} ({model}{ssd}) in {}",
+                specs.machine_type,
+                specs.zones.join("/")
             )
         }
     }
@@ -888,5 +914,56 @@ mod tests {
         let json = serde_json::to_value(&output).unwrap();
         assert_eq!(json["providers"][1]["actual_accrued_usd"], "0.412300");
         assert!(json["providers"][0].get("actual_accrued_usd").is_none());
+    }
+
+    #[test]
+    fn gcp_provider_and_specs_format_clearly() {
+        use cloudlease_machines::{
+            inspect::{ClassSpecs, GcpAcceleratorView, GcpProvisioningView, GcpSpecs},
+            provider::ProviderName,
+        };
+
+        use super::{parse_provider, specs};
+
+        assert_eq!(parse_provider("gcp"), Ok(ProviderName::Gcp));
+
+        let spot = ClassSpecs::Gcp(GcpSpecs {
+            project: "cl-proj".to_owned(),
+            machine_type: "g2-standard-4".to_owned(),
+            zones: vec!["us-central1-a".to_owned(), "us-east1-b".to_owned()],
+            provisioning: GcpProvisioningView::Spot,
+            flex_queue_secs: None,
+            accelerator: None,
+            image: "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64".to_owned(),
+            boot_disk_gib: 100,
+            boot_disk_type: "pd-balanced".to_owned(),
+            local_ssd_count: 1,
+            gvnic: true,
+        });
+        assert_eq!(
+            specs(&spot),
+            "g2-standard-4 (spot, 1x local SSD) in us-central1-a/us-east1-b"
+        );
+
+        let flex = ClassSpecs::Gcp(GcpSpecs {
+            project: "cl-proj".to_owned(),
+            machine_type: "n1-standard-8".to_owned(),
+            zones: vec!["us-central1-a".to_owned()],
+            provisioning: GcpProvisioningView::FlexStart,
+            flex_queue_secs: Some(600),
+            accelerator: Some(GcpAcceleratorView {
+                accelerator_type: "nvidia-tesla-t4".to_owned(),
+                count: 1,
+            }),
+            image: "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64".to_owned(),
+            boot_disk_gib: 100,
+            boot_disk_type: "hyperdisk-balanced".to_owned(),
+            local_ssd_count: 0,
+            gvnic: false,
+        });
+        assert_eq!(
+            specs(&flex),
+            "n1-standard-8 + 1x nvidia-tesla-t4 (flex_start, queue 600s) in us-central1-a"
+        );
     }
 }

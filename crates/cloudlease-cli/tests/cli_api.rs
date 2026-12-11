@@ -104,8 +104,8 @@ fn path_of(target: &str) -> &str {
 fn health() -> Value {
     json!({
         "ok": true, "version": "0.1.0+0123456789ab", "config": true, "client_tokens": true,
-        "digitalocean": true, "phoenixnap": null, "latitude": null, "aws": null, "ntfy": true,
-        "operator": true
+        "digitalocean": true, "phoenixnap": null, "latitude": null, "aws": null, "gcp": null,
+        "ntfy": true, "operator": true
     })
 }
 

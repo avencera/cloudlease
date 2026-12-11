@@ -1,6 +1,6 @@
-//! The cloudlease machines Worker: temporary DigitalOcean, phoenixNAP, Latitude.sh and AWS
-//! Spot machines whose lifetime Cloudflare enforces, so no machine depends on an agent to be
-//! deleted
+//! The cloudlease machines Worker: temporary DigitalOcean, phoenixNAP, Latitude.sh, AWS
+//! Spot and GCP Compute Engine machines whose lifetime Cloudflare enforces, so no machine
+//! depends on an agent to be deleted
 //!
 //! It serves the temporary machines contract (`/v1/runs`, `/v1/leases`) to homebased:
 //!
@@ -18,13 +18,14 @@
 //!   its third sweep in a row rather than on every one.
 //! - A cron sweep every 5 minutes that deletes every resource with the app's tag prefix that
 //!   no live lease claims, droplets, phoenixNAP servers, Latitude.sh servers and
-//!   their user data, and EC2 instances in every region of `AWS_REGIONS` alike, and alerts
-//!   on orphans.
+//!   their user data, EC2 instances in every region of `AWS_REGIONS`, and Compute Engine
+//!   instances in `GCP_PROJECT` alike, and alerts on orphans.
 //!
 //! Each machine class names its provider. Alerts go to the ntfy topic in `NTFY_URL`. The
 //! Worker has its own DigitalOcean token, optional phoenixNAP credentials, an optional
-//! Latitude.sh key and project, optional AWS keys for its own IAM user, and its own tag
-//! prefix, so it cannot touch another app's resources.
+//! Latitude.sh key and project, optional AWS keys for its own IAM user, optional GCP service
+//! account key pinned to one project, and its own tag prefix, so it cannot touch another
+//! app's resources.
 
 #[cfg(target_arch = "wasm32")]
 mod app;
@@ -35,7 +36,8 @@ use cloudlease_machines::object::MAX_PERMIT_TTL;
 use cloudlease_provider::sweep::ConfirmPolicy;
 use cloudlease_worker::{
     aws::AwsBindings, capacity::CapacityConfig, digitalocean::DigitalOceanBindings,
-    latitude::LatitudeBindings, phoenixnap::PhoenixNapBindings, sweep::SweepConfig,
+    gcp::GcpBindings, latitude::LatitudeBindings, phoenixnap::PhoenixNapBindings,
+    sweep::SweepConfig,
 };
 
 /// The namespace binding of the run objects
@@ -98,6 +100,17 @@ pub const AWS: AwsBindings<'static> = AwsBindings {
     secret_access_key: "AWS_SECRET_ACCESS_KEY",
     regions: "AWS_REGIONS",
     endpoint: Some("AWS_EC2_URL"),
+    tag_prefix: "CLOUDLEASE_TAG_PREFIX",
+};
+
+/// The GCP bindings; a Worker without the service account key and pinned project refuses GCP
+/// classes, and a key or project that disagrees with `gcp_launch` fails health and creates
+pub const GCP: GcpBindings<'static> = GcpBindings {
+    service_account_key: "GCP_SERVICE_ACCOUNT_KEY",
+    project: "GCP_PROJECT",
+    service_account_email: Some("GCP_SERVICE_ACCOUNT_EMAIL"),
+    endpoint: Some("GCP_API_BASE"),
+    token_endpoint: Some("GCP_TOKEN_URL"),
     tag_prefix: "CLOUDLEASE_TAG_PREFIX",
 };
 
