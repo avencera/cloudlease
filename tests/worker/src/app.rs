@@ -8,8 +8,9 @@ use cloudlease_core::{
     ids::{Generation, LeaseId, OwnerId},
     lease::{Lease, LeasePolicy},
 };
-use cloudlease_provider::digitalocean::{
-    BootScript, DoKind, DoSpec, DropletImage, DropletSpec, ResourceName, Slug,
+use cloudlease_provider::{
+    digitalocean::{BootScript, DoKind, DoSpec, DropletImage, DropletSpec, ResourceName, Slug},
+    http::{HttpMethod, HttpRequest, HttpTransport},
 };
 use cloudlease_worker::{
     capacity::CapacityGate,
@@ -17,7 +18,7 @@ use cloudlease_worker::{
     error::CloudleaseResult,
     http::{HttpError, json_response, read_json},
     owner::{self, SWEEP_PATH},
-    runtime::{WorkersRuntime, now},
+    runtime::{WorkersFetchTransport, WorkersRuntime, now, within},
     store::HoldingStore,
     sweep::run_sweep,
 };
@@ -40,11 +41,40 @@ async fn sweep(env: &Env) -> worker::Result<Response> {
     json_response(200, &report)
 }
 
-/// Runs the sweep on demand so the suite can read its report
+/// The endpoint the suite stalls, so a request to it only ends when it is aborted
+const STALLED_URL: &str = "https://stalled.test/";
+
+/// Sends a request to the stalled endpoint and gives up on it after 50 milliseconds, as a
+/// create gives up at its deadline, dropping the request before it settles
+async fn abandon() -> worker::Result<Response> {
+    let url = url::Url::parse(STALLED_URL)
+        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let request = HttpRequest {
+        method: HttpMethod::Get,
+        url,
+        headers: Vec::new(),
+        body: None,
+        timeout: Duration::from_secs(30),
+    };
+    let answered = within(
+        Duration::from_millis(50),
+        WorkersFetchTransport.send(request),
+    )
+    .await
+    .is_some();
+
+    json_response(200, &serde_json::json!({ "answered": answered }))
+}
+
+/// Runs the sweep on demand so the suite can read its report, and abandons a request on
+/// demand so it can check the request's fetch was aborted
 #[event(fetch)]
 pub async fn fetch(request: Request, env: Env, _context: Context) -> worker::Result<Response> {
     if request.method() == Method::Post && request.path() == "/test/sweep" {
         return sweep(&env).await;
+    }
+    if request.method() == Method::Post && request.path() == "/test/abandon" {
+        return abandon().await;
     }
 
     HttpError::not_found().into_response()

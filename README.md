@@ -60,7 +60,8 @@ receive.
   boots from). A resource whose create
   response was lost is found by its tags. A create, including any lookups its adapter
   makes before the create request, gives up 90 seconds (`CREATE_BUDGET`) after it was
-  requested. An empty tag search counts as absence only when it was sent two minutes or
+  requested: it sends nothing from then on, and in a Worker the request in flight is
+  aborted. An empty tag search counts as absence only when it was sent two minutes or
   more after the later of the lease's end and that give-up time, so a create still in
   flight is not missed.
 - Leases end when released, when a heartbeat is missed, at the hard deadline, or when

@@ -900,6 +900,7 @@ dependencies = [
  "cloudlease-worker",
  "serde",
  "serde_json",
+ "url",
  "wasm-bindgen",
  "worker",
 ]
