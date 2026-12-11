@@ -41,8 +41,8 @@ use crate::{
     app::{
         inspect,
         settings::{
-            aws, client_tokens, config, digitalocean, error_response, internal, latitude,
-            operator_token, phoenixnap, secret,
+            aws, client_tokens, config, digitalocean, error_response, gcp, internal, latitude,
+            operator_token, phoenixnap, secret, verify_gcp_pin,
         },
         spend,
     },
@@ -311,6 +311,25 @@ fn health(env: &Env) -> Result<Response, ApiError> {
         needs(ProviderName::Aws),
         "a class uses AWS, but AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are not set",
     );
+    // the key must work and match gcp_launch's pinned project and optional service account
+    let gcp = optional(
+        "gcp",
+        gcp(env).map_err(|e| e.to_string()).and_then(|built| {
+            let Some(adapter) = built else {
+                return Ok(false);
+            };
+            if let Some(launch) = parsed.as_ref().ok().and_then(MachinesConfig::gcp_launch) {
+                verify_gcp_pin(
+                    &adapter,
+                    &launch.project,
+                    launch.service_account_email.as_ref(),
+                )?;
+            }
+            Ok(true)
+        }),
+        needs(ProviderName::Gcp),
+        "a class uses GCP, but GCP_SERVICE_ACCOUNT_KEY and GCP_PROJECT are not set",
+    );
     let config = check("config", parsed.map(drop).map_err(|e| e.message));
     let tokens = check(
         "client_tokens",
@@ -334,6 +353,7 @@ fn health(env: &Env) -> Result<Response, ApiError> {
             phoenixnap,
             latitude,
             aws,
+            gcp,
             ntfy,
             operator,
         },
