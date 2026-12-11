@@ -598,35 +598,47 @@ where
         });
     }
 
-    /// Reads a just launched machine's pool price, best effort
-    async fn read_launch_price(&self, provider: &H::Provider, generation: Generation) {
-        let Ok(Some(record)) = self.storage.record(generation) else {
-            return;
-        };
-        let Some((region, placement)) = record
-            .admitted()
-            .and_then(|admitted| admitted.aws_spot.as_ref())
-            .and_then(|spot| Some((spot.region.clone(), spot.placement.clone()?)))
-        else {
-            return;
-        };
-        let now = self.now();
+    /// Reads a live machine's pool price, which estimates its cost until it is gone
+    ///
+    /// It runs on the alarm rather than in the create, so a slow price read never holds up
+    /// the create's answer. A refused read stops all reads of the machine's prices; any
+    /// other failure waits [`crate::spot::FINALIZE_RETRY`] before the next.
+    async fn read_launch_price(
+        &self,
+        provider: &H::Provider,
+        due: &SpotDue,
+        placement: &SpotPlacement,
+        now: UnixMillis,
+    ) {
         let query = SpotPriceQuery {
-            instance_type: placement.instance_type,
-            availability_zone: placement.availability_zone,
+            instance_type: placement.instance_type.clone(),
+            availability_zone: placement.availability_zone.clone(),
             start: now,
             end: now,
         };
-        let points = match provider.spot_price_history(&region, query).await {
+        let points = match provider.spot_price_history(&due.spot.region, query).await {
             Ok(points) => points,
+            Err(error) if error.code == ProviderErrorCode::PermissionDenied => {
+                self.host.log(
+                    Level::Warn,
+                    &format!(
+                        "the actual cost of {} is unknown: reading Spot prices was refused \
+                         ({error}); grant ec2:DescribeSpotPriceHistory",
+                        due.hostname
+                    ),
+                );
+                self.update_spot(due.generation, AwsSpot::abandon);
+                return;
+            }
             Err(error) => {
                 self.host.log(
                     Level::Warn,
                     &format!(
-                        "the Spot price of {} is unknown, so its actual cost is too: {error}",
-                        record.hostname
+                        "reading the Spot price of {} will retry: {error}",
+                        due.hostname
                     ),
                 );
+                self.update_spot(due.generation, |spot| spot.launch_price_failed(now));
                 return;
             }
         };
@@ -640,18 +652,20 @@ where
         let Some(live) = live else {
             self.host.log(
                 Level::Warn,
-                &format!("EC2 reported no Spot price for {}", record.hostname),
+                &format!(
+                    "EC2 reported no Spot price for {}; will retry",
+                    due.hostname
+                ),
             );
+            self.update_spot(due.generation, |spot| spot.launch_price_failed(now));
             return;
         };
-        self.update_spot(generation, |spot| AwsSpot {
+        self.update_spot(due.generation, |spot| AwsSpot {
             pricing: match &spot.pricing {
-                SpotPricing::Open {
-                    failures, retry_at, ..
-                } => SpotPricing::Open {
+                SpotPricing::Open { failures, .. } => SpotPricing::Open {
                     live: Some(live),
                     failures: *failures,
-                    retry_at: *retry_at,
+                    retry_at: None,
                 },
                 settled => settled.clone(),
             },
@@ -659,8 +673,9 @@ where
         });
     }
 
-    /// Settles what each gone Spot machine of the run cost, and finds the pool of one whose
-    /// launch answer was lost while EC2 still describes it
+    /// Settles what each gone Spot machine of the run cost, reads the price of each live one
+    /// not yet priced, and finds the pool of one whose launch answer was lost while EC2 still
+    /// describes it
     ///
     /// Every read is best effort: a failure is logged, retried a bounded number of times,
     /// and never holds up a delete, a release or a permit.
@@ -704,6 +719,9 @@ where
                 }
                 (Some(placement), Some(gone_at), _) => {
                     self.finalize_spot(provider, &due, placement, gone_at).await;
+                }
+                (Some(placement), None, _) if due.spot.lacks_launch_price() => {
+                    self.read_launch_price(provider, &due, placement, now).await;
                 }
                 _ => {}
             }
@@ -2036,7 +2054,6 @@ where
         )
         .await?;
         self.created.set(true);
-        object.read_launch_price(provider, generation).await;
 
         Ok(())
     }

@@ -3,8 +3,8 @@
 //! A run's spend, its caps and the hourly gate count every machine at its class's
 //! `price_per_hour_usd`, a ceiling no pool can bill past. This module tracks what AWS bills
 //! instead, for reports only: the run object records where EC2 launched each machine
-//! ([`SpotPlacement`]), reads that pool's Spot price once at launch, and reads its price
-//! history over the machine's whole life once the machine is confirmed gone.
+//! ([`SpotPlacement`]), reads that pool's Spot price on the alarm after launch, and reads its
+//! price history over the machine's whole life once the machine is confirmed gone.
 //!
 //! Every read is best effort. A refused permission or a failed read never fails a launch,
 //! holds up a release or keeps a permit; it leaves the machine's actual cost unknown, and a
@@ -207,6 +207,32 @@ impl AwsSpot {
                 }
             }
             SpotPricing::Open { live, .. } => SpotPricing::Abandoned { live: *live },
+            settled => settled.clone(),
+        };
+
+        Self {
+            pricing,
+            ..self.clone()
+        }
+    }
+
+    /// Reports whether the machine's pool is known but its price is not yet, so the run
+    /// object reads it while the machine lives
+    #[must_use]
+    pub const fn lacks_launch_price(&self) -> bool {
+        self.placement.is_some() && matches!(self.pricing, SpotPricing::Open { live: None, .. })
+    }
+
+    /// Records a launch price read that failed at `now`, waiting [`FINALIZE_RETRY`] before
+    /// the next read without counting toward the history read attempts
+    #[must_use]
+    pub fn launch_price_failed(&self, now: UnixMillis) -> Self {
+        let pricing = match &self.pricing {
+            SpotPricing::Open { live, failures, .. } => SpotPricing::Open {
+                live: *live,
+                failures: *failures,
+                retry_at: Some(now.saturating_add(FINALIZE_RETRY)),
+            },
             settled => settled.clone(),
         };
 
@@ -545,10 +571,11 @@ fn price_at(points: &[SpotPrice], at: UnixMillis) -> Option<SpotPrice> {
 #[cfg(test)]
 mod tests {
     use cloudlease_core::time::UnixMillis;
-    use cloudlease_provider::aws::{AwsRegion, SpotPricePoint};
+    use cloudlease_provider::aws::{AvailabilityZone, AwsRegion, InstanceType, SpotPricePoint};
 
     use super::{
-        ActualCost, AwsSpot, FINALIZE_ATTEMPTS, SpotBill, SpotPrice, SpotPricing, spot_compute,
+        ActualCost, AwsSpot, FINALIZE_ATTEMPTS, SpotBill, SpotPlacement, SpotPrice, SpotPricing,
+        spot_compute,
     };
     use crate::money::MicroUsd;
 
@@ -721,6 +748,20 @@ mod tests {
     fn pricing_retries_a_bounded_number_of_times_and_keeps_the_launch_price() {
         let live = price(T0, "0.5");
         let mut spot = AwsSpot::new(AwsRegion::parse("us-east-1").unwrap(), dollars("0.01"));
+        // a launch price read waits out a failure but uses up none of the history reads
+        assert!(!spot.lacks_launch_price());
+        spot.placement = Some(SpotPlacement {
+            instance_type: InstanceType::parse("c7g.4xlarge").unwrap(),
+            availability_zone: AvailabilityZone::parse("us-east-1a").unwrap(),
+        });
+        assert!(spot.lacks_launch_price());
+        let waiting = spot.launch_price_failed(at(T0));
+        assert_eq!(waiting.next_read(at(T0)), Some(at(T0 + 600 * SEC)));
+        assert!(matches!(
+            waiting.pricing,
+            SpotPricing::Open { failures: 0, .. }
+        ));
+
         spot.pricing = SpotPricing::Open {
             live: Some(live),
             failures: 0,

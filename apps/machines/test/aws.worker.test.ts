@@ -437,8 +437,11 @@ describe("AWS Spot machines in miniflare", () => {
   it("prices a released instance from EC2's price history, each instance hour at the price it started at", async () => {
     const run = await spotRun();
     const lease = await createMachine(run, "hb-spot-cost");
-
-    // the launch reads the pool's live price, so a running machine shows an estimate
+    // the create answers without waiting on a price read; the next alarm reads the pool's
+    // live price, and a running machine then shows an estimate
+    expect(ec2.spotPriceReads()).toEqual([]);
+    expect((await readLease(lease.lease_id)).spot).not.toHaveProperty("actual_cost_usd");
+    await runDurableObjectAlarm(runStub(run.run_id));
     const launched = await readLease(lease.lease_id);
     expect(launched.spot).toMatchObject({
       instance_type: "c7g.4xlarge",
@@ -508,12 +511,14 @@ describe("AWS Spot machines in miniflare", () => {
   it("launches, releases and returns permits when price history is refused, and claims no actual cost", async () => {
     const run = await spotRun();
     const priced = await createMachine(run, "hb-spot-priced");
+    await runDurableObjectAlarm(runStub(run.run_id));
     expect((await readLease(priced.lease_id)).spot?.actual_cost_usd).toBeDefined();
 
     // a role without ec2:DescribeSpotPriceHistory
     ec2.refuseSpotPrices = true;
     const unpriced = await createMachine(run, "hb-spot-unpriced");
     expect(unpriced.state).toBe("running");
+    await runDurableObjectAlarm(runStub(run.run_id));
     const view = await readLease(unpriced.lease_id);
     expect(view.spot).toEqual({
       instance_type: "c7g.4xlarge",
@@ -546,6 +551,8 @@ describe("AWS Spot machines in miniflare", () => {
   it("keeps the launch price as an estimate while a failing price history read retries", async () => {
     const run = await spotRun();
     const lease = await createMachine(run, "hb-spot-retry");
+    await runDurableObjectAlarm(runStub(run.run_id));
+    expect((await readLease(lease.lease_id)).spot?.spot_price_per_hour_usd).toBe(DEFAULT_SPOT_PRICE);
     ec2.failSpotPrices = true;
     const token = leaseToken("hb-spot-retry");
     expect((await call("POST", `/v1/leases/${lease.lease_id}/release`, token, { reason: "done" })).status).toBe(202);

@@ -1,6 +1,6 @@
 // the read-only inspection routes: GET /v1/classes and GET /v1/runs, scoped by the bearer
 
-import { runInDurableObject } from "cloudflare:test";
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeDigitalOcean } from "../../../tests/worker/test/fake-digitalocean";
@@ -19,6 +19,7 @@ import {
   OTHER_CLIENT,
   permits,
   runBody,
+  runStub,
   type RunView,
 } from "./support";
 
@@ -245,6 +246,8 @@ describe("the inspection routes", () => {
   it("shows what an AWS Spot run actually costs beside the ceiling it is held to", async () => {
     const run = await createRun({ class: "spot", name: "pool-inspect-spot" });
     await createMachine(run, "hb-inspect-spot-1");
+    // the alarm reads the pool's price, which a create does not wait for
+    await runDurableObjectAlarm(runStub(run.run_id));
 
     const summary = (await runs(OPERATOR)).runs.find((candidate) => candidate.run_id === run.run_id);
     expect(summary).toMatchObject({

@@ -1,6 +1,6 @@
 // the operator's spend report: GET /v1/spend over the run index
 
-import { runInDurableObject } from "cloudflare:test";
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeDigitalOcean } from "../../../tests/worker/test/fake-digitalocean";
@@ -21,6 +21,7 @@ import {
   micros,
   MINUTE,
   permits,
+  runStub,
   settle,
 } from "./support";
 
@@ -167,6 +168,8 @@ describe("the operator's spend report", () => {
   it("reports what AWS Spot runs actually cost, and no actual cost for other providers", async () => {
     const spot = await createRun({ class: "spot", name: "pool-spend-spot" });
     const lease = await createMachine(spot, "hb-spend-spot-1");
+    // the alarm reads the pool's price, which a create does not wait for
+    await runDurableObjectAlarm(runStub(spot.run_id));
     await backdateMachine(lease, 30 * MINUTE);
     const droplets = await createRun({ name: "pool-spend-do-actual" });
     await createMachine(droplets, "hb-spend-do-actual-1");
