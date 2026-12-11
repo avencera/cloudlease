@@ -12,7 +12,9 @@ import { FakeGcp } from "./fake-gcp";
 import { FakeLatitude } from "./fake-latitude";
 import { FakeNtfy } from "./fake-ntfy";
 import { FakePhoenixNap } from "./fake-phoenixnap";
-import { BASE, call, CLIENT, createRun, runBody } from "./support";
+import { BASE, call, CLIENT, createRun, runBody, scheduled } from "./support";
+
+let gcp: FakeGcp;
 
 describe("GCP single-project and service-account pinning", () => {
   beforeEach(() => {
@@ -20,7 +22,8 @@ describe("GCP single-project and service-account pinning", () => {
     new FakePhoenixNap().install();
     new FakeLatitude().install();
     new FakeEc2().install();
-    new FakeGcp("other-gcp-project").install();
+    gcp = new FakeGcp("other-gcp-project");
+    gcp.install();
     new FakeNtfy().install();
   });
 
@@ -50,6 +53,10 @@ describe("GCP single-project and service-account pinning", () => {
     // other providers stay unaffected
     const doRun = await createRun({ class: "small", name: "pool-do-ok" });
     expect(doRun.class).toBe("small");
+
+    // the sweep also enforces the pin and never queries the mismatched GCP project
+    await scheduled();
+    expect(gcp.log).toEqual([]);
   });
 
   it("fails health with 503 when gcp_launch.service_account_email disagrees with the Worker key", async () => {

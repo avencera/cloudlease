@@ -729,8 +729,15 @@ override. Then by `provider`:
   boot disk and local NVMe SSDs, `enable-oslogin=FALSE`, `block-project-ssh-keys=TRUE`,
   zero OAuth scopes on its optional `vm_service_account` (never the default Compute SA),
   and `maxRunDuration` + `instanceTerminationAction=DELETE` as a server-side deadline
-  backstop. See `apps/machines/wrangler.gcp.example.jsonc` for ready-to-paste starter
-  classes (Spot CPU, On-Demand CPU, Spot GPU L4, Flex-start GPU L4).
+  backstop. GPU classes should override `image` to a driver-bundled family such as
+  `projects/ubuntu-os-accelerator-images/global/images/family/ubuntu-accelerator-2404-amd64-with-nvidia-580`
+  (or install NVIDIA drivers in boot commands), and `price_per_hour_usd` should be set as a
+  conservative ceiling covering compute, boot disk, local SSDs, external IP, and
+  regional/daily Spot price variation. Every GCP alarm, delete, presence check, and sweep
+  verifies `GCP_PROJECT` (and `GCP_SERVICE_ACCOUNT_EMAIL` when set) against `gcp_launch`
+  and fails closed on mismatch; drain active GCP leases before rotating to a new project.
+  See `apps/machines/wrangler.gcp.example.jsonc` for ready-to-paste starter classes (Spot
+  CPU, On-Demand CPU, Spot GPU L4, Flex-start GPU L4).
 
 Cloudflare caps each Worker variable at 5 KB, so `class_vars` may name more variables,
 each starting with `MACHINES_CLASSES_` and holding a JSON object of classes in the same

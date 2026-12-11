@@ -761,7 +761,12 @@ impl Driver {
             .borrow()
             .cloud
             .live(now)
-            .filter(|(_, resource)| resource.tags.kind.is_machine())
+            .filter(|(_, resource)| {
+                resource.tags.kind.is_machine()
+                    && (resource.tags.kind
+                        != cloudlease_machines::provider::MachineKind::GcpInstance
+                        || crate::api::gcp::instance_status(now, &resource.wire) == "RUNNING")
+            })
             .map(|(_, resource)| (resource.tags.owner.clone(), resource.tags.generation))
             .collect();
         for key in servers {

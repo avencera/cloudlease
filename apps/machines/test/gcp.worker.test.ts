@@ -237,6 +237,28 @@ describe("GCP Compute Engine machines in miniflare", () => {
     expect(await permits()).toEqual([]);
   });
 
+  it("ends a stopped GCP VM as interrupted, deletes it, and releases its permit", async () => {
+    const run = await createRun({ class: "gcp-od", name: "pool-gcp-maint" });
+    const lease = await createMachine(run, "hb-gcp-maint");
+    const instance = onlyInstance();
+    const token = leaseFileOf(instance).token;
+    // machine booted and renewed, so heartbeat is fresh
+    const renew = await call("POST", `/v1/leases/${lease.lease_id}/renew`, token, {});
+    expect(renew.status).toBe(200);
+
+    // host maintenance stops the VM (TERMINATED), leaving its disks until deleted
+    gcp.stop(instance.id);
+    await backdateMachine(lease, 3 * MINUTE);
+    await runDurableObjectAlarm(runStub(run.run_id));
+    const released = await settle(lease);
+
+    expect(released.state).toBe("released");
+    expect(released.release).toMatchObject({ reason: "interrupted", by: "cloudlease" });
+    expect(gcp.instances.has(instance.id)).toBe(false);
+    expect(gcp.log.some((entry) => entry.startsWith(`DELETE `))).toBe(true);
+    expect(await permits()).toEqual([]);
+  });
+
   it("reports gcp on health and rejects runs on unknown classes", async () => {
     const response = await call("GET", "/v1/health", null);
     expect(response.status).toBe(200);

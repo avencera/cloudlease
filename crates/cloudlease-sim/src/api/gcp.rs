@@ -10,7 +10,7 @@ use cloudlease_core::{
     sweep::Inventory,
     tags::{ManagedTags, OwnerTags, TagMatch},
 };
-use cloudlease_machines::provider::MachineKind;
+use cloudlease_machines::provider::{GcpStatusProvider, MachineKind};
 use cloudlease_provider::{
     error::ProviderResult,
     gcp::{
@@ -154,6 +154,12 @@ impl CloudProvider for SharedGcp {
     }
 }
 
+impl GcpStatusProvider for SharedGcp {
+    async fn is_instance_live(&self, id: &ResourceId) -> ProviderResult<bool> {
+        self.0.is_instance_live(id).await
+    }
+}
+
 /// Returns the cached GCP adapter for `owner` (or the sweep when `None`), building it once
 /// per live isolate
 pub(crate) fn cached_provider(sim: &Sim, owner: Option<&OwnerId>) -> SharedGcp {
@@ -274,14 +280,30 @@ fn instance_id(zone: &str, name: &str) -> Option<ResourceId> {
     ResourceId::parse(format!("{zone}__{name}")).ok()
 }
 
-fn render_instance(wire: &Value) -> Value {
+/// Computes the simulated Compute Engine instance status at `now`
+pub(crate) fn instance_status(now: u64, wire: &Value) -> &'static str {
+    if wire["queue_expired_at"]
+        .as_u64()
+        .is_some_and(|at| now >= at)
+    {
+        "TERMINATED"
+    } else if wire["ready_at"].as_u64().is_some_and(|at| now < at)
+        || wire["queue_expired_at"].as_u64().is_some()
+    {
+        "PENDING"
+    } else {
+        "RUNNING"
+    }
+}
+
+fn render_instance(now: u64, wire: &Value) -> Value {
     let zone = wire["zone"].as_str().unwrap_or_default();
     let name = wire["name"].as_str().unwrap_or_default();
     json!({
         "kind": "compute#instance",
         "name": name,
         "zone": format!("{API_URL}compute/v1/projects/{PROJECT}/zones/{zone}"),
-        "status": wire["status"],
+        "status": instance_status(now, wire),
         "machineType": format!("{API_URL}compute/v1/projects/{PROJECT}/zones/{zone}/machineTypes/{}", wire["machineType"].as_str().unwrap_or_default()),
         "labels": wire["labels"],
         "scheduling": { "provisioningModel": wire["provisioningModel"] },
@@ -297,8 +319,13 @@ fn insert(world: &mut World, request: &HttpRequest, zone: &str) -> HttpResponse 
         .expect("every GCP insert carries a requestId");
     let token_key = format!("gcp:{zone}:{request_id}");
     if let Some(previous) = world.cloud.client_tokens.get(&token_key) {
+        let status = serde_json::from_slice::<Value>(previous)
+            .ok()
+            .and_then(|v| v["error"]["code"].as_u64())
+            .and_then(|code| u16::try_from(code).ok())
+            .unwrap_or(200);
         return HttpResponse {
-            status: 200,
+            status,
             headers: Vec::new(),
             body: previous.clone(),
         };
@@ -330,24 +357,25 @@ fn insert(world: &mut World, request: &HttpRequest, zone: &str) -> HttpResponse 
 
     if world.refuses_stock() {
         world.log(format!("gcp: stockout in {zone} for {name}"));
-        if world.rng.chance(500) {
-            return gcp_error(
+        let response = if world.rng.chance(500) {
+            gcp_error(
                 503,
                 "ZONE_RESOURCE_POOL_EXHAUSTED",
                 &format!("no capacity in {zone}"),
-            );
-        }
-        let op_name = format!("op-stockout-{}", world.cloud.next_number());
-        let response = respond(
-            200,
-            &json!({
-                "kind": "compute#operation",
-                "name": op_name,
-                "zone": format!("{API_URL}compute/v1/projects/{PROJECT}/zones/{zone}"),
-                "operationType": "insert",
-                "status": "RUNNING",
-            }),
-        );
+            )
+        } else {
+            let op_name = format!("op-stockout-{}", world.cloud.next_number());
+            respond(
+                200,
+                &json!({
+                    "kind": "compute#operation",
+                    "name": op_name,
+                    "zone": format!("{API_URL}compute/v1/projects/{PROJECT}/zones/{zone}"),
+                    "operationType": "insert",
+                    "status": "RUNNING",
+                }),
+            )
+        };
         world
             .cloud
             .client_tokens
@@ -359,11 +387,28 @@ fn insert(world: &mut World, request: &HttpRequest, zone: &str) -> HttpResponse 
         .as_str()
         .unwrap_or("STANDARD")
         .to_owned();
-    let queued = provisioning == "FLEX_START"
-        && body["params"]["requestValidForDuration"]["seconds"]
-            .as_str()
-            .and_then(|s| s.parse::<u64>().ok())
-            .is_some_and(|secs| secs > 0);
+    let queue_secs = (provisioning == "FLEX_START")
+        .then(|| {
+            body["params"]["requestValidForDuration"]["seconds"]
+                .as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+        })
+        .flatten()
+        .unwrap_or(0);
+    let queued = queue_secs > 0;
+    let (ready_at, queue_expired_at) = if queued {
+        // in faulty runs, occasionally let a queued Flex-start request time out without
+        // capacity so it transitions PENDING -> TERMINATED and exercises interruption cleanup
+        if world.http_faults && world.rng.chance(100) {
+            (None, Some(world.now + secs(queue_secs)))
+        } else {
+            let max_wait = queue_secs.clamp(30, 240);
+            let wait = world.rng.range(secs(30), secs(max_wait));
+            (Some(world.now + wait), None)
+        }
+    } else {
+        (None, None)
+    };
     let machine_type = body["machineType"]
         .as_str()
         .and_then(|s| s.rsplit('/').next())
@@ -373,7 +418,8 @@ fn insert(world: &mut World, request: &HttpRequest, zone: &str) -> HttpResponse 
     let wire = json!({
         "name": name,
         "zone": zone,
-        "status": if queued { "PENDING" } else { "RUNNING" },
+        "ready_at": ready_at,
+        "queue_expired_at": queue_expired_at,
         "machineType": machine_type,
         "labels": body["labels"],
         "provisioningModel": provisioning,
@@ -486,7 +532,7 @@ fn get_instance(world: &World, zone: &str, name: &str) -> HttpResponse {
     let found = instance_id(zone, name).and_then(|id| {
         let resource = world.cloud.resources.get(&id)?;
         (is_gcp(resource) && resource.is_readable(world.now))
-            .then(|| render_instance(&resource.wire))
+            .then(|| render_instance(world.now, &resource.wire))
     });
     match found {
         Some(instance) => respond(200, &instance),
@@ -545,7 +591,7 @@ fn aggregated_list(world: &mut World, request: &HttpRequest, sent: u64) -> HttpR
         .resources
         .values()
         .filter(|resource| is_gcp(resource) && resource.is_listed(snapshot))
-        .map(|resource| render_instance(&resource.wire))
+        .map(|resource| render_instance(snapshot, &resource.wire))
         .collect();
     let end = (start + PAGE_SIZE).min(all.len());
     let mut items: BTreeMap<String, Vec<Value>> = BTreeMap::new();
@@ -582,7 +628,7 @@ mod tests {
         tags::{Ceiling, OwnerTags},
         time::UnixMillis,
     };
-    use cloudlease_machines::provider::{MachineKind, MachineSpec};
+    use cloudlease_machines::provider::{MachineKind, MachineLiveness, MachineSpec};
     use cloudlease_provider::{
         gcp::{
             GcpBootDisk, GcpDiskType, GcpFlexQueue, GcpImageRef, GcpInstanceSpec, GcpMachineType,
@@ -694,7 +740,7 @@ mod tests {
     }
 
     #[test]
-    fn queued_flex_start_starts_pending_and_is_present() {
+    fn queued_flex_start_starts_pending_then_runs_or_terminates() {
         let sim = world(2, Faults::default());
         let providers = providers(&sim, None);
         let owner = owner(&sim);
@@ -708,13 +754,60 @@ mod tests {
             ),
         )
         .unwrap();
+        let now = sim.borrow().now;
         assert_eq!(
-            sim.borrow().cloud.resources.get(&id).unwrap().wire["status"],
+            super::instance_status(now, &sim.borrow().cloud.resources.get(&id).unwrap().wire),
             "PENDING"
         );
         assert_eq!(
             block_on(&sim, providers.presence(MachineKind::GcpInstance, &id)).unwrap(),
             Presence::Present
+        );
+        assert!(
+            block_on(
+                &sim,
+                providers.is_machine_live(MachineKind::GcpInstance, &id)
+            )
+            .unwrap()
+        );
+
+        // once capacity arrives, the VM enters RUNNING
+        let ready_at = sim.borrow().cloud.resources.get(&id).unwrap().wire["ready_at"]
+            .as_u64()
+            .expect("queued VM has ready_at");
+        sim.borrow_mut().now = ready_at;
+        assert_eq!(
+            super::instance_status(
+                ready_at,
+                &sim.borrow().cloud.resources.get(&id).unwrap().wire
+            ),
+            "RUNNING"
+        );
+        assert!(
+            block_on(
+                &sim,
+                providers.is_machine_live(MachineKind::GcpInstance, &id)
+            )
+            .unwrap()
+        );
+
+        // if a VM transitions to TERMINATED (e.g. queue timeout or host maintenance), presence
+        // still reports Present so cleanup waits for disk deletion, while liveness reports false
+        // so the lease ends as interrupted right away
+        let expired_at = ready_at + secs(60);
+        sim.borrow_mut().cloud.resources.get_mut(&id).unwrap().wire["queue_expired_at"] =
+            serde_json::json!(expired_at);
+        sim.borrow_mut().now = expired_at;
+        assert_eq!(
+            block_on(&sim, providers.presence(MachineKind::GcpInstance, &id)).unwrap(),
+            Presence::Present
+        );
+        assert!(
+            !block_on(
+                &sim,
+                providers.is_machine_live(MachineKind::GcpInstance, &id)
+            )
+            .unwrap()
         );
     }
 

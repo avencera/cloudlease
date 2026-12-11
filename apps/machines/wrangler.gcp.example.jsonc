@@ -19,6 +19,10 @@
     "boot_disk_type": "pd-balanced"
   },
   "MACHINES_CLASSES_GCP": {
+    // Hourly prices are conservative spend-cap ceilings covering compute, boot disk, local SSD,
+    // external IP, and regional/daily Spot price variation across the listed zones. Adjust if you
+    // change regions or disk sizes.
+    //
     // Spot CPU: 4 vCPU, 16 GiB RAM, multi-zone stockout fallback
     "gcp-n2-4c-spot": {
       "provider": "gcp",
@@ -26,7 +30,7 @@
       "zones": ["us-central1-a", "us-central1-b", "us-east1-b"],
       "provisioning": "spot",
       "boot_disk_gib": 50,
-      "price_per_hour_usd": "0.08",
+      "price_per_hour_usd": "0.12",
       "max_hours": 4
     },
     // On-Demand CPU: 4 vCPU, 16 GiB RAM, non-preemptible
@@ -36,28 +40,32 @@
       "zones": ["us-central1-a", "us-central1-b", "us-east1-b"],
       "provisioning": "on_demand",
       "boot_disk_gib": 50,
-      "price_per_hour_usd": "0.15",
+      "price_per_hour_usd": "0.18",
       "max_hours": 4
     },
-    // Spot GPU: 1x NVIDIA L4 (g2-standard-4 comes with its L4 attached), 1x 375 GiB local NVMe SSD
+    // Spot GPU: 1x NVIDIA L4 (g2-standard-4 includes its L4), 1x 375 GiB local NVMe SSD,
+    // Ubuntu 24.04 Accelerator Optimized image with pre-installed NVIDIA drivers
     "gcp-l4-spot": {
       "provider": "gcp",
       "machine_type": "g2-standard-4",
       "zones": ["us-central1-a", "us-east1-b", "us-west1-b"],
       "provisioning": "spot",
+      "image": "projects/ubuntu-os-accelerator-images/global/images/family/ubuntu-accelerator-2404-amd64-with-nvidia-580",
       "boot_disk_gib": 100,
       "local_ssd_count": 1,
       "gvnic": true,
-      "price_per_hour_usd": "0.40",
+      "price_per_hour_usd": "0.60",
       "max_hours": 4
     },
-    // Flex-start GPU: 1x NVIDIA L4 queued up to 10 minutes via Dynamic Workload Scheduler
+    // Flex-start GPU: 1x NVIDIA L4 queued up to 10 minutes via Dynamic Workload Scheduler,
+    // Ubuntu 24.04 Accelerator Optimized image with pre-installed NVIDIA drivers
     "gcp-l4-flex": {
       "provider": "gcp",
       "machine_type": "g2-standard-4",
       "zones": ["us-central1-a", "us-east1-b", "us-west1-b"],
       "provisioning": "flex_start",
       "flex_queue_secs": 600,
+      "image": "projects/ubuntu-os-accelerator-images/global/images/family/ubuntu-accelerator-2404-amd64-with-nvidia-580",
       "boot_disk_gib": 100,
       "gvnic": true,
       "price_per_hour_usd": "0.80",

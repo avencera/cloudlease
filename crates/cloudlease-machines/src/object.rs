@@ -40,7 +40,7 @@ use cloudlease_provider::{
     latitude::{self, UserDataSpec},
     owner::{self, OwnerError, OwnerStore},
     phoenixnap::{self, ServerSpec},
-    provider::{CloudProvider, CreateSpec, Presence},
+    provider::{CloudProvider, CreateSpec},
 };
 use serde::Serialize;
 use thiserror::Error;
@@ -56,8 +56,8 @@ use crate::{
     inspect::{RunSummary, SummaryRequest, run_summary},
     money::MicroUsd,
     provider::{
-        LatPlacement, LatitudeSpec, MachineKind, MachineSpec, PnapPlacement, ProviderName,
-        SpotCalls,
+        LatPlacement, LatitudeSpec, MachineKind, MachineLiveness, MachineSpec, PnapPlacement,
+        ProviderName, SpotCalls,
     },
     run::{
         Admission, Admitted, LeaseEnd, MachineEntry, MachineRecord, RunEnd, RunRecord, admit,
@@ -181,7 +181,9 @@ pub trait Host {
     /// The clock, timers and randomness
     type Runtime: Runtime;
     /// The providers of every class
-    type Provider: CloudProvider<Kind = MachineKind, Spec = MachineSpec> + SpotCalls;
+    type Provider: CloudProvider<Kind = MachineKind, Spec = MachineSpec>
+        + MachineLiveness
+        + SpotCalls;
     /// The hourly spend gate
     type Gate: Gate;
 
@@ -1499,10 +1501,12 @@ where
             .collect();
 
         for (generation, kind, id) in targets {
-            match provider.presence(kind, &id).await {
-                Ok(Presence::Present) => {}
-                // checks start PRESENCE_GRACE after the create, past EC2's read delay
-                Ok(Presence::Absent | Presence::Unseen) => {
+            match provider.is_machine_live(kind, &id).await {
+                Ok(true) => {}
+                // checks start PRESENCE_GRACE after the create, past EC2's read delay; for
+                // GCP, a stopped or terminated VM also ends the lease as interrupted so
+                // cleanup deletes the VM and its disks right away
+                Ok(false) => {
                     self.end_absent(generation, &id, now).await?;
                 }
                 Err(error) => {
@@ -1802,6 +1806,28 @@ fn run_class<'a>(
                 run.class
             ),
         ));
+    }
+    // a queued Flex-start class whose queue window grew after the run opened needs a longer
+    // boot grace than the run saved, or new machines could expire before capacity arrives
+    if let ProviderClass::Gcp(gcp) = &class.provider
+        && let Some(queue) = gcp.provisioning.queue()
+        && queue.as_secs() > 0
+    {
+        let needed =
+            Duration::from_secs(u64::from(queue.as_secs())).saturating_add(run.heartbeat.ttl());
+        if run.heartbeat.boot_grace() < needed {
+            return Err(ApiError::new(
+                ErrorCode::RunEnded,
+                format!(
+                    "class {} now waits {}s in the Flex-start queue, which needs at least {}s \
+                     of boot grace (this run saved {}s); start a new run",
+                    run.class,
+                    queue.as_secs(),
+                    needed.as_secs(),
+                    run.heartbeat.boot_grace().as_secs()
+                ),
+            ));
+        }
     }
 
     Ok(class)
@@ -2174,5 +2200,81 @@ fn visible_instance(holding: &Holding<MachineKind>) -> Option<ResourceId> {
             _ => None,
         }),
         HoldingState::Released { .. } => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cloudlease_core::time::UnixMillis;
+    use serde_json::json;
+
+    use super::run_class;
+    use crate::{
+        config::{
+            MachinesConfig,
+            tests::{hourly_cap, sample},
+        },
+        ids::{AppName, ClassName, RequestId, RunId, RunName},
+        run::RunRecord,
+        wire::ErrorCode,
+    };
+
+    #[test]
+    fn a_run_refuses_new_machines_when_flex_start_queue_grows_past_its_saved_boot_grace() {
+        let mut raw = sample();
+        raw["gcp_launch"] = json!({
+            "project": "my-gcp-project",
+            "network": "global/networks/cloudlease-machines",
+            "vm_service_account": "cloudlease-vm@my-gcp-project.iam.gserviceaccount.com",
+            "image": "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64",
+        });
+        raw["classes"]["gcp-flex"] = json!({
+            "provider": "gcp",
+            "machine_type": "g2-standard-4",
+            "zones": ["us-central1-a"],
+            "provisioning": "flex_start",
+            "boot_disk_gib": 100,
+            "price_per_hour_usd": "0.75",
+            "max_hours": 4,
+        });
+        raw["apps"]["homebased"]["classes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("gcp-flex"));
+        let before = MachinesConfig::parse(&raw.to_string(), hourly_cap()).unwrap();
+        let app = AppName::parse("homebased").unwrap();
+        let class_name = ClassName::parse("gcp-flex").unwrap();
+        let opened_class = before.class_for(&app, &class_name).unwrap();
+        let now = UnixMillis::new(1_700_000_000_000).unwrap();
+        let request = RequestId::parse("01950000-0000-7000-8000-000000000001").unwrap();
+        let run = RunRecord {
+            run_id: RunId::derive(&app, request),
+            app: app.clone(),
+            name: RunName::parse("flex-run").unwrap(),
+            request_id: request,
+            class: class_name.clone(),
+            provider: opened_class.provider.name(),
+            price_per_hour: opened_class.price_per_hour,
+            gate_units: opened_class.gate_units,
+            billing: opened_class.billing,
+            heartbeat: opened_class.heartbeat,
+            max_machines: 4,
+            spend_cap: before.run_spend_cap,
+            created_at: now,
+            deadline_at: now.saturating_add(opened_class.max_lifetime),
+            requested_spend_cap_cents: None,
+            ended: None,
+            create_failure_alerted: false,
+        };
+
+        // still accepted while the queue window stays immediate
+        assert!(run_class(&before, &run).is_ok());
+
+        // adding a 600s queue window at the same price outgrows the saved 480s boot grace
+        raw["classes"]["gcp-flex"]["flex_queue_secs"] = json!(600);
+        let after = MachinesConfig::parse(&raw.to_string(), hourly_cap()).unwrap();
+        let err = run_class(&after, &run).unwrap_err();
+        assert_eq!(err.code, ErrorCode::RunEnded);
+        assert!(err.message.contains("Flex-start queue"), "{}", err.message);
     }
 }

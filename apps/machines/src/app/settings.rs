@@ -105,6 +105,33 @@ pub fn gcp(env: &Env) -> CloudleaseResult<Option<WorkersGcp>> {
     gcp::from_env(env, GCP)
 }
 
+/// Builds the GCP adapter and verifies it matches `gcp_launch` when GCP credentials are set
+///
+/// Fails closed if `MACHINES_CONFIG` cannot be read or if `GCP_PROJECT` /
+/// `GCP_SERVICE_ACCOUNT_EMAIL` disagrees with `gcp_launch`, so alarms, deletes, and sweeps
+/// never query the wrong project and falsely prove a live VM absent.
+pub fn pinned_gcp(env: &Env) -> CloudleaseResult<Option<WorkersGcp>> {
+    let Some(adapter) = gcp(env)? else {
+        return Ok(None);
+    };
+    let parsed = config(env).map_err(|error| {
+        CloudleaseError::Config(format!(
+            "cannot verify GCP project pin because {CONFIG_VAR} is broken: {}",
+            error.message
+        ))
+    })?;
+    if let Some(launch) = parsed.gcp_launch() {
+        verify_gcp_pin(
+            &adapter,
+            &launch.project,
+            launch.service_account_email.as_ref(),
+        )
+        .map_err(CloudleaseError::Config)?;
+    }
+
+    Ok(Some(adapter))
+}
+
 /// Checks that a built GCP adapter matches the pinned project and optional service account
 /// from `gcp_launch`
 pub fn verify_gcp_pin(
@@ -144,7 +171,7 @@ pub fn provider(env: &Env) -> MachineProviders {
         optional("phoenixNAP", phoenixnap(env)),
         optional("Latitude.sh", latitude(env)),
         optional("AWS", aws(env)),
-        optional("GCP", gcp(env)),
+        optional("GCP", pinned_gcp(env)),
     )
 }
 

@@ -366,6 +366,17 @@ fn the_starter_gcp_example_parses_with_the_committed_config_and_fits_var_limits(
         let class = config
             .class_for(&app, &ClassName::parse(name).expect("class"))
             .expect("starter GCP class");
-        assert!(matches!(class.provider, ProviderClass::Gcp(_)), "{name}");
+        let ProviderClass::Gcp(gcp) = &class.provider else {
+            panic!("{name} is not a GCP class");
+        };
+        if name.contains("l4") {
+            assert!(
+                gcp.source_image
+                    .as_str()
+                    .starts_with("projects/ubuntu-os-accelerator-images/global/images/family/"),
+                "{name} must use a GPU driver image, got {}",
+                gcp.source_image.as_str()
+            );
+        }
     }
 }

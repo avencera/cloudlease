@@ -117,6 +117,13 @@ export class FakeGcp {
     return id;
   }
 
+  stop(id: string): void {
+    const instance = this.instances.get(id);
+    if (instance) {
+      instance.status = "TERMINATED";
+    }
+  }
+
   install(): void {
     const realFetch = globalThis.fetch;
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {

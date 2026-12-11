@@ -37,7 +37,8 @@ use cloudlease_provider::{
     },
     digitalocean::{DoKind, DoSpec},
     error::{ProviderError, ProviderErrorCode, ProviderResult},
-    gcp::{GcpInstanceSpec, GcpKind},
+    gcp::{Gcp, GcpInstanceSpec, GcpKind},
+    http::{HttpTransport, Runtime},
     latitude::{self, LatKind, LatSpec},
     phoenixnap::{Location, PnapKind, PnapSpec, ServerSpec},
     provider::{CloudProvider, CreateSpec, Presence},
@@ -601,6 +602,62 @@ where
         id: &ResourceId,
     ) -> ProviderResult<AwsInstance> {
         self.aws()?.describe_instance(region, id).await
+    }
+}
+
+/// The GCP call a run object makes to tell whether a VM is still starting, queued, or
+/// running, beyond [`CloudProvider::presence`]
+///
+/// [`CloudProvider::presence`] counts a stopped or terminated VM as present because its disks
+/// still bill until it is deleted; interruption checks need to know when Compute Engine
+/// stopped the VM so the lease ends and deletes it right away instead of waiting out the
+/// heartbeat.
+pub trait GcpStatusProvider:
+    CloudProvider<Trust = Trusted, Kind = GcpKind, Spec = GcpInstanceSpec>
+{
+    /// Reports whether the GCP instance is still starting, queued, or running
+    fn is_instance_live(&self, id: &ResourceId) -> impl Future<Output = ProviderResult<bool>>;
+}
+
+impl<T, R> GcpStatusProvider for Gcp<T, R>
+where
+    T: HttpTransport,
+    R: Runtime,
+{
+    async fn is_instance_live(&self, id: &ResourceId) -> ProviderResult<bool> {
+        Ok(self
+            .describe_instance(id)
+            .await?
+            .is_some_and(|instance| instance.is_live()))
+    }
+}
+
+/// Reports whether a running machine is still live at its provider, for interruption checks
+///
+/// Differs from [`CloudProvider::presence`], which reports whether a billed resource still
+/// exists so cleanup never returns a permit while stopped VMs or disks remain.
+pub trait MachineLiveness {
+    /// Reports whether the machine is still starting, queued, or running
+    fn is_machine_live(
+        &self,
+        kind: MachineKind,
+        id: &ResourceId,
+    ) -> impl Future<Output = ProviderResult<bool>>;
+}
+
+impl<D, P, L, A, G> MachineLiveness for Providers<D, P, L, A, G>
+where
+    D: CloudProvider<Trust = Trusted, Kind = DoKind, Spec = DoSpec>,
+    P: CloudProvider<Trust = Trusted, Kind = PnapKind, Spec = PnapSpec>,
+    L: CloudProvider<Trust = Trusted, Kind = LatKind, Spec = LatSpec>,
+    A: CloudProvider<Trust = Trusted, Kind = AwsKind, Spec = RegionalSpec>,
+    G: GcpStatusProvider,
+{
+    async fn is_machine_live(&self, kind: MachineKind, id: &ResourceId) -> ProviderResult<bool> {
+        match kind.into() {
+            ProviderKind::Gcp(_) => self.gcp()?.is_instance_live(id).await,
+            _ => Ok(matches!(self.presence(kind, id).await?, Presence::Present)),
+        }
     }
 }
 
