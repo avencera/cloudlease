@@ -78,6 +78,9 @@ configuration. Two independent layers block that here:
 2. **Terraform preconditions and postconditions (`main.tf` and `versions.tf`)**:
    - The `google` provider pins `project = var.project_id`, `user_project_override = true`, and
      `billing_project = var.project_id`.
+   - `data.google_client_openid_userinfo.caller` uses an aliased provider (`google.caller_identity`)
+     with `user_project_override = false` because `openidconnect.googleapis.com` rejects the
+     `X-Goog-User-Project` header with HTTP 403.
    - `data.google_project.target` verifies `data.google_client_openid_userinfo.caller.email` and
      `data.google_client_config.current.project` in preconditions before reading the project, and
      verifies `billing_account` in a postcondition (which also runs on refresh and destroy).
@@ -88,9 +91,9 @@ configuration. Two independent layers block that here:
 Note on `expected_billing_account` format: `gcloud billing projects describe` returns
 `billingAccounts/XXXXXX-XXXXXX-XXXXXX`, while Terraform's `data.google_project.billing_account`
 returns `XXXXXX-XXXXXX-XXXXXX` without the `billingAccounts/` prefix. Both Terraform and the shell
-scripts accept either form and normalize it before comparing. When `expected_billing_account` is
-non-empty, `cloudbilling.googleapis.com` must be enabled on the project so Terraform can read the
-linked billing account.
+scripts accept either form and normalize it before comparing. On a fresh project, enable
+`cloudresourcemanager.googleapis.com`, `serviceusage.googleapis.com`, and (when
+`expected_billing_account` is non-empty) `cloudbilling.googleapis.com` before the first `plan`/`apply`.
 
 ## Permissions and shared-project isolation
 

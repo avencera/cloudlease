@@ -15,3 +15,11 @@ provider "google" {
   user_project_override = true
   billing_project       = var.project_id
 }
+
+# openidconnect.googleapis.com rejects X-Goog-User-Project with 403 PERMISSION_DENIED, so
+# caller identity checks use the same credentials without a user-project header
+provider "google" {
+  alias                 = "caller_identity"
+  project               = var.project_id
+  user_project_override = false
+}

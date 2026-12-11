@@ -49,6 +49,10 @@
     // the regions the AWS classes launch in and the sweep lists; infra/aws-machines covers
     // only us-east-1
     "AWS_REGIONS": "us-east-1",
+    // the one pinned GCP project and Worker service account from infra/gcp-machines; the
+    // matching private key JSON lives in the Worker secret GCP_SERVICE_ACCOUNT_KEY
+    "GCP_PROJECT": "gen-lang-client-0828469940",
+    "GCP_SERVICE_ACCOUNT_EMAIL": "cloudlease-machines-worker@gen-lang-client-0828469940.iam.gserviceaccount.com",
     "MACHINES_CONFIG": {
       // where machines renew: the deployed Worker on the Avencera account
       "api_base": "https://cloudlease-machines.avencera.workers.dev",
@@ -89,13 +93,26 @@
           "launch_template_version": 1
         }
       },
-      // Cloudflare caps each var at 5 KB, so the AWS classes live in the vars these name,
-      // after MACHINES_CONFIG; a class name may appear only once across them all
+      // every GCP class launches in this one pinned project using `terraform output -json
+      // class_fields` from infra/gcp-machines, verified against GCP_PROJECT and
+      // GCP_SERVICE_ACCOUNT_EMAIL on every health check, create, alarm, delete, and sweep
+      "gcp_launch": {
+        "project": "gen-lang-client-0828469940",
+        "service_account_email": "cloudlease-machines-worker@gen-lang-client-0828469940.iam.gserviceaccount.com",
+        "network": "global/networks/cloudlease-machines",
+        "vm_service_account": "cloudlease-machines-vm@gen-lang-client-0828469940.iam.gserviceaccount.com",
+        "external_ip": true,
+        "image": "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64",
+        "boot_disk_type": "pd-balanced"
+      },
+      // Cloudflare caps each var at 5 KB, so the AWS and GCP classes live in the vars these
+      // name, after MACHINES_CONFIG; a class name may appear only once across them all
       "class_vars": [
         "MACHINES_CLASSES_AWS",
         "MACHINES_CLASSES_AWS_NVME",
         "MACHINES_CLASSES_AWS_X86",
-        "MACHINES_CLASSES_AWS_X86_NVME"
+        "MACHINES_CLASSES_AWS_X86_NVME",
+        "MACHINES_CLASSES_GCP"
       ],
       // prices are list prices per hour; check DigitalOcean's with `doctl compute size list`
       // and phoenixNAP's with its product availability API before deploying. DigitalOcean's
@@ -171,7 +188,11 @@
             "aws-64c-nvme-x86",
             "aws-96c-nvme-x86",
             "aws-96c-nvme-100g-x86",
-            "aws-192c-nvme-x86"
+            "aws-192c-nvme-x86",
+            "gcp-n2-4c-spot",
+            "gcp-e2-4c-od",
+            "gcp-l4-spot",
+            "gcp-l4-flex"
           ]
         }
       }
@@ -618,6 +639,53 @@
         // above HOURLY_SPEND_CAP_CENTS; a run on it commits a higher cap without this mark
         "needs_raised_cap": true,
         "max_hours": 2
+      }
+    },
+    "MACHINES_CLASSES_GCP": {
+      // GCP Spot, On-Demand, and Flex-start CPU and GPU classes in gen-lang-client-0828469940.
+      // Hourly prices are conservative spend-cap ceilings covering compute, boot disk, local
+      // SSD, external IP, and regional/daily Spot variation across the listed zones.
+      "gcp-n2-4c-spot": {
+        "provider": "gcp",
+        "machine_type": "n2-standard-4",
+        "zones": ["us-central1-a", "us-central1-b", "us-east1-b"],
+        "provisioning": "spot",
+        "boot_disk_gib": 50,
+        "price_per_hour_usd": "0.12",
+        "max_hours": 4
+      },
+      "gcp-e2-4c-od": {
+        "provider": "gcp",
+        "machine_type": "e2-standard-4",
+        "zones": ["us-central1-a", "us-central1-b", "us-east1-b"],
+        "provisioning": "on_demand",
+        "boot_disk_gib": 50,
+        "price_per_hour_usd": "0.18",
+        "max_hours": 4
+      },
+      "gcp-l4-spot": {
+        "provider": "gcp",
+        "machine_type": "g2-standard-4",
+        "zones": ["us-central1-a", "us-east1-b", "us-west1-b"],
+        "provisioning": "spot",
+        "image": "projects/ubuntu-os-accelerator-images/global/images/family/ubuntu-accelerator-2404-amd64-with-nvidia-580",
+        "boot_disk_gib": 100,
+        "local_ssd_count": 1,
+        "gvnic": true,
+        "price_per_hour_usd": "0.60",
+        "max_hours": 4
+      },
+      "gcp-l4-flex": {
+        "provider": "gcp",
+        "machine_type": "g2-standard-4",
+        "zones": ["us-central1-a", "us-east1-b", "us-west1-b"],
+        "provisioning": "flex_start",
+        "flex_queue_secs": 600,
+        "image": "projects/ubuntu-os-accelerator-images/global/images/family/ubuntu-accelerator-2404-amd64-with-nvidia-580",
+        "boot_disk_gib": 100,
+        "gvnic": true,
+        "price_per_hour_usd": "0.80",
+        "max_hours": 4
       }
     }
   }

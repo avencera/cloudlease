@@ -330,15 +330,23 @@ fn the_starter_gcp_example_parses_with_the_committed_config_and_fits_var_limits(
     vars.insert("MACHINES_CLASSES_GCP".to_owned(), gcp_classes.clone());
     let mut raw = vars["MACHINES_CONFIG"].clone();
     raw["gcp_launch"] = example["gcp_launch"].clone();
-    raw["class_vars"]
-        .as_array_mut()
-        .expect("class_vars")
-        .push(Value::String("MACHINES_CLASSES_GCP".to_owned()));
+    let class_vars = raw["class_vars"].as_array_mut().expect("class_vars");
+    if !class_vars
+        .iter()
+        .any(|item| item.as_str() == Some("MACHINES_CLASSES_GCP"))
+    {
+        class_vars.push(Value::String("MACHINES_CLASSES_GCP".to_owned()));
+    }
     let homebased_classes = raw["apps"]["homebased"]["classes"]
         .as_array_mut()
         .expect("homebased classes");
     for name in gcp_classes.as_object().expect("gcp classes").keys() {
-        homebased_classes.push(Value::String(name.clone()));
+        if !homebased_classes
+            .iter()
+            .any(|item| item.as_str() == Some(name.as_str()))
+        {
+            homebased_classes.push(Value::String(name.clone()));
+        }
     }
 
     let config = MachinesConfig::parse_with_vars(&raw.to_string(), hourly_cap(&vars), |name| {
