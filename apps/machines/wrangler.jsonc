@@ -6,7 +6,7 @@
   // or machine answers 500, so deploy the build with the vars of the same commit
   "name": "cloudlease-machines",
   "main": "build/index.js",
-  "compatibility_date": "2026-08-06",
+  "compatibility_date": "2026-08-21",
   "durable_objects": {
     "bindings": [
       { "name": "RUNS", "class_name": "Run" },
