@@ -1499,12 +1499,16 @@ fn gcp_class(
 
     if let GcpProvisioningModel::FlexStart(queue) = provisioning {
         let queue_duration = Duration::from_secs(u64::from(queue.as_secs()));
-        let minimum = queue_duration.saturating_add(MIN_FLEX_RUN_DURATION);
+        // admission rounds `now_millis` up to the next second before subtracting from the
+        // floor-rounded ceiling, so require a 1-second margin above the minimum run duration
+        let minimum = queue_duration
+            .saturating_add(MIN_FLEX_RUN_DURATION)
+            .saturating_add(Duration::from_secs(1));
         if max_lifetime < minimum {
             return Err(ConfigError::invalid(
                 field("max_hours"),
                 format!(
-                    "must leave at least {} minutes after flex_queue_secs ({} seconds)",
+                    "must leave more than {} minutes after flex_queue_secs ({} seconds)",
                     MIN_FLEX_RUN_DURATION.as_secs() / 60,
                     queue.as_secs()
                 ),
@@ -1587,7 +1591,14 @@ fn gcp_class(
             }
             grace
         }
-        None => GCP_BOOT_GRACE.saturating_add(queue_wait),
+        None => {
+            let base = if queue_wait.is_zero() {
+                GCP_BOOT_GRACE
+            } else {
+                GCP_BOOT_GRACE.max(heartbeat_ttl)
+            };
+            base.saturating_add(queue_wait)
+        }
     };
 
     Ok((
@@ -2677,6 +2688,37 @@ pub(crate) mod tests {
         flex_too_short_run["classes"]["gcp-spot"]["flex_queue_secs"] = json!(3600);
         flex_too_short_run["classes"]["gcp-spot"]["max_hours"] = json!(1);
         assert!(MachinesConfig::parse(&flex_too_short_run.to_string(), hourly_cap()).is_err());
+
+        // boundary case: max_hours=1 with flex_queue_secs=3000 leaves 599s at non-zero ms
+        let mut flex_rounding_boundary = base();
+        flex_rounding_boundary["classes"]["gcp-spot"]["provisioning"] = json!("flex_start");
+        flex_rounding_boundary["classes"]["gcp-spot"]["flex_queue_secs"] = json!(3000);
+        flex_rounding_boundary["classes"]["gcp-spot"]["max_hours"] = json!(1);
+        assert!(MachinesConfig::parse(&flex_rounding_boundary.to_string(), hourly_cap()).is_err());
+
+        // default boot grace for queued Flex-start covers queue + heartbeat_ttl even when TTL > 480s
+        let mut flex_large_ttl = base();
+        flex_large_ttl["heartbeat_ttl_secs"] = json!(600);
+        flex_large_ttl["boot_grace_secs"] = json!(600);
+        flex_large_ttl["classes"] = json!({
+            "gcp-flex": {
+                "provider": "gcp",
+                "machine_type": "n2-standard-4",
+                "zones": ["us-central1-a"],
+                "provisioning": "flex_start",
+                "flex_queue_secs": 600,
+                "boot_disk_gib": 50,
+                "price_per_hour_usd": "0.10",
+                "max_hours": 2
+            }
+        });
+        flex_large_ttl["apps"]["homebased"]["classes"] = json!(["gcp-flex"]);
+        let parsed = MachinesConfig::parse(&flex_large_ttl.to_string(), hourly_cap()).unwrap();
+        let class = parsed
+            .classes()
+            .get(&ClassName::parse("gcp-flex").unwrap())
+            .unwrap();
+        assert_eq!(class.heartbeat.boot_grace(), Duration::from_secs(1200));
 
         // explicit boot_grace_secs shorter than queue + heartbeat_ttl is refused
         let mut flex_short_grace = base();

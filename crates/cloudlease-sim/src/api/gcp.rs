@@ -3,7 +3,14 @@
 //! and async operation errors), queued Flex-start `PENDING` instances, paginated
 //! `aggregatedList` with occasional unreachable zones, and asynchronous deletes
 
-use std::{collections::BTreeMap, convert::Infallible, rc::Rc, sync::OnceLock};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    convert::Infallible,
+    rc::{Rc, Weak},
+    sync::OnceLock,
+    time::Duration,
+};
 
 use cloudlease_core::{
     ids::{Generation, OwnerId, ResourceId},
@@ -17,7 +24,9 @@ use cloudlease_provider::{
         Gcp, GcpClient, GcpClientOptions, GcpInstanceSpec, GcpKind, GcpProjectId,
         GcpServiceAccountEmail, GcpServiceAccountKey,
     },
-    http::{HttpMethod, HttpRequest, HttpResponse},
+    http::{
+        HttpMethod, HttpRequest, HttpResponse, HttpTransport, LocalFuture, Runtime, TransportError,
+    },
     provider::{CloudProvider, Presence},
 };
 use rsa::{
@@ -105,8 +114,68 @@ fn sim_key() -> &'static GcpServiceAccountKey {
     })
 }
 
-/// Builds the real GCP Compute Engine adapter over [`SimHttp`] and [`GcpApi`]
-pub(crate) fn provider(http: SimHttp, runtime: SimRuntime) -> Gcp<SimHttp, SimRuntime> {
+/// Weak-referenced HTTP transport so cached GCP clients inside [`World`] never form an `Rc` cycle
+#[derive(Clone)]
+pub(crate) struct WeakSimHttp {
+    sim: Weak<RefCell<World>>,
+    api: Rc<dyn FakeApi>,
+    owner: Option<OwnerId>,
+}
+
+impl HttpTransport for WeakSimHttp {
+    fn send(&self, request: HttpRequest) -> LocalFuture<'_, Result<HttpResponse, TransportError>> {
+        let http = SimHttp {
+            sim: self
+                .sim
+                .upgrade()
+                .expect("sim world must stay alive during GCP HTTP call"),
+            api: self.api.clone(),
+            owner: self.owner.clone(),
+        };
+        Box::pin(async move { http.send(request).await })
+    }
+}
+
+/// Weak-referenced runtime so cached GCP clients inside [`World`] never form an `Rc` cycle
+#[derive(Clone)]
+pub(crate) struct WeakSimRuntime {
+    sim: Weak<RefCell<World>>,
+}
+
+impl Runtime for WeakSimRuntime {
+    fn now_millis(&self) -> u64 {
+        let runtime = SimRuntime {
+            sim: self
+                .sim
+                .upgrade()
+                .expect("sim world must stay alive during GCP runtime call"),
+        };
+        runtime.now_millis()
+    }
+
+    fn sleep(&self, duration: Duration) -> LocalFuture<'_, ()> {
+        let runtime = SimRuntime {
+            sim: self
+                .sim
+                .upgrade()
+                .expect("sim world must stay alive during GCP sleep"),
+        };
+        Box::pin(async move { runtime.sleep(duration).await })
+    }
+
+    fn random_u64(&self) -> u64 {
+        let runtime = SimRuntime {
+            sim: self
+                .sim
+                .upgrade()
+                .expect("sim world must stay alive during GCP rng call"),
+        };
+        runtime.random_u64()
+    }
+}
+
+/// Builds the real GCP Compute Engine adapter over any simulated transport and runtime
+pub(crate) fn provider<T: HttpTransport, R: Runtime>(http: T, runtime: R) -> Gcp<T, R> {
     let project = GcpProjectId::parse(PROJECT).expect("valid project");
     let account = GcpServiceAccountEmail::parse(ACCOUNT).expect("valid account");
     let options = GcpClientOptions::new(sim_key().clone(), project, Some(&account))
@@ -121,12 +190,12 @@ pub(crate) fn provider(http: SimHttp, runtime: SimRuntime) -> Gcp<SimHttp, SimRu
 /// Shared handle to a live isolate's GCP adapter so its OAuth2 token cache persists across
 /// calls until expiry or an object reset, avoiding an RS256 signature on every simulated call
 #[derive(Clone)]
-pub(crate) struct SharedGcp(Rc<Gcp<SimHttp, SimRuntime>>);
+pub(crate) struct SharedGcp(Rc<Gcp<WeakSimHttp, WeakSimRuntime>>);
 
 impl CloudProvider for SharedGcp {
     type Spec = GcpInstanceSpec;
     type Kind = GcpKind;
-    type Trust = <Gcp<SimHttp, SimRuntime> as CloudProvider>::Trust;
+    type Trust = <Gcp<WeakSimHttp, WeakSimRuntime> as CloudProvider>::Trust;
 
     async fn create(&self, owner: &OwnerTags, spec: &Self::Spec) -> ProviderResult<ResourceId> {
         self.0.create(owner, spec).await
@@ -168,12 +237,14 @@ pub(crate) fn cached_provider(sim: &Sim, owner: Option<&OwnerId>) -> SharedGcp {
         return existing.clone();
     }
     let built = SharedGcp(Rc::new(provider(
-        SimHttp {
-            sim: sim.clone(),
+        WeakSimHttp {
+            sim: Rc::downgrade(sim),
             api: Rc::new(GcpApi),
             owner: owner.cloned(),
         },
-        SimRuntime { sim: sim.clone() },
+        WeakSimRuntime {
+            sim: Rc::downgrade(sim),
+        },
     )));
     sim.borrow_mut().gcp_clients.insert(key, built.clone());
     built

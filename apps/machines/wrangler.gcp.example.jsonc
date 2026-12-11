@@ -3,9 +3,10 @@
   //
   // Apply infra/gcp-machines first, mint a key with infra/gcp-machines/mint-key.sh, and set:
   //   wrangler secret put GCP_SERVICE_ACCOUNT_KEY
-  // Then paste the vars below into apps/machines/wrangler.jsonc (replacing the project ID and
-  // service account emails with `terraform output -json class_fields`), add "MACHINES_CLASSES_GCP"
-  // to MACHINES_CONFIG.class_vars, add `gcp_launch` to MACHINES_CONFIG, and list the class names
+  // Then paste the vars below into apps/machines/wrangler.jsonc (copying all four fields —
+  // project, service_account_email, network, and vm_service_account — from
+  // `terraform output -json class_fields`), add "MACHINES_CLASSES_GCP" to
+  // MACHINES_CONFIG.class_vars, add `gcp_launch` to MACHINES_CONFIG, and list the class names
   // under MACHINES_CONFIG.apps.<app>.classes.
   "GCP_PROJECT": "cloudlease-machines-example",
   "GCP_SERVICE_ACCOUNT_EMAIL": "cloudlease-machines-worker@cloudlease-machines-example.iam.gserviceaccount.com",
