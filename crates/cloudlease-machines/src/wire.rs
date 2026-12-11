@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     boot::BootPayload,
     ids::{AppName, ClassName, Hostname, MachineId, RequestId, RunId, RunName},
+    money::Dollars,
     time::Timestamp,
     token::TokenHash,
 };
@@ -212,6 +213,37 @@ pub struct LeaseView {
     pub release: Option<ReleaseView>,
     /// When every resource was confirmed gone
     pub gone_at: Option<Timestamp>,
+    /// Where EC2 launched an AWS Spot machine and what it actually costs, once the launch
+    /// named its pool; absent for other providers
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spot: Option<AwsSpotView>,
+}
+
+/// An AWS Spot machine's pool, price and actual cost
+///
+/// The actual cost is what AWS bills for the instance, its root volume and public IPv4
+/// address: per second with a one minute minimum, each instance hour at the Spot price in
+/// effect when it starts, and no instance charge when EC2 interrupts it in its first hour. It
+/// never replaces the ceiling the run's caps count.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AwsSpotView {
+    /// The instance type EC2 chose
+    pub instance_type: String,
+    /// The Availability Zone EC2 chose
+    pub availability_zone: String,
+    /// The Spot price in effect when the machine was gone, or now while it may exist;
+    /// absent when it could not be read
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spot_price_per_hour_usd: Option<Dollars>,
+    /// What the root volume and public IPv4 address cost per hour
+    pub overhead_per_hour_usd: Dollars,
+    /// What the machine has cost so far, or in all once it is gone; absent when its Spot
+    /// price could not be read
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_cost_usd: Option<Dollars>,
+    /// Whether `actual_cost_usd` is exact: priced from the pool's price history over the
+    /// machine's whole life, rather than estimated at its launch price
+    pub finalized: bool,
 }
 
 /// A run as the API returns it
@@ -231,6 +263,17 @@ pub struct RunView {
     pub state: RunState,
     /// When it was created
     pub created_at: Timestamp,
+    /// What its machines cost at the class's ceiling price, from creation until each was
+    /// gone or now: the spend its cap is held to
+    pub accrued_usd: Dollars,
+    /// What an AWS Spot run's machines actually cost so far; absent for other providers,
+    /// and when any machine's cost is unknown, so it is never a partial sum
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_cost_usd: Option<Dollars>,
+    /// Whether `actual_cost_usd` is exact for every machine, rather than estimated at a
+    /// launch price for some; present with it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_cost_final: Option<bool>,
     /// Every lease of the run, oldest first
     pub machines: Vec<LeaseView>,
 }

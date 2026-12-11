@@ -61,6 +61,8 @@ interface RunSummary {
   ended_at: string | null;
   accrued_usd: string;
   per_hour_usd: string;
+  actual_accrued_usd?: string;
+  actual_per_hour_usd?: string;
   deadline_at: string;
   max_machines: number;
   live_machines: number;
@@ -238,6 +240,22 @@ describe("the inspection routes", () => {
     expect(ids(other)).toContain(foreign.run_id);
     expect(ids(other)).not.toContain(run.run_id);
     expect(other.runs.every((candidate) => candidate.app === "other")).toBe(true);
+  });
+
+  it("shows what an AWS Spot run actually costs beside the ceiling it is held to", async () => {
+    const run = await createRun({ class: "spot", name: "pool-inspect-spot" });
+    await createMachine(run, "hb-inspect-spot-1");
+
+    const summary = (await runs(OPERATOR)).runs.find((candidate) => candidate.run_id === run.run_id);
+    expect(summary).toMatchObject({
+      provider: "aws",
+      // the ceiling the caps hold, against the pool's live price and the volume and address
+      per_hour_usd: "0.030000",
+      actual_per_hour_usd: "0.022381",
+    });
+    // a summary counts from the run's creation: the first minute at each rate
+    expect(summary?.accrued_usd).toBe("0.000500");
+    expect(summary?.actual_accrued_usd).toBe("0.000374");
   });
 
   it("drops a released run from the active list and keeps it under state=all", async () => {

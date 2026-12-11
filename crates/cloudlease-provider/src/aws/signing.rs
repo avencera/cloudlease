@@ -134,6 +134,19 @@ impl fmt::Display for AwsRegion {
     }
 }
 
+impl serde::Serialize for AwsRegion {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for AwsRegion {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Self::parse(value).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Signs an EC2 Query request and returns the headers to send with it
 pub(super) fn sign_query_request(
     credentials: &AwsCredentials,

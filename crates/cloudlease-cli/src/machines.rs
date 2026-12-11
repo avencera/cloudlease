@@ -276,6 +276,11 @@ pub(crate) fn read_error(
 }
 
 /// Formats an exact dollar amount with at least two and at most four decimals
+/// Shows an AWS Spot run's actual cost, or `-` where it is unknown or the provider is not AWS
+fn actual(amount: Option<Dollars>) -> String {
+    amount.map_or_else(|| "-".to_owned(), usd)
+}
+
 pub(crate) fn usd(amount: Dollars) -> String {
     let micros = amount.0.micros();
     let whole = micros / 1_000_000;
@@ -591,8 +596,8 @@ impl Report for RunsOutput {
         ));
         let mut rows = vec![
             [
-                "RUN", "APP", "NAME", "CLASS", "STATE", "MACHINES", "ACCRUED", "PER_H", "CREATED",
-                "DEADLINE",
+                "RUN", "APP", "NAME", "CLASS", "STATE", "MACHINES", "ACCRUED", "ACTUAL", "PER_H",
+                "CREATED", "DEADLINE",
             ]
             .map(ToOwned::to_owned)
             .to_vec(),
@@ -607,6 +612,7 @@ impl Report for RunsOutput {
                 run_state(spend),
                 format!("{}/{}", run.live_machines, run.max_machines),
                 usd(spend.accrued_usd),
+                actual(spend.actual_accrued_usd),
                 usd(spend.per_hour_usd),
                 spend.created_at.to_rfc3339(),
                 run.deadline_at.to_rfc3339(),
@@ -692,6 +698,7 @@ impl Report for SpendOutput {
             [
                 "PROVIDER",
                 "ACCRUED",
+                "ACTUAL",
                 "PER_H",
                 "RUNS",
                 "UNANSWERED",
@@ -704,6 +711,7 @@ impl Report for SpendOutput {
             rows.push(vec![
                 provider.provider.to_string(),
                 usd(provider.accrued_usd),
+                actual(provider.actual_accrued_usd),
                 usd(provider.per_hour_usd),
                 provider.runs.to_string(),
                 provider.unanswered.to_string(),
@@ -715,8 +723,8 @@ impl Report for SpendOutput {
             out.push('\n');
             let mut rows = vec![
                 [
-                    "RUN", "APP", "NAME", "CLASS", "PROVIDER", "STATE", "ACCRUED", "PER_H",
-                    "CREATED", "ENDED",
+                    "RUN", "APP", "NAME", "CLASS", "PROVIDER", "STATE", "ACCRUED", "ACTUAL",
+                    "PER_H", "CREATED", "ENDED",
                 ]
                 .map(ToOwned::to_owned)
                 .to_vec(),
@@ -730,6 +738,7 @@ impl Report for SpendOutput {
                     run.provider.to_string(),
                     run_state(run),
                     usd(run.accrued_usd),
+                    actual(run.actual_accrued_usd),
                     usd(run.per_hour_usd),
                     run.created_at.to_rfc3339(),
                     run.ended_at
@@ -792,5 +801,92 @@ mod tests {
         assert_eq!(usd(dollars("0.0179")), "$0.0179");
         assert_eq!(usd(dollars("0.017912")), "$0.0179");
         assert_eq!(usd(dollars("0.5")), "$0.50");
+    }
+
+    #[test]
+    fn spend_shows_actual_cost_beside_the_ceiling_and_a_dash_where_unknown() {
+        use cloudlease_machines::{
+            ids::{AppName, ClassName, RequestId, RunId, RunName},
+            provider::ProviderName,
+            spend::{ProviderSpend, RunSpend, SpendReport},
+            wire::RunState,
+        };
+
+        use super::SpendOutput;
+        use crate::{config::Endpoint, report::Report};
+
+        let dollars = |text: &str| Dollars(MicroUsd::parse_dollars(text).unwrap());
+        let at = |millis: u64| Timestamp(UnixMillis::new(millis).unwrap());
+        let app = AppName::parse("homebased").unwrap();
+        let run = |request: &str, provider, actual: Option<&str>| RunSpend {
+            run_id: RunId::derive(&app, RequestId::parse(request).unwrap()),
+            app: app.clone(),
+            name: RunName::parse("pool").unwrap(),
+            class: ClassName::parse("small").unwrap(),
+            provider,
+            state: RunState::Released,
+            created_at: at(1_795_572_000_000),
+            ended_at: Some(at(1_795_575_600_000)),
+            accrued_usd: dollars("1.5"),
+            per_hour_usd: dollars("0"),
+            actual_accrued_usd: actual.map(dollars),
+            actual_per_hour_usd: actual.map(|_| dollars("0")),
+        };
+        let provider = |provider, actual: Option<&str>| ProviderSpend {
+            provider,
+            accrued_usd: dollars("1.5"),
+            per_hour_usd: dollars("0"),
+            actual_accrued_usd: actual.map(dollars),
+            actual_per_hour_usd: actual.map(|_| dollars("0")),
+            runs: 1,
+            unanswered: 0,
+            complete: true,
+        };
+        let report = SpendReport {
+            since: at(1_795_500_000_000),
+            until: at(1_795_580_000_000),
+            complete: true,
+            providers: vec![
+                provider(ProviderName::DigitalOcean, None),
+                provider(ProviderName::Aws, Some("0.4123")),
+            ],
+            runs: vec![
+                run(
+                    "0193a2b4-1c2d-7e3f-8a9b-0c1d2e3f4a5b",
+                    ProviderName::Aws,
+                    Some("0.4123"),
+                ),
+                run(
+                    "0193a2b4-1c2d-7e3f-8a9b-0c1d2e3f4a5c",
+                    ProviderName::DigitalOcean,
+                    None,
+                ),
+            ],
+            unanswered: Vec::new(),
+        };
+        let output = SpendOutput::new(Endpoint::parse("https://machines.example").unwrap(), report);
+
+        let mut text = String::new();
+        output.write_text(&mut text);
+        let lines: Vec<_> = text.lines().collect();
+        let header = |name: &str| {
+            lines
+                .iter()
+                .position(|line| line.starts_with(name))
+                .unwrap()
+        };
+        let providers = header("PROVIDER");
+        assert!(lines[providers].contains("ACCRUED  ACTUAL"), "{text}");
+        assert!(lines[providers + 1].starts_with("digitalocean"), "{text}");
+        assert!(lines[providers + 1].contains("$1.50    -"), "{text}");
+        assert!(lines[providers + 2].contains("$1.50    $0.4123"), "{text}");
+        let runs = header("RUN");
+        assert!(lines[runs].contains("ACCRUED  ACTUAL"), "{text}");
+        assert!(lines[runs + 1].contains("$1.50    $0.4123"), "{text}");
+        assert!(lines[runs + 2].contains("$1.50    -"), "{text}");
+
+        let json = serde_json::to_value(&output).unwrap();
+        assert_eq!(json["providers"][1]["actual_accrued_usd"], "0.412300");
+        assert!(json["providers"][0].get("actual_accrued_usd").is_none());
     }
 }

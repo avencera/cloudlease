@@ -14,8 +14,9 @@ use cloudlease_core::{
 use cloudlease_machines::provider::MachineKind;
 use cloudlease_provider::{
     aws::{
-        Aws, AwsCredentials, AwsKind, AwsRegion, AwsRegions, Ec2Client, Ec2ClientOptions,
-        NAME_TAG_KEY, RegionalSpec,
+        Aws, AwsCredentials, AwsInstance, AwsKind, AwsRegion, AwsRegions, AwsSpotProvider,
+        Ec2Client, Ec2ClientOptions, LaunchedInstance, NAME_TAG_KEY, RegionalSpec, SpotPricePoint,
+        SpotPriceQuery,
     },
     error::ProviderResult,
     http::{HttpRequest, HttpResponse},
@@ -75,6 +76,7 @@ impl FakeApi for Ec2Api {
             "TerminateInstances" => terminate(world, &params),
             "DescribeSpotInstanceRequests" => describe_spot_requests(world, &params),
             "CancelSpotInstanceRequests" => cancel_spot_requests(world, &params),
+            "DescribeSpotPriceHistory" => spot_price_history(world, &params),
             action => error(
                 400,
                 "InvalidAction",
@@ -155,6 +157,34 @@ impl CloudProvider for SimAws {
 
     async fn inventory(&self) -> ProviderResult<Inventory<AwsKind>> {
         self.regions()?.inventory().await
+    }
+}
+
+impl AwsSpotProvider for SimAws {
+    async fn launch(
+        &self,
+        owner: &OwnerTags,
+        spec: &RegionalSpec,
+    ) -> ProviderResult<LaunchedInstance> {
+        self.regions()?.launch(owner, spec).await
+    }
+
+    async fn describe_spot_price_history(
+        &self,
+        region: &AwsRegion,
+        query: SpotPriceQuery,
+    ) -> ProviderResult<Vec<SpotPricePoint>> {
+        self.regions()?
+            .describe_spot_price_history(region, query)
+            .await
+    }
+
+    async fn describe_instance(
+        &self,
+        region: &AwsRegion,
+        id: &ResourceId,
+    ) -> ProviderResult<AwsInstance> {
+        self.regions()?.describe_instance(region, id).await
     }
 }
 
@@ -728,6 +758,90 @@ fn error_document(code: &str, message: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+/// How often every pool's Spot price changes
+const PRICE_STEP: u64 = mins(120);
+
+/// How many price changes one `DescribeSpotPriceHistory` page holds, few so the adapter
+/// follows `nextToken`
+const PRICE_PAGE: usize = 2;
+
+/// The Spot price of every pool from the start of step `step`: $0.010 to $0.018, always
+/// under the class's $0.022 cap
+fn price_of_step(step: u64) -> String {
+    format!("0.{:06}", 10_000 + 2_000 * (step % 5))
+}
+
+/// Answers one page of `DescribeSpotPriceHistory`: the change in effect at the start and
+/// every later one up to the end, newest first as EC2 lists them, the last page ending
+/// with an empty `nextToken`
+fn spot_price_history(world: &World, params: &Params) -> HttpResponse {
+    if world.spot_prices_refused {
+        return error(
+            403,
+            "UnauthorizedOperation",
+            "You are not authorized to perform this operation.",
+        );
+    }
+    let time = |name: &str| {
+        let value = params.get(name)?;
+        let parsed = chrono::DateTime::parse_from_rfc3339(value).ok()?;
+        u64::try_from(parsed.timestamp_millis()).ok()
+    };
+    let (Some(instance_type), Some(zone), Some(start), Some(end)) = (
+        params.get("InstanceType.1"),
+        params.get("AvailabilityZone"),
+        time("StartTime"),
+        time("EndTime"),
+    ) else {
+        return error(400, "MissingParameter", "a filter or time is missing");
+    };
+    if params.get("ProductDescription.1") != Some("Linux/UNIX") || end < start {
+        return error(400, "InvalidParameterValue", "unsupported price filter");
+    }
+    let skip: usize = match params.get("NextToken") {
+        None => 0,
+        Some(token) => match token
+            .strip_prefix("sim-price-")
+            .and_then(|n| n.parse().ok())
+        {
+            Some(skip) => skip,
+            None => return error(400, "InvalidNextToken", "The token is invalid"),
+        },
+    };
+    let steps: Vec<u64> = (start / PRICE_STEP..=end / PRICE_STEP).rev().collect();
+    let page: String = steps
+        .iter()
+        .skip(skip)
+        .take(PRICE_PAGE)
+        .map(|step| {
+            let at = chrono::DateTime::from_timestamp_millis(
+                i64::try_from(step * PRICE_STEP).unwrap_or_default(),
+            )
+            .unwrap_or_default()
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            format!(
+                "<item><instanceType>{}</instanceType>\
+                 <productDescription>Linux/UNIX</productDescription>\
+                 <spotPrice>{}</spotPrice><timestamp>{at}</timestamp>\
+                 <availabilityZone>{}</availabilityZone></item>",
+                escape(instance_type),
+                price_of_step(*step),
+                escape(zone)
+            )
+        })
+        .collect();
+    let next = if skip + PRICE_PAGE < steps.len() {
+        format!("sim-price-{}", skip + PRICE_PAGE)
+    } else {
+        String::new()
+    };
+
+    ok(document(
+        "DescribeSpotPriceHistoryResponse",
+        &format!("<spotPriceHistorySet>{page}</spotPriceHistorySet><nextToken>{next}</nextToken>"),
+    ))
+}
+
 /// A successful XML response
 fn ok(body: Vec<u8>) -> HttpResponse {
     xml(200, body)
@@ -769,12 +883,13 @@ mod tests {
         tags::{Ceiling, OwnerTags},
         time::UnixMillis,
     };
-    use cloudlease_machines::provider::{MachineKind, MachineSpec};
+    use cloudlease_machines::provider::{MachineKind, MachineSpec, SpotCalls};
     use cloudlease_provider::{
         aws::{
             AmiId, Architecture, AvailabilityZone, AwsInstanceSpec, AwsRegion, Gp3RootVolume,
             IdempotencyKey, InstanceName, InstanceType, LaunchImage, LaunchPools, LaunchTemplate,
-            LaunchTemplateId, RegionalSpec, SpotMaxPrice, SpotPool, SubnetId, UserData,
+            LaunchTemplateId, RegionalSpec, SpotMaxPrice, SpotPool, SpotPriceQuery, SubnetId,
+            UserData,
         },
         error::ProviderErrorCode,
         provider::{CloudProvider, Presence},
@@ -986,5 +1101,56 @@ mod tests {
             block_on(&sim, providers.presence(MachineKind::AwsInstance, &id)).unwrap(),
             Presence::Present
         );
+    }
+
+    #[test]
+    fn a_launch_names_its_pool_and_its_price_history_pages_oldest_first() {
+        let sim = world(4, Faults::default());
+        let providers = providers(&sim, None);
+        let owner = owner();
+        let MachineSpec::Aws(regional) = spec("lease-1", 4) else {
+            unreachable!("an AWS spec");
+        };
+
+        let launched = block_on(&sim, providers.launch_aws(&owner, &regional)).unwrap();
+        assert_eq!(instances(&sim), vec![launched.id().unwrap()]);
+        assert!(
+            regional
+                .instance
+                .pools
+                .find(
+                    launched.pool.instance_type.as_str(),
+                    launched.pool.availability_zone.as_str()
+                )
+                .is_some()
+        );
+
+        // five hours cross three or four two-hour steps, over two pages
+        let now = sim.borrow().now;
+        let query = SpotPriceQuery {
+            instance_type: launched.pool.instance_type.clone(),
+            availability_zone: launched.pool.availability_zone.clone(),
+            start: UnixMillis::new(now).unwrap(),
+            end: UnixMillis::new(now + mins(300)).unwrap(),
+        };
+        let region = AwsRegion::parse(REGION).unwrap();
+        let history = block_on(&sim, providers.spot_price_history(&region, query.clone())).unwrap();
+        let steps = (now + mins(300)) / super::PRICE_STEP - now / super::PRICE_STEP + 1;
+        assert_eq!(history.len() as u64, steps);
+        assert!(history[0].timestamp.as_millis() <= now);
+        assert!(
+            history
+                .windows(2)
+                .all(|pair| pair[0].timestamp < pair[1].timestamp)
+        );
+        for point in &history {
+            assert_eq!(point.instance_type, launched.pool.instance_type.as_str());
+            assert!(point.spot_price.as_str() < "0.022", "{}", point.spot_price);
+        }
+
+        // a policy without the permission is refused as such
+        sim.borrow_mut().spot_prices_refused = true;
+        let error = block_on(&sim, providers.spot_price_history(&region, query)).unwrap_err();
+        assert_eq!(error.code, ProviderErrorCode::PermissionDenied);
     }
 }

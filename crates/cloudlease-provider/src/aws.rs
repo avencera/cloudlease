@@ -21,7 +21,7 @@ pub mod ingress;
 mod signing;
 mod xml;
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, future::Future};
 
 use cloudlease_core::{
     ids::{Generation, OwnerId, ResourceId},
@@ -41,8 +41,8 @@ pub use ec2::{
     GP3_BASELINE_THROUGHPUT_MIBPS, GP3_IOPS_PER_MIBPS, GP3_MAX_IOPS, GP3_MAX_IOPS_PER_GIB,
     GP3_MAX_THROUGHPUT_MIBPS, Gp3Error, Gp3Performance, Gp3RootVolume, InstanceFilter,
     InstanceName, InstanceType, LaunchImage, LaunchTemplate, LaunchTemplateId, MAX_USER_DATA_BYTES,
-    NAME_TAG_KEY, SecurityGroupId, SpotMaxPrice, SpotPool, SubnetId, TcpIngress, UserData,
-    is_ambiguous_failure,
+    NAME_TAG_KEY, SecurityGroupId, SpotMaxPrice, SpotPool, SpotPricePoint, SpotPriceQuery,
+    SubnetId, TcpIngress, UserData, is_ambiguous_failure,
 };
 pub use ingress::{AwsIngress, SharedSecurityGroup};
 pub use signing::{AwsCredentials, AwsRegion};
@@ -196,6 +196,43 @@ pub struct LaunchedInstance {
     /// The pool it launched in: its instance type, zone and subnet, and the AMI and
     /// architecture it booted
     pub pool: SpotPool,
+}
+
+impl LaunchedInstance {
+    /// Returns the instance's ID
+    pub fn id(&self) -> ProviderResult<ResourceId> {
+        ResourceId::parse(self.instance.id())
+            .map_err(|_| ProviderError::invalid_response("EC2 returned an invalid instance ID"))
+    }
+}
+
+/// The EC2 calls beyond [`CloudProvider`] that tell what a Spot instance costs: a launch
+/// that names the pool EC2 chose, the pool's price history, and a read of an instance whose
+/// launch answer was lost
+pub trait AwsSpotProvider:
+    CloudProvider<Trust = Trusted, Kind = AwsKind, Spec = RegionalSpec>
+{
+    /// Launches as [`CloudProvider::create`] does, returning the pool EC2 chose with the
+    /// instance
+    fn launch(
+        &self,
+        owner: &OwnerTags,
+        spec: &RegionalSpec,
+    ) -> impl Future<Output = ProviderResult<LaunchedInstance>>;
+
+    /// Reads one pool's Linux Spot price history in `region`, oldest first
+    fn describe_spot_price_history(
+        &self,
+        region: &AwsRegion,
+        query: SpotPriceQuery,
+    ) -> impl Future<Output = ProviderResult<Vec<SpotPricePoint>>>;
+
+    /// Describes one instance in `region`, including one terminated within about an hour
+    fn describe_instance(
+        &self,
+        region: &AwsRegion,
+        id: &ResourceId,
+    ) -> impl Future<Output = ProviderResult<AwsInstance>>;
 }
 
 /// A managed instance with its parsed tags and everything EC2 reported
@@ -538,10 +575,7 @@ impl<C: Ec2> CloudProvider for Aws<C> {
         owner: &OwnerTags,
         spec: &AwsInstanceSpec,
     ) -> ProviderResult<ResourceId> {
-        let launched = self.launch(owner, spec).await?;
-
-        ResourceId::parse(launched.instance.id())
-            .map_err(|_| ProviderError::invalid_response("EC2 returned an invalid instance ID"))
+        self.launch(owner, spec).await?.id()
     }
 
     async fn delete(&self, kind: AwsKind, id: &ResourceId) -> ProviderResult<()> {
@@ -638,6 +672,46 @@ impl<'a, C: Ec2> AwsRegions<'a, C> {
     pub fn region(&self, region: &AwsRegion) -> Option<&'a Aws<C>> {
         self.regions.get(region).copied()
     }
+
+    fn configured(&self, region: &AwsRegion) -> ProviderResult<&'a Aws<C>> {
+        self.region(region).ok_or_else(|| {
+            ProviderError::validation(format!("AWS region {region} is not configured"))
+        })
+    }
+}
+
+impl<C: Ec2> AwsSpotProvider for AwsRegions<'_, C> {
+    async fn launch(
+        &self,
+        owner: &OwnerTags,
+        spec: &RegionalSpec,
+    ) -> ProviderResult<LaunchedInstance> {
+        self.configured(&spec.region)?
+            .launch(owner, &spec.instance)
+            .await
+    }
+
+    async fn describe_spot_price_history(
+        &self,
+        region: &AwsRegion,
+        query: SpotPriceQuery,
+    ) -> ProviderResult<Vec<SpotPricePoint>> {
+        self.configured(region)?
+            .ec2()
+            .describe_spot_price_history(query)
+            .await
+    }
+
+    async fn describe_instance(
+        &self,
+        region: &AwsRegion,
+        id: &ResourceId,
+    ) -> ProviderResult<AwsInstance> {
+        self.configured(region)?
+            .ec2()
+            .describe_instance(id.as_str().to_owned())
+            .await
+    }
 }
 
 impl<C: Ec2> CloudProvider for AwsRegions<'_, C> {
@@ -646,11 +720,9 @@ impl<C: Ec2> CloudProvider for AwsRegions<'_, C> {
     type Spec = RegionalSpec;
 
     async fn create(&self, owner: &OwnerTags, spec: &RegionalSpec) -> ProviderResult<ResourceId> {
-        let aws = self.region(&spec.region).ok_or_else(|| {
-            ProviderError::validation(format!("AWS region {} is not configured", spec.region))
-        })?;
-
-        aws.create(owner, &spec.instance).await
+        self.configured(&spec.region)?
+            .create(owner, &spec.instance)
+            .await
     }
 
     async fn delete(&self, kind: AwsKind, id: &ResourceId) -> ProviderResult<()> {

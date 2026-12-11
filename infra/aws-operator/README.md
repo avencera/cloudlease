@@ -17,14 +17,16 @@ A boundary is the most a user's policies can grant: whatever the operator writes
 policies, the user can do only what the boundary also allows. Both boundaries live under
 `policy/boundaries/` and allow EC2 only, in their own regions, on their own app's tags:
 
-- **`boundaries/cloudlease-machines`:** `DescribeInstances` and `DescribeSpotInstanceRequests`
-  in `machines_regions`; `CreateFleet` of fleets and instances tagged `clm-managed=true`, and
-  `RunInstances` of instances and Spot requests tagged `clm-managed=true`, each with the
-  images, snapshots, subnets, network interfaces, security groups, launch templates and
-  volumes a launch touches; `CreateTags` of fleets, instances, volumes and Spot requests only
-  as part of a `CreateFleet` or `RunInstances`; `TerminateInstances` and
-  `CancelSpotInstanceRequests` only on `clm-managed=true` resources. The `CreateFleet` grants
-  were applied on 2026-11-25
+- **`boundaries/cloudlease-machines`:** `DescribeInstances`, `DescribeSpotInstanceRequests` and
+  `DescribeSpotPriceHistory` in `machines_regions`; `CreateFleet` of fleets and instances
+  tagged `clm-managed=true`, and `RunInstances` of instances and Spot requests tagged
+  `clm-managed=true`, each with the images, snapshots, subnets, network interfaces, security
+  groups, launch templates and volumes a launch touches; `CreateTags` of fleets, instances,
+  volumes and Spot requests only as part of a `CreateFleet` or `RunInstances`;
+  `TerminateInstances` and `CancelSpotInstanceRequests` only on `clm-managed=true` resources.
+  The `CreateFleet` grants were applied on 2026-11-25. `DescribeSpotPriceHistory` feeds the
+  actual cost reports; until an administrator applies it, the Worker's own grant of it has no
+  effect and reports show no actual cost, while launches and releases work as before
 - **`boundaries/rembuild-worker`:** the seven describes rembuild uses in `rembuild_regions`;
   ingress changes only on the security group tagged `rb-managed=rembuild` and `rb-kind=firewall`;
   `RunInstances` and `CreateTags` on launch with `rb-managed` set to `rembuild` (legacy shape) or

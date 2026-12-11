@@ -1,7 +1,7 @@
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeDigitalOcean } from "../../../tests/worker/test/fake-digitalocean";
-import { FakeEc2, type Instance, instanceTags } from "./fake-ec2";
+import { DEFAULT_SPOT_PRICE, FakeEc2, type Instance, instanceTags } from "./fake-ec2";
 import { FakeLatitude } from "./fake-latitude";
 import { FakeNtfy } from "./fake-ntfy";
 import { FakePhoenixNap } from "./fake-phoenixnap";
@@ -12,16 +12,22 @@ import {
   createMachine,
   createRun,
   editHolding,
+  dollars,
   expectError,
   gateStub,
+  generationOf,
+  HOUR,
   type LeaseView,
   machineBody,
+  micros,
   MINUTE,
   permits,
   readLease,
+  readRun,
   runStub,
   scheduled,
   settle,
+  spotBill,
 } from "./support";
 
 let ec2: FakeEc2;
@@ -52,6 +58,17 @@ const ALL_POOLS = ["c7g.4xlarge@us-east-1a", "c7g.4xlarge@us-east-1b", "c8a.4xla
 
 async function alarmAt(runId: string): Promise<number | null> {
   return runInDurableObject(runStub(runId), (_instance, state) => state.storage.getAlarm());
+}
+
+// moves a failed price history read's retry into the past, as if its 10 minutes had passed
+async function retryPricingNow(lease: LeaseView): Promise<void> {
+  await runInDurableObject(runStub(lease.run_id), (_instance, state) => {
+    const generation = generationOf(lease.lease_id);
+    const row = state.storage.sql.exec("SELECT record FROM machines_requests WHERE generation = ?", generation).one();
+    const record = JSON.parse(row.record as string);
+    record.admission.aws_spot.pricing.retry_at = Date.now() - 1_000;
+    state.storage.sql.exec("UPDATE machines_requests SET record = ? WHERE generation = ?", JSON.stringify(record), generation);
+  });
 }
 
 async function spotRun(overrides: Record<string, unknown> = {}) {
@@ -415,6 +432,157 @@ describe("AWS Spot machines in miniflare", () => {
     const refused = { ...unknown, boot: { ...base.boot, prepare: { toolchain: "go" } } };
     await expectError(await call("POST", `/v1/runs/${run.run_id}/machines`, CLIENT, refused), 400, "invalid_request");
     expect(ec2.launches()).toHaveLength(1);
+  });
+
+  it("prices a released instance from EC2's price history, each instance hour at the price it started at", async () => {
+    const run = await spotRun();
+    const lease = await createMachine(run, "hb-spot-cost");
+
+    // the launch reads the pool's live price, so a running machine shows an estimate
+    const launched = await readLease(lease.lease_id);
+    expect(launched.spot).toMatchObject({
+      instance_type: "c7g.4xlarge",
+      availability_zone: "us-east-1a",
+      spot_price_per_hour_usd: DEFAULT_SPOT_PRICE,
+      // 20 GiB of gp3 and a public IPv4 address
+      overhead_per_hour_usd: "0.007381",
+      finalized: false,
+    });
+    expect(launched.spot?.actual_cost_usd).toBeDefined();
+    expect(ec2.spotPriceReads()).toEqual(["DescribeSpotPriceHistory c7g.4xlarge@us-east-1a"]);
+
+    await backdateMachine(lease, 90 * MINUTE);
+    const from = Date.parse((await readLease(lease.lease_id)).created_at);
+    // the first hour starts at 1 cent and the second at 2, though the price fell again
+    // before the instance was gone; three prices make the Worker read two pages
+    ec2.spotPrices.push(
+      { instanceType: "c7g.4xlarge", zone: "us-east-1a", at: from - 2 * HOUR, price: "0.010000" },
+      { instanceType: "c7g.4xlarge", zone: "us-east-1a", at: from + 30 * MINUTE, price: "0.020000" },
+      { instanceType: "c7g.4xlarge", zone: "us-east-1a", at: from + 70 * MINUTE, price: "0.012000" },
+    );
+    const token = leaseToken("hb-spot-cost");
+    expect((await call("POST", `/v1/leases/${lease.lease_id}/release`, token, { reason: "done" })).status).toBe(202);
+    await settle(lease);
+    const released = await vi.waitUntil(
+      async () => {
+        const current = await readLease(lease.lease_id);
+        return current.spot?.finalized === true ? current : undefined;
+      },
+      { timeout: 5_000, interval: 20 },
+    );
+
+    const to = Date.parse(released.gone_at ?? "");
+    const priceAt = (at: number) => (at < from + 30 * MINUTE ? 10_000 : 20_000);
+    expect(released.spot?.actual_cost_usd).toBe(dollars(spotBill(from, to, priceAt, 7_381)));
+    // a launch read and the two pages of the final one
+    expect(ec2.spotPriceReads()).toHaveLength(3);
+
+    const view = await readRun(run.run_id);
+    expect(view.actual_cost_usd).toBe(released.spot?.actual_cost_usd);
+    expect(view.actual_cost_final).toBe(true);
+    // the ceiling the spend cap holds is the price cap, never less than what EC2 bills
+    expect(micros(view.accrued_usd)).toBeGreaterThan(micros(view.actual_cost_usd ?? ""));
+  });
+
+  it("bills only the overhead of an instance EC2 interrupts in its first hour", async () => {
+    const run = await spotRun();
+    const lease = await createMachine(run, "hb-spot-free");
+    ec2.interrupt(instanceOf("hb-spot-free").id);
+    await backdateMachine(lease, 3 * MINUTE);
+    await runDurableObjectAlarm(runStub(run.run_id));
+    await settle(lease);
+
+    const released = await vi.waitUntil(
+      async () => {
+        const current = await readLease(lease.lease_id);
+        return current.spot?.finalized === true ? current : undefined;
+      },
+      { timeout: 5_000, interval: 20 },
+    );
+    expect(released.release).toMatchObject({ reason: "interrupted" });
+    const from = Date.parse(released.created_at);
+    const to = Date.parse(released.gone_at ?? "");
+    expect(released.spot?.actual_cost_usd).toBe(dollars(spotBill(from, to, () => 15_000, 7_381, true)));
+  });
+
+  it("launches, releases and returns permits when price history is refused, and claims no actual cost", async () => {
+    const run = await spotRun();
+    const priced = await createMachine(run, "hb-spot-priced");
+    expect((await readLease(priced.lease_id)).spot?.actual_cost_usd).toBeDefined();
+
+    // a role without ec2:DescribeSpotPriceHistory
+    ec2.refuseSpotPrices = true;
+    const unpriced = await createMachine(run, "hb-spot-unpriced");
+    expect(unpriced.state).toBe("running");
+    const view = await readLease(unpriced.lease_id);
+    expect(view.spot).toEqual({
+      instance_type: "c7g.4xlarge",
+      availability_zone: "us-east-1a",
+      overhead_per_hour_usd: "0.007381",
+      finalized: false,
+    });
+    // one machine of unknown cost leaves the run's actual cost unknown, never a partial sum
+    const open = await readRun(run.run_id);
+    expect(open.actual_cost_usd).toBeUndefined();
+    expect(open.actual_cost_final).toBeUndefined();
+    expect(micros(open.accrued_usd)).toBeGreaterThan(0);
+
+    const token = leaseToken("hb-spot-unpriced");
+    expect((await call("POST", `/v1/leases/${unpriced.lease_id}/release`, token, { reason: "done" })).status).toBe(202);
+    const released = await settle(unpriced);
+    expect(released.state).toBe("released");
+    expect(ec2.instances.get(instanceOf("hb-spot-unpriced").id)?.state).toBe("terminated");
+    expect((await permits()).map((permit) => permit.generation)).toEqual([1]);
+    expect(released.spot?.actual_cost_usd).toBeUndefined();
+    expect(released.spot?.finalized).toBe(false);
+
+    // a refusal is final: later passes do not ask again
+    const reads = ec2.spotPriceReads().length;
+    await runDurableObjectAlarm(runStub(run.run_id));
+    expect(ec2.spotPriceReads()).toHaveLength(reads);
+    expect((await readRun(run.run_id)).actual_cost_usd).toBeUndefined();
+  });
+
+  it("keeps the launch price as an estimate while a failing price history read retries", async () => {
+    const run = await spotRun();
+    const lease = await createMachine(run, "hb-spot-retry");
+    ec2.failSpotPrices = true;
+    const token = leaseToken("hb-spot-retry");
+    expect((await call("POST", `/v1/leases/${lease.lease_id}/release`, token, { reason: "done" })).status).toBe(202);
+    const released = await settle(lease);
+
+    expect(released.state).toBe("released");
+    expect(await permits()).toEqual([]);
+    expect(released.spot?.finalized).toBe(false);
+    const from = Date.parse(released.created_at);
+    const to = Date.parse(released.gone_at ?? "");
+    expect(released.spot?.actual_cost_usd).toBe(dollars(spotBill(from, to, () => 15_000, 7_381)));
+    expect((await readRun(run.run_id)).actual_cost_final).toBe(false);
+    // the first read after the release fails, and the run object wakes to retry 10 minutes on
+    await vi.waitUntil(
+      async () => {
+        await runDurableObjectAlarm(runStub(run.run_id));
+        return ec2.spotPriceReads().length >= 2;
+      },
+      { timeout: 5_000, interval: 20 },
+    );
+    const wake = (await alarmAt(run.run_id)) ?? 0;
+    expect(wake - Date.now()).toBeGreaterThan(9 * MINUTE);
+    expect(wake - Date.now()).toBeLessThanOrEqual(10 * MINUTE);
+    // a pass before then does not read again
+    const reads = ec2.spotPriceReads().length;
+    await runDurableObjectAlarm(runStub(run.run_id));
+    expect(ec2.spotPriceReads()).toHaveLength(reads);
+    expect((await readLease(lease.lease_id)).spot).toMatchObject({ finalized: false, actual_cost_usd: released.spot?.actual_cost_usd });
+
+    ec2.failSpotPrices = false;
+    await retryPricingNow(lease);
+    await runDurableObjectAlarm(runStub(run.run_id));
+    expect(ec2.spotPriceReads()).toHaveLength(reads + 1);
+    const settled = await readLease(lease.lease_id);
+    expect(settled.spot?.finalized).toBe(true);
+    expect(settled.spot?.actual_cost_usd).toBe(released.spot?.actual_cost_usd);
+    expect((await readRun(run.run_id)).actual_cost_final).toBe(true);
   });
 
   it("reports aws on health", async () => {

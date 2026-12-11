@@ -92,8 +92,13 @@ data "aws_iam_policy_document" "machines_boundary" {
   source_policy_documents = [data.aws_iam_policy_document.boundary_common["machines"].json]
 
   statement {
-    sid       = "Inventory"
-    actions   = ["ec2:DescribeInstances", "ec2:DescribeSpotInstanceRequests"]
+    sid = "Inventory"
+    actions = [
+      "ec2:DescribeInstances",
+      "ec2:DescribeSpotInstanceRequests",
+      # reads the Spot price a machine actually paid, for cost reports only
+      "ec2:DescribeSpotPriceHistory",
+    ]
     resources = ["*"]
 
     condition {

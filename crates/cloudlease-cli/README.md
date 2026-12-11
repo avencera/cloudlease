@@ -71,6 +71,13 @@ with its own embedded helper before this binary is installed (`infra/aws-machine
 `<time>` is an RFC 3339 time such as `2026-12-07T15:00:00Z` or a duration ago such as `90m`,
 `24h`, `7d` or `2w`. `--provider` is `digitalocean`, `phoenixnap`, `latitude` or `aws`.
 
+`runs` and `spend` show `ACCRUED`, the spend the caps count at each class's price, and beside
+it `ACTUAL`, what EC2 bills for AWS Spot runs from each machine's pool price history
+(`apps/machines/README.md`, "Actual AWS cost"). `ACTUAL` is `-` for other providers, and for
+an AWS run or provider when any of its machines has no known price, such as when the Worker
+may not read `ec2:DescribeSpotPriceHistory`; it is never a partial sum. `--json` carries the
+report's `actual_accrued_usd` and `actual_per_hour_usd`, absent in the same cases.
+
 `classes` and `runs` take the machines operator token or a client token; with both
 configured the operator's is sent, since it sees every app. A client token sees only its
 app's classes and runs. `spend` refuses a client-only config before sending anything.

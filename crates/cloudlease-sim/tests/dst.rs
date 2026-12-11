@@ -310,8 +310,14 @@ fn the_sweep_removes_twins_of_a_create_delivered_twice() {
         ..Config::default()
     };
 
+    // every fixed seed, then more until each adapter made a twin, so a change to how many
+    // calls a run makes cannot quietly leave one adapter unexercised
     let mut twins = PerProvider::default();
-    for seed in 0..FIXED_SEEDS {
+    for seed in 0..FIXED_SEEDS * 4 {
+        let every_one = twins.digitalocean > 0 && twins.phoenixnap > 0 && twins.latitude > 0;
+        if seed >= FIXED_SEEDS && every_one {
+            break;
+        }
         let made = check(seed, &config).stats.twin_creates;
         twins.digitalocean += made.digitalocean;
         twins.phoenixnap += made.phoenixnap;

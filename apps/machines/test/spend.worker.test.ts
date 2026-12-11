@@ -18,6 +18,7 @@ import {
   gateStub,
   HOUR,
   type LeaseView,
+  micros,
   MINUTE,
   permits,
   settle,
@@ -36,12 +37,16 @@ interface RunSpend {
   ended_at: string | null;
   accrued_usd: string;
   per_hour_usd: string;
+  actual_accrued_usd?: string;
+  actual_per_hour_usd?: string;
 }
 
 interface ProviderSpend {
   provider: string;
   accrued_usd: string;
   per_hour_usd: string;
+  actual_accrued_usd?: string;
+  actual_per_hour_usd?: string;
   runs: number;
   unanswered: number;
   complete: boolean;
@@ -68,12 +73,6 @@ function runIn(spend: SpendReport, runId: string): RunSpend | undefined {
 
 function indexStub(): DurableObjectStub {
   return env.RUN_INDEX.get(env.RUN_INDEX.idFromName("global"));
-}
-
-// the micro-dollars of a wire amount, exactly
-function micros(amount: string): number {
-  const [whole, fraction = ""] = amount.split(".");
-  return Number(whole) * 1_000_000 + Number(fraction.padEnd(6, "0"));
 }
 
 describe("the operator's spend report", () => {
@@ -163,6 +162,33 @@ describe("the operator's spend report", () => {
 
     // a window that starts after the server's hour began bills nothing new for it
     expect(runIn(await report(new Date(Date.now() - 20 * MINUTE)), metal.run_id)?.accrued_usd).toBe("0.000000");
+  });
+
+  it("reports what AWS Spot runs actually cost, and no actual cost for other providers", async () => {
+    const spot = await createRun({ class: "spot", name: "pool-spend-spot" });
+    const lease = await createMachine(spot, "hb-spend-spot-1");
+    await backdateMachine(lease, 30 * MINUTE);
+    const droplets = await createRun({ name: "pool-spend-do-actual" });
+    await createMachine(droplets, "hb-spend-do-actual-1");
+
+    const spend = await report(new Date(Date.now() - HOUR));
+
+    const spotRun = runIn(spend, spot.run_id);
+    expect(spotRun).toMatchObject({ provider: "aws", per_hour_usd: "0.030000", actual_per_hour_usd: "0.022381" });
+    // half an hour of the pool's 1.5 cent price and the volume and address, give or take the
+    // seconds the test takes
+    expect(Math.abs(micros(spotRun?.actual_accrued_usd ?? "0") - 11_190)).toBeLessThan(100);
+    // EC2 bills what it bills, never more than the ceiling the caps hold
+    expect(micros(spotRun?.actual_accrued_usd ?? "0")).toBeLessThan(micros(spotRun?.accrued_usd ?? "0"));
+    // the provider's actual cost is the sum of its runs'
+    const aws = spend.providers.find((total) => total.provider === "aws");
+    const awsRuns = spend.runs.filter((run) => run.provider === "aws");
+    expect(micros(aws?.actual_accrued_usd ?? "")).toBe(awsRuns.reduce((sum, run) => sum + micros(run.actual_accrued_usd ?? ""), 0));
+    expect(micros(aws?.actual_per_hour_usd ?? "")).toBe(awsRuns.reduce((sum, run) => sum + micros(run.actual_per_hour_usd ?? ""), 0));
+
+    // only AWS reports a bill to compare against
+    expect(runIn(spend, droplets.run_id)).not.toHaveProperty("actual_accrued_usd");
+    expect(spend.providers.find((total) => total.provider === "digitalocean")).not.toHaveProperty("actual_accrued_usd");
   });
 
   it("keeps a released run's spend and drops it from windows after it ended", async () => {

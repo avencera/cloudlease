@@ -30,13 +30,14 @@ use serde::{Deserialize, Serialize};
 use crate::{
     config::Heartbeat,
     ids::{AppName, ClassName, Hostname, MachineId, RequestId, RunId, RunName},
-    money::{BilledLife, Billing, MicroUsd, Spend, TEARDOWN_RESERVE},
+    money::{BilledLife, Billing, Dollars, MicroUsd, Spend, TEARDOWN_RESERVE},
     provider::{MachineKind, ProviderName},
+    spot::{ActualCost, AwsSpot, SpotBill, SpotPricing, machine_cost, run_cost},
     time::Timestamp,
     token::TokenHash,
     wire::{
-        ApiError, CreateMachineRequest, CreateRunRequest, ErrorCode, LeaseState, LeaseView,
-        ReleaseReason, ReleaseView, ReleasedBy, RunState, RunView,
+        ApiError, AwsSpotView, CreateMachineRequest, CreateRunRequest, ErrorCode, LeaseState,
+        LeaseView, ReleaseReason, ReleaseView, ReleasedBy, RunState, RunView,
     },
 };
 
@@ -178,6 +179,10 @@ pub struct Admitted {
     /// of it existed or was billed and it adds nothing to the run's spend
     #[serde(default)]
     pub out_of_stock: bool,
+    /// An AWS Spot machine's region, pool and price, recorded just before its launch; absent
+    /// for other providers and for machines launched before cloudlease tracked it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_spot: Option<Box<AwsSpot>>,
 }
 
 impl Admitted {
@@ -702,6 +707,7 @@ pub fn lease_view(
     record: &MachineRecord,
     admitted: &Admitted,
     holding: &Holding<MachineKind>,
+    now: UnixMillis,
 ) -> LeaseView {
     let (state, heartbeat_deadline_at, gone_at) = match holding.state() {
         HoldingState::Leased { lease, slots } => (
@@ -750,7 +756,27 @@ pub fn lease_view(
                 ..view
             }),
         gone_at,
+        spot: spot_view(admitted, gone_at.map(|gone_at| gone_at.0), now),
     }
+}
+
+fn spot_view(
+    admitted: &Admitted,
+    gone_at: Option<UnixMillis>,
+    now: UnixMillis,
+) -> Option<AwsSpotView> {
+    let spot = admitted.aws_spot.as_ref()?;
+    let placement = spot.placement.as_ref()?;
+    let bill = SpotBill::of(admitted, gone_at);
+
+    Some(AwsSpotView {
+        instance_type: placement.instance_type.as_str().to_owned(),
+        availability_zone: placement.availability_zone.as_str().to_owned(),
+        spot_price_per_hour_usd: bill.and_then(|bill| bill.spot_price(now)).map(Dollars),
+        overhead_per_hour_usd: Dollars(spot.overhead_per_hour),
+        actual_cost_usd: machine_cost(admitted, gone_at, now).map(|cost| Dollars(cost.amount())),
+        finalized: matches!(spot.pricing, SpotPricing::Finalized { .. }),
+    })
 }
 
 fn leased_state(lease: &Lease, machine: Option<&Slot>) -> LeaseState {
@@ -803,9 +829,10 @@ pub fn run_view(run: &RunRecord, machines: &[MachineEntry<'_>], now: UnixMillis)
         .filter_map(|machine| {
             let admitted = machine.record.admitted()?;
             let holding = machine.holding?;
-            Some(lease_view(run, machine.record, admitted, holding))
+            Some(lease_view(run, machine.record, admitted, holding, now))
         })
         .collect();
+    let actual = run_cost(run, machines, now);
 
     RunView {
         run_id: run.run_id.clone(),
@@ -815,6 +842,9 @@ pub fn run_view(run: &RunRecord, machines: &[MachineEntry<'_>], now: UnixMillis)
         deadline_at: Timestamp(run.deadline_at),
         state: run_state(run, machines, now),
         created_at: Timestamp(run.created_at),
+        accrued_usd: Dollars(run_spend(run, machines, now).accrued),
+        actual_cost_usd: actual.map(|cost| Dollars(cost.amount())),
+        actual_cost_final: actual.map(ActualCost::is_final),
         machines: leases,
     }
 }
@@ -826,6 +856,7 @@ mod tests {
     use super::{
         Admission, Admitted, LeaseEnd, MachineEntry, MachineRecord, RunEnd, RunRecord, admit,
         check_runtime, confirm, end_lease, lease_view, presence_wake, run_spend, run_state,
+        run_view,
     };
     use crate::{
         boot::{BootPayload, Prepare},
@@ -833,6 +864,7 @@ mod tests {
         ids::{AppName, ClassName, Hostname, MachineId, RequestId, RunId, RunName},
         money::{Billing, MicroUsd},
         provider::{MachineKind, ProviderName},
+        spot::{AwsSpot, SpotPlacement, SpotPrice, SpotPricing},
         token::TokenHash,
         wire::{CreateMachineRequest, ErrorCode, LeaseState, ReleaseReason, ReleasedBy, RunState},
     };
@@ -843,6 +875,7 @@ mod tests {
         lease::{Lease, LeasePolicy},
         time::UnixMillis,
     };
+    use cloudlease_provider::aws::{AvailabilityZone, AwsRegion, InstanceType};
 
     const MINUTE: u64 = 60_000;
 
@@ -915,6 +948,7 @@ mod tests {
             permit_returned: false,
             release: None,
             out_of_stock: false,
+            aws_spot: None,
         };
         let holding = Holding::leased(run.run_id.owner().unwrap(), record.generation, lease);
         let record = MachineRecord {
@@ -1174,7 +1208,7 @@ mod tests {
         .unwrap()
         .unwrap();
         // a lease with no resources yet is released at once
-        let view = lease_view(&run, &record, &released_record, &released);
+        let view = lease_view(&run, &record, &released_record, &released, at(0));
         assert_eq!(view.state, LeaseState::Released);
         assert_eq!(view.release.unwrap().reason, ReleaseReason::Idle);
         assert_eq!(view.gone_at.unwrap().0, at(MINUTE));
@@ -1193,7 +1227,8 @@ mod tests {
     fn a_lease_runs_once_its_machine_exists_or_renews() {
         let run = run();
         let (record, admitted, holding) = admitted_machine(1, at(0));
-        let view = |holding: &Holding<MachineKind>| lease_view(&run, &record, &admitted, holding);
+        let view =
+            |holding: &Holding<MachineKind>| lease_view(&run, &record, &admitted, holding, at(0));
         assert_eq!(view(&holding).state, LeaseState::Provisioning);
         assert_eq!(view(&holding).heartbeat_deadline_at.0, at(15 * MINUTE));
         assert_eq!(
@@ -1250,7 +1285,7 @@ mod tests {
         let (record, ended) = refused(LeaseEnd::OutOfStock);
         let stock = entries(&[(&record, Some(&ended))]);
         assert_eq!(run_spend(&run, &stock, at(2_000)).accrued, MicroUsd::ZERO);
-        let view = lease_view(&run, &record, record.admitted().unwrap(), &ended);
+        let view = lease_view(&run, &record, record.admitted().unwrap(), &ended, at(0));
         assert_eq!(view.release.unwrap().reason, ReleaseReason::CreateFailed);
         // its holding is still being cleaned up, but it no longer fills the run
         let one = RunRecord {
@@ -1301,5 +1336,127 @@ mod tests {
             run_spend(&run, &other, at(2_000)).accrued,
             MicroUsd::parse_dollars("36").unwrap()
         );
+    }
+    #[test]
+    fn a_machine_record_written_before_spot_costs_still_reads() {
+        // as the run object stored an admitted machine before it tracked Spot prices
+        let legacy = r#"{"generation":1,"request_id":"0193a2b4-1c2d-7e3f-8a9b-000000000001","hostname":"afv-1","request_digest":"41eb991a5b9c1aab07dc85ddcbe9151df58dea5f65753b81ffe9439866b470d1","admission":{"admission":"admitted","token_hash":"5d7624c45768a932ea8a8daeef21419cb5d9c2e5c1c34eea679b67dfaee4c1bf","created_at":1000,"hard_deadline_at":36000000,"permit":"cap_1","permit_returned":false,"release":null,"out_of_stock":false}}"#;
+        let record: MachineRecord = serde_json::from_str(legacy).unwrap();
+        let (expected, admitted, holding) = admitted_machine(1, at(1_000));
+        assert_eq!(record, expected);
+        assert_eq!(record.admitted().unwrap().aws_spot, None);
+        // and a machine with no Spot record is written as before
+        assert_eq!(serde_json::to_string(&record).unwrap(), legacy);
+
+        let aws = RunRecord {
+            provider: ProviderName::Aws,
+            billing: Billing::AWS,
+            ..run()
+        };
+        // an AWS machine from before has no pool, so neither it nor its run claims a cost
+        assert_eq!(
+            lease_view(&aws, &record, &admitted, &holding, at(MINUTE)).spot,
+            None
+        );
+        let view = run_view(&aws, &entries(&[(&record, Some(&holding))]), at(MINUTE));
+        assert_eq!((view.actual_cost_usd, view.actual_cost_final), (None, None));
+    }
+
+    #[test]
+    fn an_aws_run_reports_an_actual_cost_only_when_every_machine_has_one() {
+        let run = RunRecord {
+            provider: ProviderName::Aws,
+            billing: Billing::AWS,
+            price_per_hour: MicroUsd::parse_dollars("0.03").unwrap(),
+            ..run()
+        };
+        let dollars = |value: &str| MicroUsd::parse_dollars(value).unwrap();
+        let placement = SpotPlacement {
+            instance_type: InstanceType::parse("c7g.4xlarge").unwrap(),
+            availability_zone: AvailabilityZone::parse("us-east-1a").unwrap(),
+        };
+        let spot = AwsSpot {
+            placement: Some(placement),
+            ..AwsSpot::new(AwsRegion::parse("us-east-1").unwrap(), dollars("0.0072"))
+        };
+        let with_spot = |record: &MachineRecord, admitted: &Admitted, spot: AwsSpot| {
+            let admitted = Admitted {
+                aws_spot: Some(Box::new(spot)),
+                ..admitted.clone()
+            };
+            let record = MachineRecord {
+                admission: Admission::Admitted(admitted.clone()),
+                ..record.clone()
+            };
+            (record, admitted)
+        };
+
+        // a machine released after 10 minutes, priced from its pool's history: 0.3 cents of
+        // compute at 1.8 cents an hour, and the 0.72 cent overhead for the 601 seconds AWS counts
+        let (first, first_admitted, first_holding) = admitted_machine(1, at(0));
+        let lease_id = first.machine_id(&run.run_id).lease_id().unwrap();
+        let (gone, released) = end_lease(
+            &first_holding,
+            &first_admitted,
+            LeaseEnd::Release {
+                lease_id: &lease_id,
+                reason: ReleaseReason::Done,
+                by: ReleasedBy::Machine,
+            },
+            at(10 * MINUTE),
+        )
+        .unwrap()
+        .unwrap();
+        let price = SpotPrice {
+            at: at(0),
+            per_hour: dollars("0.018"),
+        };
+        let (first, released) = with_spot(&first, &released, spot.finalize(vec![price], at(0)));
+        let view = lease_view(&run, &first, &released, &gone, at(40 * MINUTE))
+            .spot
+            .unwrap();
+        assert_eq!(
+            (view.instance_type.as_str(), view.availability_zone.as_str()),
+            ("c7g.4xlarge", "us-east-1a")
+        );
+        assert!(view.finalized);
+        assert_eq!(view.actual_cost_usd.unwrap().0, dollars("0.004202"));
+        // its persisted form, which later builds must keep reading
+        assert_eq!(
+            serde_json::to_string(&released.aws_spot).unwrap(),
+            r#"{"region":"us-east-1","overhead_per_hour":7200,"placement":{"instance_type":"c7g.4xlarge","availability_zone":"us-east-1a"},"pricing":{"state":"finalized","points":[{"at":0,"per_hour":18000}]}}"#
+        );
+
+        // a live machine whose launch price was never read leaves the run's cost unknown
+        let (second, second_admitted, second_holding) = admitted_machine(2, at(0));
+        let (second, unpriced) = with_spot(&second, &second_admitted, spot.clone());
+        let machines = [(&first, Some(&gone)), (&second, Some(&second_holding))];
+        let view = run_view(&run, &entries(&machines), at(40 * MINUTE));
+        assert_eq!((view.actual_cost_usd, view.actual_cost_final), (None, None));
+        assert_eq!(
+            view.machines[1].spot.as_ref().unwrap().actual_cost_usd,
+            None
+        );
+        // the ceiling still counts both
+        assert_eq!(
+            view.accrued_usd.0,
+            run_spend(&run, &entries(&machines), at(40 * MINUTE)).accrued
+        );
+
+        // once its launch price is known, the run's cost is the sum, and an estimate
+        let live = AwsSpot {
+            pricing: SpotPricing::Open {
+                live: Some(price),
+                failures: 0,
+                retry_at: None,
+            },
+            ..spot
+        };
+        let (second, _) = with_spot(&second, &unpriced, live);
+        let machines = [(&first, Some(&gone)), (&second, Some(&second_holding))];
+        let view = run_view(&run, &entries(&machines), at(40 * MINUTE));
+        // and 40 minutes of the second: 1.2 cents of compute and 0.4802 of overhead
+        assert_eq!(view.actual_cost_usd.unwrap().0, dollars("0.021004"));
+        assert_eq!(view.actual_cost_final, Some(false));
     }
 }
