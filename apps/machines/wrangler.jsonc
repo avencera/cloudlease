@@ -111,7 +111,9 @@
         "MACHINES_CLASSES_AWS_NVME",
         "MACHINES_CLASSES_AWS_X86",
         "MACHINES_CLASSES_AWS_X86_NVME",
-        "MACHINES_CLASSES_GCP"
+        "MACHINES_CLASSES_GCP",
+        "MACHINES_CLASSES_GCP_BUILD",
+        "MACHINES_CLASSES_GCP_NVME"
       ],
       // prices are list prices per hour; check DigitalOcean's with `doctl compute size list`
       // and phoenixNAP's with its product availability API before deploying. DigitalOcean's
@@ -242,7 +244,20 @@
             "gcp-n2-4c-spot",
             "gcp-e2-4c-od",
             "gcp-l4-spot",
-            "gcp-l4-flex"
+            "gcp-l4-flex",
+            "gcp-4c",
+            "gcp-8c",
+            "gcp-16c",
+            "gcp-30c",
+            "gcp-60c",
+            "gcp-90c",
+            "gcp-32c-n4d",
+            "gcp-64c-n4d",
+            "gcp-16c-nvme",
+            "gcp-30c-nvme",
+            "gcp-60c-nvme",
+            "gcp-90c-nvme",
+            "gcp-rtx6000-spot"
           ]
         }
       }
@@ -717,7 +732,7 @@
         "local_ssd_count": 1,
         "gvnic": true,
         "price_per_hour_usd": "0.60",
-        "max_hours": 4
+        "max_hours": 12
       },
       "gcp-l4-flex": {
         "provider": "gcp",
@@ -729,7 +744,166 @@
         "boot_disk_gib": 100,
         "gvnic": true,
         "price_per_hour_usd": "0.80",
-        "max_hours": 4
+        "max_hours": 12
+      }
+    },
+    "MACHINES_CLASSES_GCP_BUILD": {
+      // Cost-optimized Spot CPU build classes (2 GiB/vCPU, 200 GiB hyperdisk-balanced root,
+      // gVNIC, 12-hour overnight cap). C3D (AMD Genoa) is discounted across both us-central1
+      // and us-east1; N4D (AMD Turin) is pinned to us-east1 where Spot rates are ~2.6x lower
+      // than us-central1 (Dec 2026 Cloud Billing Catalog). Ceilings are ~2x live Spot rates
+      // to cover regional/daily Spot swings without tripping spend caps.
+      "gcp-4c": {
+        "provider": "gcp",
+        "machine_type": "c3d-highcpu-4",
+        "zones": ["us-central1-a", "us-central1-b", "us-central1-c", "us-east1-b", "us-east1-c", "us-east1-d"],
+        "provisioning": "spot",
+        "boot_disk_gib": 200,
+        "boot_disk_type": "hyperdisk-balanced",
+        "gvnic": true,
+        "price_per_hour_usd": "0.12",
+        "max_hours": 12
+      },
+      "gcp-8c": {
+        "provider": "gcp",
+        "machine_type": "c3d-highcpu-8",
+        "zones": ["us-central1-a", "us-central1-b", "us-central1-c", "us-east1-b", "us-east1-c", "us-east1-d"],
+        "provisioning": "spot",
+        "boot_disk_gib": 200,
+        "boot_disk_type": "hyperdisk-balanced",
+        "gvnic": true,
+        "price_per_hour_usd": "0.20",
+        "max_hours": 12
+      },
+      "gcp-16c": {
+        "provider": "gcp",
+        "machine_type": "c3d-highcpu-16",
+        "zones": ["us-central1-a", "us-central1-b", "us-central1-c", "us-east1-b", "us-east1-c", "us-east1-d"],
+        "provisioning": "spot",
+        "boot_disk_gib": 200,
+        "boot_disk_type": "hyperdisk-balanced",
+        "gvnic": true,
+        "price_per_hour_usd": "0.35",
+        "max_hours": 12
+      },
+      "gcp-30c": {
+        "provider": "gcp",
+        "machine_type": "c3d-highcpu-30",
+        "zones": ["us-central1-a", "us-central1-b", "us-central1-c", "us-east1-b", "us-east1-c", "us-east1-d"],
+        "provisioning": "spot",
+        "boot_disk_gib": 200,
+        "boot_disk_type": "hyperdisk-balanced",
+        "gvnic": true,
+        "price_per_hour_usd": "0.60",
+        "max_hours": 12
+      },
+      "gcp-60c": {
+        "provider": "gcp",
+        "machine_type": "c3d-highcpu-60",
+        "zones": ["us-central1-a", "us-central1-b", "us-central1-c", "us-east1-b", "us-east1-c", "us-east1-d"],
+        "provisioning": "spot",
+        "boot_disk_gib": 200,
+        "boot_disk_type": "hyperdisk-balanced",
+        "gvnic": true,
+        "price_per_hour_usd": "1.15",
+        "max_hours": 12
+      },
+      "gcp-90c": {
+        "provider": "gcp",
+        "machine_type": "c3d-highcpu-90",
+        "zones": ["us-central1-a", "us-central1-b", "us-central1-c", "us-east1-b", "us-east1-c", "us-east1-d"],
+        "provisioning": "spot",
+        "boot_disk_gib": 200,
+        "boot_disk_type": "hyperdisk-balanced",
+        "gvnic": true,
+        "price_per_hour_usd": "1.70",
+        "max_hours": 12
+      },
+      "gcp-32c-n4d": {
+        "provider": "gcp",
+        "machine_type": "n4d-highcpu-32",
+        "zones": ["us-east1-b", "us-east1-c", "us-east1-d"],
+        "provisioning": "spot",
+        "boot_disk_gib": 200,
+        "boot_disk_type": "hyperdisk-balanced",
+        "gvnic": true,
+        "price_per_hour_usd": "0.60",
+        "max_hours": 12
+      },
+      "gcp-64c-n4d": {
+        "provider": "gcp",
+        "machine_type": "n4d-highcpu-64",
+        "zones": ["us-east1-b", "us-east1-c", "us-east1-d"],
+        "provisioning": "spot",
+        "boot_disk_gib": 200,
+        "boot_disk_type": "hyperdisk-balanced",
+        "gvnic": true,
+        "price_per_hour_usd": "1.10",
+        "max_hours": 12
+      }
+    },
+    "MACHINES_CLASSES_GCP_NVME": {
+      // C3D -lssd classes bundle fixed Local NVMe SSDs automatically (1/2/4/8 x 375 GiB =
+      // 375/750/1500/3000 GiB) and leave local_ssd_count omitted; boot scratch.sh stripes
+      // them into RAID 0 at /scratch. Also holds gcp-rtx6000-spot (1x 96 GB RTX PRO 6000),
+      // ordered cheapest Spot regions (us-east1, us-west1) ahead of us-central1.
+      "gcp-16c-nvme": {
+        "provider": "gcp",
+        "machine_type": "c3d-standard-16-lssd",
+        "zones": ["us-central1-a", "us-central1-b", "us-central1-c", "us-east1-b", "us-east1-c", "us-east1-d"],
+        "provisioning": "spot",
+        "boot_disk_gib": 200,
+        "boot_disk_type": "hyperdisk-balanced",
+        "gvnic": true,
+        "price_per_hour_usd": "0.45",
+        "max_hours": 12
+      },
+      "gcp-30c-nvme": {
+        "provider": "gcp",
+        "machine_type": "c3d-standard-30-lssd",
+        "zones": ["us-central1-a", "us-central1-b", "us-central1-c", "us-east1-b", "us-east1-c", "us-east1-d"],
+        "provisioning": "spot",
+        "boot_disk_gib": 200,
+        "boot_disk_type": "hyperdisk-balanced",
+        "gvnic": true,
+        "price_per_hour_usd": "0.80",
+        "max_hours": 12
+      },
+      "gcp-60c-nvme": {
+        "provider": "gcp",
+        "machine_type": "c3d-standard-60-lssd",
+        "zones": ["us-central1-a", "us-central1-b", "us-central1-c", "us-east1-b", "us-east1-c", "us-east1-d"],
+        "provisioning": "spot",
+        "boot_disk_gib": 200,
+        "boot_disk_type": "hyperdisk-balanced",
+        "gvnic": true,
+        "price_per_hour_usd": "1.55",
+        "max_hours": 12
+      },
+      "gcp-90c-nvme": {
+        "provider": "gcp",
+        "machine_type": "c3d-standard-90-lssd",
+        "zones": ["us-central1-a", "us-central1-b", "us-central1-c", "us-east1-b", "us-east1-c", "us-east1-d"],
+        "provisioning": "spot",
+        "boot_disk_gib": 200,
+        "boot_disk_type": "hyperdisk-balanced",
+        "gvnic": true,
+        "price_per_hour_usd": "2.40",
+        "max_hours": 12
+      },
+      "gcp-rtx6000-spot": {
+        "provider": "gcp",
+        "machine_type": "g4-standard-48",
+        "zones": ["us-east1-b", "us-east1-d", "us-west1-a", "us-west1-b", "us-west1-c", "us-central1-b", "us-central1-c", "us-central1-f"],
+        "provisioning": "spot",
+        "image": "projects/deeplearning-platform-release/global/images/family/common-cu129-ubuntu-2404-nvidia-580",
+        "boot_disk_gib": 400,
+        "boot_disk_type": "hyperdisk-balanced",
+        "boot_disk_iops": 10000,
+        "boot_disk_throughput_mibps": 1000,
+        "gvnic": true,
+        "price_per_hour_usd": "2.50",
+        "max_hours": 12
       }
     }
   }

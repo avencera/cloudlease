@@ -736,7 +736,14 @@ override. Then by `provider`:
   verifies `GCP_PROJECT` (and `GCP_SERVICE_ACCOUNT_EMAIL` when set) against `gcp_launch`
   and fails closed on mismatch; drain active GCP leases before rotating to a new project.
   See `apps/machines/wrangler.gcp.example.jsonc` for ready-to-paste starter classes (Spot
-  CPU, On-Demand CPU, Spot GPU L4, Flex-start GPU L4).
+  CPU, On-Demand CPU, Spot GPU L4, Flex-start GPU L4). In the committed `wrangler.jsonc`,
+  `MACHINES_CLASSES_GCP` holds those starter classes, `MACHINES_CLASSES_GCP_BUILD` holds
+  cost-optimized Spot CPU build classes (`gcp-4c` through `gcp-90c` on `c3d-highcpu-*` across
+  `us-central1` and `us-east1`, plus `gcp-32c-n4d` and `gcp-64c-n4d` on `n4d-highcpu-*` in
+  `us-east1`), and `MACHINES_CLASSES_GCP_NVME` holds `gcp-16c-nvme` through `gcp-90c-nvme`
+  (`c3d-standard-*-lssd`, with bundled 375–3,000 GiB local NVMe striped at `/scratch`) plus
+  `gcp-rtx6000-spot` (`g4-standard-48`, 1× 96 GB RTX PRO 6000). All build, NVMe, and G4
+  classes use `hyperdisk-balanced` roots, `gvnic: true`, and 12-hour overnight caps.
 
 Cloudflare caps each Worker variable at 5 KB, so `class_vars` may name more variables,
 each starting with `MACHINES_CLASSES_` and holding a JSON object of classes in the same
