@@ -22,6 +22,7 @@
 //! use cloudlease_provider::{
 //!     aws::{Aws, AwsRegions, Ec2},
 //!     digitalocean::DigitalOcean,
+//!     gcp::Gcp,
 //!     http::{HttpTransport, Runtime},
 //!     latitude::Latitude,
 //!     phoenixnap::PhoenixNap,
@@ -35,6 +36,7 @@
 //!     trusted_only::<DigitalOcean<T, R>>();
 //!     trusted_only::<PhoenixNap<T, R>>();
 //!     trusted_only::<Latitude<T, R>>();
+//!     trusted_only::<Gcp<T, R>>();
 //!     trusted_only::<Aws<C>>();
 //!     trusted_only::<AwsRegions<'a, C>>();
 //! }
@@ -55,7 +57,7 @@
 //! }
 //! ```
 //!
-//! The reverse holds too: neither DigitalOcean nor AWS is an untrusted provider.
+//! The reverse holds too: neither DigitalOcean, AWS nor GCP is an untrusted provider.
 //!
 //! ```
 //! use cloudlease_provider::{
@@ -98,6 +100,21 @@
 //!
 //! fn check<C: Ec2>() {
 //!     untrusted_only::<Aws<C>>();
+//! }
+//! ```
+//!
+//! ```compile_fail,E0271
+//! use cloudlease_provider::{
+//!     gcp::Gcp,
+//!     http::{HttpTransport, Runtime},
+//!     provider::CloudProvider,
+//!     trust::Untrusted,
+//! };
+//!
+//! fn untrusted_only<P: CloudProvider<Trust = Untrusted>>() {}
+//!
+//! fn check<T: HttpTransport, R: Runtime>() {
+//!     untrusted_only::<Gcp<T, R>>();
 //! }
 //! ```
 //!
