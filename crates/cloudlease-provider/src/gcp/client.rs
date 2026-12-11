@@ -271,6 +271,8 @@ struct AggregatedPage {
     next_page_token: Option<String>,
     #[serde(default)]
     unreachables: Vec<String>,
+    #[serde(default)]
+    warning: Option<ScopeWarning>,
 }
 
 #[derive(Deserialize)]
@@ -285,6 +287,8 @@ struct ScopedInstances {
 struct ScopeWarning {
     #[serde(default)]
     code: String,
+    #[serde(default)]
+    message: Option<String>,
 }
 
 /// A Compute Engine client for one pinned project
@@ -440,11 +444,26 @@ impl<T: HttpTransport, R: Runtime> GcpClient<T, R> {
                     ),
                 ));
             }
+            if let Some(warning) = page
+                .warning
+                .as_ref()
+                .filter(|warning| is_partial_warning(&warning.code))
+            {
+                let detail = warning.message.as_deref().map_or_else(
+                    || safe_code(&warning.code),
+                    |message| format!("{}: {}", safe_code(&warning.code), safe_message(message)),
+                );
+                return Err(ProviderError::new(
+                    ProviderErrorCode::ServerError,
+                    true,
+                    format!("{operation} returned a partial list ({detail})"),
+                ));
+            }
             for (scope, scoped) in page.items {
                 if scoped
                     .warning
                     .as_ref()
-                    .is_some_and(|warning| warning.code == "UNREACHABLE")
+                    .is_some_and(|warning| is_partial_warning(&warning.code))
                 {
                     return Err(ProviderError::new(
                         ProviderErrorCode::ServerError,
@@ -801,6 +820,10 @@ fn normalize_code(code: &str) -> String {
         .filter(char::is_ascii_alphanumeric)
         .map(|character| character.to_ascii_uppercase())
         .collect()
+}
+
+fn is_partial_warning(code: &str) -> bool {
+    matches!(code, "PARTIAL_SUCCESS" | "UNREACHABLE")
 }
 
 fn last_segment(url: &str) -> &str {

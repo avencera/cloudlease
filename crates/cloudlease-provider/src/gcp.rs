@@ -23,10 +23,13 @@
 //!   permission or validation failure stops at once; a stockout in every zone is
 //!   [`ProviderErrorCode::NoCapacity`]. A queued Flex-start request returns its instance
 //!   once Compute Engine shows it, without waiting out the queue.
-//! - Deadline: every model deletes the VM when Compute Engine stops it, and a lease
-//!   ceiling becomes `maxRunDuration`, so Compute Engine deletes the VM at about the ceiling
-//!   even if every sweep fails. The timer starts only once the VM runs, so a queued
-//!   Flex-start request takes its whole queue window off the run duration
+//! - Deadline: every model sets `instanceTerminationAction` to `DELETE` whenever Compute
+//!   Engine allows it (Spot preemption and any lease ceiling's `maxRunDuration`), so Compute
+//!   Engine deletes the VM at about the ceiling even if every sweep fails. The timer starts
+//!   only once the VM runs, so a queued Flex-start request takes its whole queue window off
+//!   the run duration. Host-maintenance `TERMINATE` with `automaticRestart` off stops the VM
+//!   without deleting it and clears its termination timestamp; `presence` and `inventory`
+//!   still report stopped VMs so the reaper and tag sweep delete them.
 //! - Lists: inventory and find list every instance in the project, across zones and pages,
 //!   and classify labels exactly rather than trusting a server-side filter. A list that
 //!   reports an unreachable zone fails, so the sweep never takes a partial view as complete.
@@ -164,12 +167,16 @@ impl GcpInstanceRef {
 /// An instance's lifecycle status
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GcpInstanceStatus {
-    /// Resources are being allocated, or a queued Flex-start request waits for capacity
+    /// Waiting to acquire capacity, such as a queued Flex-start request
+    Pending,
+    /// Resources are being allocated
     Provisioning,
     /// Resources are acquired and the VM is preparing to boot
     Staging,
     /// Booting or running
     Running,
+    /// Graceful shutdown is in progress before the VM enters `STOPPING`
+    PendingStop,
     /// Being stopped, such as after a Spot preemption or at its run duration
     Stopping,
     /// Being suspended
@@ -189,9 +196,11 @@ impl GcpInstanceStatus {
     #[must_use]
     pub fn parse(value: &str) -> Self {
         match value {
+            "PENDING" => Self::Pending,
             "PROVISIONING" => Self::Provisioning,
             "STAGING" => Self::Staging,
             "RUNNING" => Self::Running,
+            "PENDING_STOP" => Self::PendingStop,
             "STOPPING" => Self::Stopping,
             "SUSPENDING" => Self::Suspending,
             "SUSPENDED" => Self::Suspended,
@@ -210,7 +219,11 @@ impl GcpInstanceStatus {
     pub const fn is_live(&self) -> bool {
         !matches!(
             self,
-            Self::Stopping | Self::Suspending | Self::Suspended | Self::Terminated
+            Self::PendingStop
+                | Self::Stopping
+                | Self::Suspending
+                | Self::Suspended
+                | Self::Terminated
         )
     }
 }
@@ -517,6 +530,8 @@ impl<T: HttpTransport, R: Runtime> Gcp<T, R> {
             "metadata": { "items": [
                 { "key": "startup-script", "value": spec.startup_script.as_str() },
                 { "key": "enable-oslogin", "value": "FALSE" },
+                // disabling OS Login falls back to metadata SSH keys, so block project-wide ones
+                { "key": "block-project-ssh-keys", "value": "TRUE" },
             ] },
             "scheduling": scheduling,
         });
@@ -591,11 +606,16 @@ impl<T: HttpTransport, R: Runtime> Gcp<T, R> {
                     .iter()
                     .map(GcpZone::as_str)
                     .collect();
-                return Err(no_capacity(
-                    spec,
-                    &stockouts,
-                    Some(format!(
-                        "{} not tried within the create budget",
+                let tried = if stockouts.is_empty() {
+                    String::new()
+                } else {
+                    format!(" after stockouts in {}", stockouts.join(", "))
+                };
+                return Err(ProviderError::new(
+                    ProviderErrorCode::Timeout,
+                    false,
+                    safe_message(&format!(
+                        "the create budget ran out before trying {}{tried}",
                         untried.join(", ")
                     )),
                 ));
@@ -636,7 +656,7 @@ impl<T: HttpTransport, R: Runtime> Gcp<T, R> {
             }
         }
 
-        Err(no_capacity(spec, &stockouts, None))
+        Err(no_capacity(spec, &stockouts))
     }
 
     /// Polls an insert operation until it ends or the create's time for it runs out
@@ -693,8 +713,12 @@ impl<T: HttpTransport, R: Runtime> Gcp<T, R> {
 
     /// Returns an instance whose insert had not ended, if Compute Engine shows it
     ///
-    /// An instance that does not show yet may still appear, and the lease's cleanup finds
-    /// it by its labels, so the create reports a timeout rather than a stockout.
+    /// A visible `PENDING` or `PROVISIONING` instance (such as a queued Flex-start VM or a
+    /// slow insert) may still fail provisioning asynchronously, in which case later reads
+    /// report it absent or not live; returning its ID lets the owner track and delete it
+    /// directly. An instance that does not show yet may still appear, and the lease's
+    /// cleanup finds it by its labels, so the create reports a timeout rather than a
+    /// stockout.
     async fn pending(
         &self,
         reference: &GcpInstanceRef,
@@ -911,11 +935,7 @@ fn run_duration(
     Ok(Some(run.min(maximum.as_secs())))
 }
 
-fn no_capacity(
-    spec: &GcpInstanceSpec,
-    stockouts: &[String],
-    untried: Option<String>,
-) -> ProviderError {
+fn no_capacity(spec: &GcpInstanceSpec, stockouts: &[String]) -> ProviderError {
     let mut message = format!(
         "GCP has no {} capacity for {}",
         spec.provisioning.api_name(),
@@ -923,9 +943,6 @@ fn no_capacity(
     );
     if !stockouts.is_empty() {
         message.push_str(&format!(" in {}", stockouts.join(", ")));
-    }
-    if let Some(untried) = untried {
-        message.push_str(&format!("; {untried}"));
     }
 
     ProviderError::new(ProviderErrorCode::NoCapacity, false, safe_message(&message))
@@ -980,16 +997,31 @@ mod tests {
 
     #[test]
     fn statuses_that_stop_the_vm_are_not_live() {
+        assert_eq!(
+            GcpInstanceStatus::parse("PENDING"),
+            GcpInstanceStatus::Pending
+        );
+        assert_eq!(
+            GcpInstanceStatus::parse("PENDING_STOP"),
+            GcpInstanceStatus::PendingStop
+        );
         for status in [
+            "PENDING",
             "PROVISIONING",
             "STAGING",
             "RUNNING",
             "REPAIRING",
-            "PENDING_NEW",
+            "FUTURE_STATUS",
         ] {
             assert!(GcpInstanceStatus::parse(status).is_live(), "{status}");
         }
-        for status in ["STOPPING", "SUSPENDING", "SUSPENDED", "TERMINATED"] {
+        for status in [
+            "PENDING_STOP",
+            "STOPPING",
+            "SUSPENDING",
+            "SUSPENDED",
+            "TERMINATED",
+        ] {
             assert!(!GcpInstanceStatus::parse(status).is_live(), "{status}");
         }
     }

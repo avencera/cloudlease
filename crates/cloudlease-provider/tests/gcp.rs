@@ -122,6 +122,7 @@ enum Zone {
     CreateAfterPolls(u32),
     Http(u16, &'static str),
     OperationError(&'static str),
+    OperationErrorAfterPolls(u32, &'static str),
     Queued,
 }
 
@@ -156,6 +157,7 @@ struct FakeApi {
     failures: BTreeMap<String, Vec<(u16, Value)>>,
     unreachables: Vec<String>,
     unreachable_scope: Option<String>,
+    top_warning: Option<Value>,
 }
 
 impl FakeApi {
@@ -308,9 +310,10 @@ impl FakeApi {
             Zone::Create => (0, Ok(Some(instance("RUNNING")))),
             Zone::CreateAfterPolls(polls) => (polls, Ok(Some(instance("RUNNING")))),
             Zone::OperationError(code) => (1, Err(code.to_owned())),
+            Zone::OperationErrorAfterPolls(polls, code) => (polls, Err(code.to_owned())),
             Zone::Queued => {
                 self.instances
-                    .insert((zone.to_owned(), name.clone()), instance("PROVISIONING"));
+                    .insert((zone.to_owned(), name.clone()), instance("PENDING"));
                 (u32::MAX, Ok(None))
             }
             Zone::Http(..) => unreachable!(),
@@ -416,6 +419,9 @@ impl FakeApi {
         }
         if !self.unreachables.is_empty() {
             body["unreachables"] = json!(self.unreachables);
+        }
+        if let Some(warning) = &self.top_warning {
+            body["warning"] = warning.clone();
         }
 
         respond(200, body)
@@ -840,6 +846,7 @@ fn a_spot_create_sends_a_pinned_self_deleting_spot_vm() {
             "metadata": { "items": [
                 { "key": "startup-script", "value": "#!/bin/sh\necho hi\n" },
                 { "key": "enable-oslogin", "value": "FALSE" },
+                { "key": "block-project-ssh-keys", "value": "TRUE" },
             ] },
             "scheduling": {
                 "provisioningModel": "SPOT",
@@ -1028,7 +1035,7 @@ fn a_queued_flex_start_create_returns_its_waiting_instance() {
     let instance = block_on(harness.provider.describe_instance(&id))
         .unwrap()
         .unwrap();
-    assert_eq!(instance.status, GcpInstanceStatus::Provisioning);
+    assert_eq!(instance.status, GcpInstanceStatus::Pending);
     assert!(instance.is_live());
     assert_eq!(instance.provisioning_model.as_deref(), Some("FLEX_START"));
     assert_eq!(instance.machine_type, "n2-standard-8");
@@ -1295,6 +1302,42 @@ fn an_existing_instance_is_adopted_only_with_the_owners_exact_labels() {
 }
 
 #[test]
+fn a_create_budget_too_short_for_remaining_zones_returns_timeout() {
+    let harness = harness();
+    // 31 polls at 2s each leaves 13s of the 75s budget, below the 15s minimum for zone 2
+    harness.zone(
+        "us-central1-a",
+        Zone::OperationErrorAfterPolls(31, "ZONE_RESOURCE_POOL_EXHAUSTED"),
+    );
+    let mut spec = spec(GcpProvisioningModel::Spot);
+    spec.zones = zones(&["us-central1-a", "us-central1-b"]);
+
+    let error = harness
+        .create(&owner("job_1", 1, Some(3_600)), &spec)
+        .unwrap_err();
+    assert_eq!(error.code, ProviderErrorCode::Timeout);
+    assert!(!error.retryable);
+    assert!(
+        error.message().contains("us-central1-b"),
+        "{}",
+        error.message()
+    );
+    assert!(
+        error.message().contains("us-central1-a"),
+        "{}",
+        error.message()
+    );
+    let inserts: Vec<String> = harness
+        .api
+        .borrow()
+        .inserts
+        .iter()
+        .map(|(zone, _)| zone.clone())
+        .collect();
+    assert_eq!(inserts, ["us-central1-a"]);
+}
+
+#[test]
 fn an_insert_unfinished_at_the_budget_returns_only_an_instance_that_exists() {
     let harness = harness();
     harness.zone("us-central1-a", Zone::CreateAfterPolls(10_000));
@@ -1497,12 +1540,55 @@ fn an_unreachable_zone_fails_inventory_and_find() {
         "{}",
         error.message()
     );
+
+    harness.api.borrow_mut().unreachable_scope = None;
+    harness.api.borrow_mut().top_warning = Some(json!({
+        "code": "PARTIAL_SUCCESS",
+        "message": "some zones could not be queried",
+    }));
+    let error = block_on(harness.provider.inventory()).unwrap_err();
+    assert_eq!(error.code, ProviderErrorCode::ServerError);
+    assert!(
+        error.message().contains("PARTIAL_SUCCESS"),
+        "{}",
+        error.message()
+    );
+    let error = block_on(harness.provider.find(
+        &OwnerId::parse("job_1").unwrap(),
+        Generation::new(1).unwrap(),
+        GcpKind::Instance,
+    ))
+    .unwrap_err();
+    assert_eq!(error.code, ProviderErrorCode::ServerError);
+
+    // an informational top-level warning does not fail the list
+    harness.api.borrow_mut().top_warning = Some(json!({
+        "code": "NO_RESULTS_ON_PAGE",
+        "message": "none",
+    }));
+    block_on(harness.provider.inventory()).unwrap();
 }
 
 #[test]
 fn presence_describe_and_delete_follow_the_instance() {
     let harness = harness();
     let id = ResourceId::parse("us-central1-a__cl-aaaaaaaaaaaaaaaa").unwrap();
+    harness.put(
+        "us-central1-a",
+        "cl-aaaaaaaaaaaaaaaa",
+        "PENDING_STOP",
+        &[("cl-managed", "true")],
+    );
+    assert_eq!(
+        block_on(harness.provider.presence(GcpKind::Instance, &id)).unwrap(),
+        Presence::Present
+    );
+    let instance = block_on(harness.provider.describe_instance(&id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(instance.status, GcpInstanceStatus::PendingStop);
+    assert!(!instance.is_live());
+
     harness.put(
         "us-central1-a",
         "cl-aaaaaaaaaaaaaaaa",

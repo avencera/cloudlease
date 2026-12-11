@@ -239,8 +239,9 @@ impl GcpFlexQueue {
 
 /// How Compute Engine provisions the VM
 ///
-/// Every model deletes the VM, and its auto-delete disks, when Compute Engine stops it,
-/// and never restarts it after maintenance.
+/// Every model sets `automaticRestart` off and `onHostMaintenance` to `TERMINATE`, and sets
+/// `instanceTerminationAction` to `DELETE` for Spot preemption and any `maxRunDuration`
+/// ceiling. A VM stopped by host maintenance stays `TERMINATED` until cloudlease deletes it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GcpProvisioningModel {
     /// A Spot VM, which Compute Engine may reclaim at any time
@@ -384,8 +385,9 @@ pub struct GcpNetworkConfig {
 /// One Compute Engine VM to create
 ///
 /// The adapter adds the parts that are not options: the instance name and labels, a boot
-/// disk and local SSDs deleted with the VM, `enable-oslogin` off, and scheduling that
-/// deletes the VM rather than restarting it.
+/// disk and local SSDs deleted with the VM, `enable-oslogin` off, `block-project-ssh-keys`
+/// on, and scheduling that deletes the VM on preemption or run-duration expiry rather than
+/// restarting it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GcpInstanceSpec {
     /// The zones to try, in order
