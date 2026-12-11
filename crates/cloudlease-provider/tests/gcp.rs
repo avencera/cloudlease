@@ -959,7 +959,11 @@ fn flex_start_needs_a_ceiling_of_ten_minutes_to_seven_days() {
         body["reservationAffinity"],
         json!({ "consumeReservationType": "NO_RESERVATION" })
     );
-    assert!(body.get("params").is_none());
+    // an immediate request still names its zero wait, which Compute Engine requires
+    assert_eq!(
+        body["params"],
+        json!({ "requestValidForDuration": { "seconds": "0" } })
+    );
 
     harness
         .create(&owner("job_2", 1, Some(30 * 86_400)), &spec(flex(0)))
@@ -980,6 +984,24 @@ fn flex_start_needs_a_ceiling_of_ten_minutes_to_seven_days() {
     harness
         .create(&owner("job_6", 1, Some(600)), &spec(flex(0)))
         .unwrap();
+
+    // a queue window that leaves less than the minimum run before the ceiling is refused
+    let error = harness
+        .create(&owner("job_7", 1, Some(3_600 + 599)), &spec(flex(3_600)))
+        .unwrap_err();
+    assert_eq!(error.code, ProviderErrorCode::Validation);
+    assert!(
+        error.message().contains("queue window"),
+        "{}",
+        error.message()
+    );
+    harness
+        .create(&owner("job_8", 1, Some(3_600 + 600)), &spec(flex(3_600)))
+        .unwrap();
+    assert_eq!(
+        harness.last_insert()["scheduling"]["maxRunDuration"],
+        json!({ "seconds": "600" })
+    );
 }
 
 #[test]
@@ -993,6 +1015,11 @@ fn a_queued_flex_start_create_returns_its_waiting_instance() {
     assert_eq!(
         harness.last_insert()["params"],
         json!({ "requestValidForDuration": { "seconds": "3600" } })
+    );
+    // the run timer starts only when the VM runs, so the queue window comes off the ceiling
+    assert_eq!(
+        harness.last_insert()["scheduling"]["maxRunDuration"],
+        json!({ "seconds": "82800" })
     );
     // the create polled for its settle time, not the queue window
     let spent = harness.now.get() - START;

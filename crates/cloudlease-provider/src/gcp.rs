@@ -25,7 +25,8 @@
 //!   once Compute Engine shows it, without waiting out the queue.
 //! - Deadline: every model deletes the VM when Compute Engine stops it, and a lease
 //!   ceiling becomes `maxRunDuration`, so Compute Engine deletes the VM at about the ceiling
-//!   even if every sweep fails.
+//!   even if every sweep fails. The timer starts only once the VM runs, so a queued
+//!   Flex-start request takes its whole queue window off the run duration
 //! - Lists: inventory and find list every instance in the project, across zones and pages,
 //!   and classify labels exactly rather than trusting a server-side filter. A list that
 //!   reports an unreachable zone fails, so the sweep never takes a partial view as complete.
@@ -398,8 +399,9 @@ impl<T: HttpTransport, R: Runtime> Gcp<T, R> {
 
     /// Renders the `instances.insert` body for one zone at `now_millis`
     ///
-    /// The lease ceiling becomes `maxRunDuration`, counted from `now_millis` and capped at
-    /// the model's maximum, so Compute Engine never runs the VM much past it. A ceiling
+    /// The lease ceiling becomes `maxRunDuration`, counted from `now_millis` less any
+    /// Flex-start queue window and capped at the model's maximum, so Compute Engine never
+    /// runs the VM much past it even if it starts at the end of the queue window. A ceiling
     /// closer than the model's minimum is refused, and a Flex-start VM needs one.
     pub fn instance_body(
         &self,
@@ -538,11 +540,11 @@ impl<T: HttpTransport, R: Runtime> Gcp<T, R> {
             // Flex-start capacity comes from the Dynamic Workload Scheduler, never a
             // reservation
             body["reservationAffinity"] = json!({ "consumeReservationType": "NO_RESERVATION" });
-            if queue.is_queued() {
-                body["params"] = json!({
-                    "requestValidForDuration": { "seconds": queue.as_secs().to_string() },
-                });
-            }
+            // Compute Engine requires the wait on every standalone Flex-start request, and
+            // zero asks for capacity only if it is free now
+            body["params"] = json!({
+                "requestValidForDuration": { "seconds": queue.as_secs().to_string() },
+            });
         }
 
         Ok(body)
@@ -616,7 +618,7 @@ impl<T: HttpTransport, R: Runtime> Gcp<T, R> {
                     continue;
                 }
                 Err(error) if error.code == ProviderErrorCode::Conflict => {
-                    return self.adopt(owner, &reference, error).await;
+                    return self.adopt(owner, &reference, error, deadline).await;
                 }
                 Err(error) => return Err(error),
             };
@@ -724,10 +726,11 @@ impl<T: HttpTransport, R: Runtime> Gcp<T, R> {
         owner: &OwnerTags,
         reference: &GcpInstanceRef,
         conflict: ProviderError,
+        deadline: u64,
     ) -> ProviderResult<ResourceId> {
         let Some(instance) = self
             .client
-            .get_instance(&reference.zone, &reference.name, None)
+            .get_instance(&reference.zone, &reference.name, Some(deadline))
             .await?
         else {
             return Err(conflict);
@@ -886,15 +889,26 @@ fn run_duration(
     let left = ceiling
         .as_unix_seconds()
         .saturating_sub(now_millis.div_ceil(1_000));
-    if left < minimum.as_secs() {
+    // the timer starts when the VM runs, which a queued Flex-start VM may do only at the
+    // end of its queue window
+    let queue = provisioning
+        .queue()
+        .map_or(0, |queue| u64::from(queue.as_secs()));
+    let run = left.saturating_sub(queue);
+    if run < minimum.as_secs() {
+        let after_queue = if queue > 0 {
+            format!(", {run} after its {queue}-second queue window")
+        } else {
+            String::new()
+        };
         return Err(ProviderError::validation(format!(
-            "the lease ceiling is {left} seconds away; a {} VM needs at least {} seconds",
+            "the lease ceiling is {left} seconds away{after_queue}; a {} VM needs at least {} seconds",
             provisioning.api_name(),
             minimum.as_secs()
         )));
     }
 
-    Ok(Some(left.min(maximum.as_secs())))
+    Ok(Some(run.min(maximum.as_secs())))
 }
 
 fn no_capacity(
