@@ -11,7 +11,6 @@ publish.workspace = true
 base64.workspace = true
 chrono.workspace = true
 cloudlease-core.workspace = true
-futures-util.workspace = true
 hmac.workspace = true
 quick-xml.workspace = true
 serde.workspace = true

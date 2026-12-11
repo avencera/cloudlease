@@ -5,7 +5,12 @@
 //! fires. The Worker glue implements the store over a Durable Object's SQLite storage and
 //! alarm; the simulation in `cloudlease-sim` implements it in memory, so both run this code.
 
-use std::{future::Future, pin::pin, time::Duration};
+use std::{
+    future::{Future, poll_fn},
+    pin::pin,
+    task::Poll,
+    time::Duration,
+};
 
 use cloudlease_core::{
     alarm::{Backoff, Wake},
@@ -14,7 +19,6 @@ use cloudlease_core::{
     tags::ResourceKind,
     time::UnixMillis,
 };
-use futures_util::future::{Either, select};
 use thiserror::Error;
 
 use crate::{
@@ -124,15 +128,19 @@ where
 /// tags. A provider error leaves the slot requested for the same reason.
 ///
 /// The provider call, with any lookups it makes before the create request, is abandoned at
-/// the slot's [`CreateDeadline`] and answers a timeout, so it sends nothing after the time
-/// cleanup's tag search settles from.
+/// the slot's [`CreateDeadline`] and answers a timeout, so it sends nothing at or after the
+/// time cleanup's tag search settles from.
+///
+/// The deadline counts from the runtime's clock when the request is saved, never earlier
+/// than `floor`, so work the caller did after reading its own clock, such as a gate call,
+/// does not use up the create's budget.
 pub async fn create<K, S, P, R>(
     store: &S,
     provider: &P,
     runtime: &R,
     generation: Generation,
     spec: &P::Spec,
-    now: UnixMillis,
+    floor: UnixMillis,
 ) -> OwnerResult<(ResourceId, Holding<K>), S::Error>
 where
     K: ResourceKind,
@@ -141,6 +149,7 @@ where
     R: Runtime,
 {
     let kind = spec.kind();
+    let now = clock(runtime, floor);
     let holding = load(store, generation)?;
     let tags = holding.owner_tags()?;
     let (requested, deadline) = holding.request_create(kind, now)?;
@@ -259,29 +268,37 @@ pub fn clock<R: Runtime>(runtime: &R, floor: UnixMillis) -> UnixMillis {
 
 /// Runs a create's provider call until it answers or its deadline passes
 ///
-/// Dropping the call at the deadline stops its next request, so a request already sent may
-/// still act; cleanup's settle time covers that one.
+/// The deadline is checked before every poll of the call, against the clock as well as the
+/// timer, since a timer may fire late; a call that could go on to send a request at or after
+/// the deadline is therefore never polled. Dropping the call stops its next request, and a
+/// transport that aborts a dropped request, as the Worker's does, stops the one in flight.
+/// A request sent before the deadline may still act, and cleanup's settle time covers it.
 async fn within<R: Runtime>(
     runtime: &R,
     deadline: CreateDeadline,
     floor: UnixMillis,
     call: impl Future<Output = Result<ResourceId, ProviderError>>,
 ) -> Result<ResourceId, ProviderError> {
+    let passed = || clock(runtime, floor) >= deadline.at();
     let left = deadline
         .at()
         .as_millis()
         .saturating_sub(clock(runtime, floor).as_millis());
-    let call = pin!(call);
-    let timer = pin!(runtime.sleep(Duration::from_millis(left)));
+    let mut timer = pin!(runtime.sleep(Duration::from_millis(left)));
+    let mut call = pin!(call);
 
-    match select(call, timer).await {
-        Either::Left((answer, _)) => answer,
-        Either::Right(((), _)) => Err(ProviderError::new(
-            ProviderErrorCode::Timeout,
-            false,
-            "the create ran past its deadline",
-        )),
-    }
+    poll_fn(|context| {
+        if passed() || timer.as_mut().poll(context).is_ready() {
+            return Poll::Ready(Err(ProviderError::new(
+                ProviderErrorCode::Timeout,
+                false,
+                "the create ran past its deadline",
+            )));
+        }
+
+        call.as_mut().poll(context)
+    })
+    .await
 }
 
 fn load<K, S>(store: &S, generation: Generation) -> OwnerResult<Holding<K>, S::Error>

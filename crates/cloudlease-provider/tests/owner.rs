@@ -39,6 +39,16 @@ const SERVER: &str = "5fa100000000000000000001";
 #[derive(Default)]
 struct Clock {
     now: Cell<u64>,
+    /// How long after its time a runtime timer fires, as a Worker's timer may
+    lag: Cell<u64>,
+}
+
+impl Clock {
+    /// A wait that ends on time, such as a provider's response arriving
+    fn wait(&self, duration: Duration) -> Sleep<'_> {
+        let wake = self.now.get() + u64::try_from(duration.as_millis()).unwrap();
+        Sleep { clock: self, wake }
+    }
 }
 
 impl Runtime for Clock {
@@ -47,8 +57,7 @@ impl Runtime for Clock {
     }
 
     fn sleep(&self, duration: Duration) -> LocalFuture<'_, ()> {
-        let wake = self.now.get() + u64::try_from(duration.as_millis()).unwrap();
-        Box::pin(Sleep { clock: self, wake })
+        Box::pin(self.wait(duration + Duration::from_millis(self.lag.get())))
     }
 
     fn random_u64(&self) -> u64 {
@@ -100,7 +109,7 @@ impl CloudProvider for SlowProvider<'_> {
     type Spec = PnapSpec;
 
     async fn create(&self, _: &OwnerTags, _: &PnapSpec) -> ProviderResult<ResourceId> {
-        self.clock.sleep(self.lookups).await;
+        self.clock.wait(self.lookups).await;
         self.sent.borrow_mut().push(self.clock.now.get());
 
         Ok(ResourceId::parse(SERVER).unwrap())
@@ -196,8 +205,13 @@ fn spec() -> PnapSpec {
 
 /// Stores a leased holding whose heartbeat lapses a minute after `START`
 fn leased(store: &MemStore) -> Generation {
+    leased_for(store, Duration::from_secs(60))
+}
+
+/// Stores a leased holding whose heartbeat lapses `heartbeat` after `START`
+fn leased_for(store: &MemStore, heartbeat: Duration) -> Generation {
     let generation = Generation::new(1).unwrap();
-    let policy = LeasePolicy::new(Duration::from_secs(60), Duration::from_secs(3_600)).unwrap();
+    let policy = LeasePolicy::new(heartbeat, Duration::from_secs(3_600)).unwrap();
     let lease = Lease::start(LeaseId::parse("lease_1").unwrap(), &policy, at(START), None).unwrap();
     let holding = Holding::leased(OwnerId::parse("run_1").unwrap(), generation, lease);
     store.put(&holding, at(START)).unwrap();
@@ -228,6 +242,79 @@ fn a_create_within_its_budget_records_the_server() {
     assert_eq!(
         holding.created(PnapKind::Server).map(ResourceId::as_str),
         Some(SERVER)
+    );
+}
+
+/// Runs a create that starts at `START` and expects it to time out without sending
+fn expect_timeout_without_sending(clock: &Clock, lookups: Duration) {
+    let store = MemStore::default();
+    let generation = leased(&store);
+    let provider = SlowProvider {
+        clock,
+        lookups,
+        sent: RefCell::new(Vec::new()),
+    };
+
+    let error = run(
+        clock,
+        create(&store, &provider, clock, generation, &spec(), at(START)),
+    )
+    .unwrap_err();
+
+    let OwnerError::Provider(error) = error else {
+        panic!("expected a provider timeout, got {error:?}");
+    };
+    assert_eq!(error.code, ProviderErrorCode::Timeout);
+    assert!(provider.sent.borrow().is_empty());
+    assert_eq!(clock.now.get(), START + secs(CREATE_BUDGET));
+}
+
+#[test]
+fn a_create_whose_lookups_end_at_its_deadline_sends_nothing() {
+    let clock = Clock::default();
+    clock.now.set(START);
+
+    // the lookups and the deadline end on the same tick, and the deadline wins
+    expect_timeout_without_sending(&clock, CREATE_BUDGET);
+}
+
+#[test]
+fn a_create_stops_at_its_deadline_when_its_timer_fires_late() {
+    let clock = Clock::default();
+    clock.now.set(START);
+    clock.lag.set(5_000);
+
+    // the lookups end two seconds past the deadline but before the late timer fires, so only
+    // the clock can stop the request
+    expect_timeout_without_sending(&clock, CREATE_BUDGET + Duration::from_secs(2));
+}
+
+#[test]
+fn a_create_counts_its_budget_from_its_request_not_the_callers_clock() {
+    let clock = Clock::default();
+    let store = MemStore::default();
+    let generation = leased_for(&store, Duration::from_secs(600));
+    let provider = SlowProvider {
+        clock: &clock,
+        lookups: CREATE_BUDGET - Duration::from_secs(10),
+        sent: RefCell::new(Vec::new()),
+    };
+
+    // the caller read its clock at `START`, then spent 30 seconds on a gate call
+    let requested = START + 30_000;
+    clock.now.set(requested);
+    let (id, _) = run(
+        &clock,
+        create(&store, &provider, &clock, generation, &spec(), at(START)),
+    )
+    .unwrap();
+
+    // the lookups end 20 seconds past a budget counted from `START`, but within the one
+    // counted from the request
+    assert_eq!(id.as_str(), SERVER);
+    assert_eq!(
+        *provider.sent.borrow(),
+        vec![requested + secs(CREATE_BUDGET) - 10_000]
     );
 }
 
