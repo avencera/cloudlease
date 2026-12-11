@@ -212,8 +212,10 @@ the cloudlease sweep deletes only Vast.ai instances labelled with its own
 
 ## Development
 
-Requirements: stable Rust with the `wasm32-unknown-unknown` target, `worker-build` 0.8.5
-(`cargo install worker-build --version 0.8.5 --locked`), Node 22 and pnpm.
+Requirements: stable Rust with the `wasm32-unknown-unknown` target, Node 22 and pnpm. The
+`build:*` scripts run `scripts/worker-build.sh`, which installs the `worker-build` release matching
+the workspace's `worker` pin under `target/` on first use, so a global `worker-build` from another
+release doesn't matter.
 
 The Modal adapter also needs [uv](https://docs.astral.sh/uv/).
 
