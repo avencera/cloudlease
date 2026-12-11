@@ -53,13 +53,16 @@ the wrong project through ambient Application Default Credentials (ADC) or an ac
 configuration. Two independent layers block that here:
 
 1. **Guarded CLI wrappers (`./tf.sh` and `./mint-key.sh`)**:
-   - Scrub ambient GCP and Cloud SDK variables (`GOOGLE_APPLICATION_CREDENTIALS`,
-     `GOOGLE_CREDENTIALS`, `GOOGLE_OAUTH_ACCESS_TOKEN`, `GOOGLE_IMPERSONATE_SERVICE_ACCOUNT`,
-     `GOOGLE_PROJECT`, `CLOUDSDK_ACTIVE_CONFIG_NAME`, `CLOUDSDK_CORE_ACCOUNT`,
-     `CLOUDSDK_CORE_PROJECT`, and related overrides).
+   - Scrub all ambient `GOOGLE_*`, `GCLOUD_*`, `CLOUDSDK_AUTH_*` (including
+     `CLOUDSDK_AUTH_ACCESS_TOKEN`), `CLOUDSDK_CORE_*`, `CLOUDSDK_BILLING_*`,
+     `CLOUDSDK_ACTIVE_CONFIG_NAME`, and `TF_CLI_ARGS*` environment variables.
+   - Refuse persistent `gcloud` configuration overrides (`auth/impersonate_service_account`,
+     `auth/credential_file_override`, `auth/access_token_file`) that would take precedence over
+     `--account`.
    - Read `expected_account`, `project_id`, and optional `expected_billing_account` from
-     `terraform.tfvars` without executing it, and refuse conflicting CLI flags, `TF_VAR_*` env
-     vars, or `-var` / `-var-file` / `-chdir` bypasses.
+     `terraform.tfvars` without executing it, and refuse auto-loaded `terraform.tfvars.json` /
+     `*.auto.tfvars*` files, saved plan files (`plan -out=...` / `apply <plan>`), conflicting CLI
+     flags, `TF_VAR_*` env vars, or `-var` / `-var-file` / `-chdir` bypasses.
    - Verify `expected_account` is logged into `gcloud auth list`, verify `project_id` is `ACTIVE`
      via `gcloud --account=... --project=... projects describe`, and (when
      `expected_billing_account` is non-empty) verify `billingEnabled=True` and the exact
@@ -67,7 +70,9 @@ configuration. Two independent layers block that here:
    - For Terraform, mint an explicit short-lived OAuth token via
      `gcloud --account=... --project=... auth print-access-token` into
      `GOOGLE_OAUTH_ACCESS_TOKEN` with `GOOGLE_PROJECT`, `GOOGLE_BILLING_PROJECT`, and
-     `GOOGLE_USER_PROJECT_OVERRIDE=true`, then `exec terraform`.
+     `GOOGLE_USER_PROJECT_OVERRIDE=true`, pass the checked `project_id`, `expected_account`, and
+     `expected_billing_account` as explicit `-var` arguments on variable-evaluating commands, and
+     `exec terraform`.
 2. **Terraform preconditions and postconditions (`main.tf` and `versions.tf`)**:
    - The `google` provider pins `project = var.project_id`, `user_project_override = true`, and
      `billing_project = var.project_id`.
@@ -118,11 +123,15 @@ What is intentionally omitted:
 - No firewall, VPC, IAM, billing, or GCS permissions.
 
 **IAM condition limit on Compute labels:** Unlike AWS (`ec2:ResourceTag/*`), GCP IAM Conditions
-cannot filter `compute.instances.create` or `compute.instances.delete` by user-defined VM labels.
-Isolation inside a shared project therefore relies on two controls together: this stack's dedicated
-VPC and zero-privilege VM service account, and the Worker verifying exact
-`<tag_prefix>-managed=true` labels (default `clm-managed=true`) before deleting any VM. If stronger
-hard isolation is ever needed, move the Worker into a dedicated GCP project.
+cannot filter `compute.instances.create`, `compute.instances.setMetadata`, or
+`compute.instances.delete` by user-defined VM labels. Inside a shared project, the Worker's normal
+code path isolates itself via this dedicated VPC, the zero-privilege VM service account, and exact
+`<tag_prefix>-managed=true` label checks (default `clm-managed=true`) before deleting any VM.
+However, a leaked Worker key has project-scoped `compute.instances.setMetadata` (which can add SSH
+keys to co-resident VMs that allow metadata-based SSH, reaching those VMs' attached service
+accounts) and `compute.instances.delete` across all VMs in the project. Enable OS Login (or
+`block-project-ssh-keys`) on co-resident VMs, and move the Worker into a dedicated GCP project if
+hard blast-radius isolation is required.
 
 ## Apply
 

@@ -2,9 +2,11 @@
 # Account-, project-, and billing-guarded wrapper for Terraform in infra/gcp-machines.
 #
 # Reads expected_account, project_id, and optional expected_billing_account from
-# terraform.tfvars (or flags/env), clears ambient GCP/ADC/gcloud environment variables,
-# verifies gcloud auth, project state, and billing account, mints an explicit short-lived
-# OAuth access token for expected_account, and execs terraform.
+# terraform.tfvars (or flags/env), clears ambient GCP/ADC/gcloud/TF_CLI_ARGS variables,
+# refuses persistent gcloud auth overrides, auto-loaded tfvars overrides, and saved plan
+# files, verifies gcloud auth, project state, and billing account, mints an explicit
+# short-lived OAuth access token for expected_account, passes the guarded values as
+# explicit -var arguments, and execs terraform.
 #
 # Usage:
 #   ./tf.sh [--tfvars PATH] [--account EMAIL] [--project ID] [--billing ID] [--] <terraform args...>
@@ -33,6 +35,15 @@ EOF
 die() {
   echo "guard: $*" >&2
   exit 1
+}
+
+scrub_env_prefix() {
+  local prefix=$1 var
+  while IFS= read -r var; do
+    if [[ -n "$var" ]]; then
+      unset "$var"
+    fi
+  done < <(compgen -v "$prefix" || true)
 }
 
 resolve_gcloud() {
@@ -144,9 +155,32 @@ check_reconcile() {
   esac
 }
 
-# Reject terraform flags that could redirect the working directory or override guarded inputs
+# Refuse auto-loaded variable files that Terraform would load on top of terraform.tfvars
+check_no_autoloaded_tfvars() {
+  local extra
+  if [[ -e "$SCRIPT_DIR/terraform.tfvars.json" ]]; then
+    die "refusing auto-loaded '$SCRIPT_DIR/terraform.tfvars.json'; keep all variables in terraform.tfvars"
+  fi
+  shopt -s nullglob
+  for extra in "$SCRIPT_DIR"/*.auto.tfvars "$SCRIPT_DIR"/*.auto.tfvars.json; do
+    shopt -u nullglob
+    die "refusing auto-loaded '$extra'; keep all variables in terraform.tfvars"
+  done
+  shopt -u nullglob
+}
+
+# Reject terraform flags and saved plans that could bypass the guarded project/account/billing
 check_terraform_args() {
-  local expect_var=0 arg var_name
+  local subcmd=$1
+  shift
+  local expect_var=0 expect_flag_val=0 end_of_opts=0 arg var_name
+
+  case "$subcmd" in
+    -chdir|-chdir=*)
+      die "refusing -chdir; tf.sh always runs in $SCRIPT_DIR"
+      ;;
+  esac
+
   for arg in "$@"; do
     if (( expect_var == 1 )); then
       expect_var=0
@@ -159,49 +193,75 @@ check_terraform_args() {
       continue
     fi
 
-    case "$arg" in
-      -chdir|-chdir=*)
-        die "refusing -chdir; tf.sh always runs in $SCRIPT_DIR"
-        ;;
-      -var-file|-var-file=*)
-        die "refusing -var-file; pass tf.sh --tfvars PATH so the guard checks the same file"
-        ;;
-      -var)
-        expect_var=1
-        ;;
-      -var=*)
-        var_name=${arg#-var=}
-        var_name=${var_name%%=*}
-        case "$var_name" in
-          project_id|expected_account|expected_billing_account)
-            die "refusing -var override for guarded variable '$var_name'; set it in terraform.tfvars"
-            ;;
-        esac
-        ;;
-    esac
+    if (( expect_flag_val == 1 )); then
+      expect_flag_val=0
+      continue
+    fi
+
+    if (( end_of_opts == 0 )); then
+      case "$arg" in
+        --)
+          if [[ "$subcmd" == "plan" || "$subcmd" == "apply" || "$subcmd" == "destroy" || "$subcmd" == "refresh" || "$subcmd" == "console" ]]; then
+            die "refusing '--' on '$subcmd'; pass options directly so guarded -var flags stay valid"
+          fi
+          end_of_opts=1
+          continue
+          ;;
+        -chdir|-chdir=*)
+          die "refusing -chdir; tf.sh always runs in $SCRIPT_DIR"
+          ;;
+        -var-file|-var-file=*)
+          die "refusing -var-file; pass tf.sh --tfvars PATH so the guard checks the same file"
+          ;;
+        -var)
+          expect_var=1
+          continue
+          ;;
+        -var=*)
+          var_name=${arg#-var=}
+          var_name=${var_name%%=*}
+          case "$var_name" in
+            project_id|expected_account|expected_billing_account)
+              die "refusing -var override for guarded variable '$var_name'; set it in terraform.tfvars"
+              ;;
+          esac
+          continue
+          ;;
+        -out|-out=*)
+          if [[ "$subcmd" == "plan" ]]; then
+            die "refusing -out saved plan files; run './tf.sh plan' to inspect and './tf.sh apply' directly so live account, project, and billing guards always run"
+          fi
+          continue
+          ;;
+        -target|-replace|-state|-state-out|-backup|-lock-timeout|-parallelism|-generate-config-out)
+          expect_flag_val=1
+          continue
+          ;;
+        -*)
+          continue
+          ;;
+      esac
+    fi
+
+    # Any positional argument to apply is a saved plan file, which bypasses live -var and preconditions
+    if [[ "$subcmd" == "apply" ]]; then
+      die "refusing saved plan argument '$arg'; run './tf.sh apply' directly so Terraform evaluates live account, project, and billing guards"
+    fi
   done
+
+  if (( expect_var == 1 )); then
+    die "-var requires an argument"
+  fi
 }
 
-# Scrub ambient Google/Cloud SDK auth and project variables so other accounts can never leak in
-unset GOOGLE_APPLICATION_CREDENTIALS \
-  GOOGLE_CREDENTIALS \
-  GOOGLE_OAUTH_ACCESS_TOKEN \
-  GOOGLE_IMPERSONATE_SERVICE_ACCOUNT \
-  GOOGLE_CLOUD_KEYFILE_JSON \
-  GCLOUD_KEYFILE_JSON \
-  GOOGLE_PROJECT \
-  GOOGLE_CLOUD_PROJECT \
-  GCLOUD_PROJECT \
-  GOOGLE_BILLING_PROJECT \
-  GOOGLE_USER_PROJECT_OVERRIDE \
-  GOOGLE_USE_DEFAULT_CREDENTIAL \
-  CLOUDSDK_ACTIVE_CONFIG_NAME \
-  CLOUDSDK_CORE_ACCOUNT \
-  CLOUDSDK_CORE_PROJECT \
-  CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE \
-  CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT \
-  CLOUDSDK_AUTH_ACCESS_TOKEN_FILE \
-  CLOUDSDK_BILLING_QUOTA_PROJECT
+# Scrub ambient Google/Cloud SDK/Terraform CLI arg variables so other accounts or flags never leak in
+scrub_env_prefix "GOOGLE_"
+scrub_env_prefix "GCLOUD_"
+scrub_env_prefix "CLOUDSDK_AUTH_"
+scrub_env_prefix "CLOUDSDK_CORE_"
+scrub_env_prefix "CLOUDSDK_BILLING_"
+unset CLOUDSDK_ACTIVE_CONFIG_NAME
+scrub_env_prefix "TF_CLI_ARGS"
 
 default_tfvars="$SCRIPT_DIR/terraform.tfvars"
 tfvars_file="${TFVARS_FILE:-$default_tfvars}"
@@ -273,6 +333,7 @@ if (( $# == 0 )); then
   exit 2
 fi
 
+check_no_autoloaded_tfvars
 check_terraform_args "$@"
 
 file_account=""
@@ -324,8 +385,17 @@ fi
 GCLOUD_BIN=$(resolve_gcloud)
 TERRAFORM_BIN=$(resolve_terraform)
 
+# 0. Refuse persistent gcloud config auth overrides that take precedence over --account
+cfg_overrides=$("$GCLOUD_BIN" config list --quiet \
+  --format='value(auth.impersonate_service_account,auth.credential_file_override,auth.access_token_file)' 2>&1) \
+  || die "failed to inspect active gcloud config: $cfg_overrides"
+if [[ -n "${cfg_overrides//[[:space:]]/}" ]]; then
+  die "active gcloud config has persistent auth override set ('$cfg_overrides'); unset auth/impersonate_service_account, auth/credential_file_override, and auth/access_token_file before running"
+fi
+
 # 1. Verify expected_account is logged into gcloud
-accts=$("$GCLOUD_BIN" auth list --format='value(account)' --quiet 2>/dev/null || true)
+accts=$("$GCLOUD_BIN" auth list --format='value(account)' --quiet 2>&1) \
+  || die "failed to list gcloud accounts: $accts"
 grep -Fixq -- "$expected_account" <<<"$accts" \
   || die "$expected_account is not logged into gcloud (run: gcloud auth login $expected_account)"
 
@@ -368,17 +438,29 @@ export GOOGLE_USER_PROJECT_OVERRIDE="true"
 
 cd "$SCRIPT_DIR"
 
-if (( tfvars_is_custom == 1 )); then
-  subcmd=$1
-  shift
-  case "$subcmd" in
-    plan|apply|destroy|refresh|import|console)
-      exec "$TERRAFORM_BIN" "$subcmd" "-var-file=$tfvars_file" "$@"
-      ;;
-    *)
-      exec "$TERRAFORM_BIN" "$subcmd" "$@"
-      ;;
-  esac
-else
-  exec "$TERRAFORM_BIN" "$@"
-fi
+subcmd=$1
+shift
+
+# Pass the checked guard values explicitly to every Terraform command that evaluates variables
+case "$subcmd" in
+  plan|apply|destroy|refresh|import|console)
+    tf_extra=()
+    if (( tfvars_is_custom == 1 )); then
+      tf_extra+=("-var-file=$tfvars_file")
+    fi
+    tf_extra+=(
+      "-var=project_id=${project_id}"
+      "-var=expected_account=${expected_account}"
+      "-var=expected_billing_account=${expected_billing}"
+    )
+    if [[ "$subcmd" == "import" ]]; then
+      # import requires flags before positional ADDR ID arguments
+      exec "$TERRAFORM_BIN" "$subcmd" "${tf_extra[@]}" "$@"
+    else
+      exec "$TERRAFORM_BIN" "$subcmd" "$@" "${tf_extra[@]}"
+    fi
+    ;;
+  *)
+    exec "$TERRAFORM_BIN" "$subcmd" "$@"
+    ;;
+esac

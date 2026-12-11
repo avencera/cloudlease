@@ -201,7 +201,10 @@ resource "google_project_iam_custom_role" "worker" {
 
 # GCP IAM Conditions cannot filter Compute Engine instance operations by user-defined labels, so
 # the custom role is project-scoped while the Worker enforces exact <tag_prefix>-managed=true label
-# checks before deleting any VM and launches only into this dedicated VPC
+# checks before deleting any VM and launches only into this dedicated VPC. Because
+# compute.instances.setMetadata and compute.instances.delete are project-scoped, a leaked Worker
+# key could modify metadata (including metadata SSH keys on non-OS-Login VMs) or delete co-resident
+# VMs in the same project; use a dedicated GCP project if hard blast-radius isolation is required
 resource "google_project_iam_member" "worker_compute" {
   project = var.project_id
   role    = google_project_iam_custom_role.worker.name

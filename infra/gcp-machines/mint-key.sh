@@ -2,9 +2,9 @@
 # Account-, project-, and billing-guarded helper to mint a JSON key for the cloudlease machines
 # Worker service account outside Terraform state.
 #
-# Runs the same single-account/project/billing guard as tf.sh, creates the key under umask 077,
-# validates project_id and client_email inside the generated JSON, and prints the exact
-# `wrangler secret put` commands for apps/machines.
+# Runs the same single-account/project/billing guard as tf.sh (including refusing persistent
+# gcloud auth overrides), creates the key under umask 077, validates project_id and client_email
+# inside the generated JSON, and prints the exact `wrangler secret put` commands for apps/machines.
 #
 # Usage:
 #   ./mint-key.sh [--tfvars PATH] [--account EMAIL] [--project ID] [--billing ID]
@@ -40,6 +40,15 @@ EOF
 die() {
   echo "guard: $*" >&2
   exit 1
+}
+
+scrub_env_prefix() {
+  local prefix=$1 var
+  while IFS= read -r var; do
+    if [[ -n "$var" ]]; then
+      unset "$var"
+    fi
+  done < <(compgen -v "$prefix" || true)
 }
 
 resolve_gcloud() {
@@ -145,26 +154,13 @@ check_reconcile() {
   esac
 }
 
-# Scrub ambient Google/Cloud SDK auth and project variables so other accounts can never leak in
-unset GOOGLE_APPLICATION_CREDENTIALS \
-  GOOGLE_CREDENTIALS \
-  GOOGLE_OAUTH_ACCESS_TOKEN \
-  GOOGLE_IMPERSONATE_SERVICE_ACCOUNT \
-  GOOGLE_CLOUD_KEYFILE_JSON \
-  GCLOUD_KEYFILE_JSON \
-  GOOGLE_PROJECT \
-  GOOGLE_CLOUD_PROJECT \
-  GCLOUD_PROJECT \
-  GOOGLE_BILLING_PROJECT \
-  GOOGLE_USER_PROJECT_OVERRIDE \
-  GOOGLE_USE_DEFAULT_CREDENTIAL \
-  CLOUDSDK_ACTIVE_CONFIG_NAME \
-  CLOUDSDK_CORE_ACCOUNT \
-  CLOUDSDK_CORE_PROJECT \
-  CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE \
-  CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT \
-  CLOUDSDK_AUTH_ACCESS_TOKEN_FILE \
-  CLOUDSDK_BILLING_QUOTA_PROJECT
+# Scrub ambient Google/Cloud SDK auth and project variables (including CLOUDSDK_AUTH_ACCESS_TOKEN)
+scrub_env_prefix "GOOGLE_"
+scrub_env_prefix "GCLOUD_"
+scrub_env_prefix "CLOUDSDK_AUTH_"
+scrub_env_prefix "CLOUDSDK_CORE_"
+scrub_env_prefix "CLOUDSDK_BILLING_"
+unset CLOUDSDK_ACTIVE_CONFIG_NAME
 
 default_tfvars="$SCRIPT_DIR/terraform.tfvars"
 tfvars_file="${TFVARS_FILE:-$default_tfvars}"
@@ -288,8 +284,17 @@ worker_sa_email="${sa_id}@${project_id}.iam.gserviceaccount.com"
 
 GCLOUD_BIN=$(resolve_gcloud)
 
+# 0. Refuse persistent gcloud config auth overrides that take precedence over --account
+cfg_overrides=$("$GCLOUD_BIN" config list --quiet \
+  --format='value(auth.impersonate_service_account,auth.credential_file_override,auth.access_token_file)' 2>&1) \
+  || die "failed to inspect active gcloud config: $cfg_overrides"
+if [[ -n "${cfg_overrides//[[:space:]]/}" ]]; then
+  die "active gcloud config has persistent auth override set ('$cfg_overrides'); unset auth/impersonate_service_account, auth/credential_file_override, and auth/access_token_file before running"
+fi
+
 # 1. Verify expected_account is logged into gcloud
-accts=$("$GCLOUD_BIN" auth list --format='value(account)' --quiet 2>/dev/null || true)
+accts=$("$GCLOUD_BIN" auth list --format='value(account)' --quiet 2>&1) \
+  || die "failed to list gcloud accounts: $accts"
 grep -Fixq -- "$expected_account" <<<"$accts" \
   || die "$expected_account is not logged into gcloud (run: gcloud auth login $expected_account)"
 
