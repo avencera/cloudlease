@@ -243,7 +243,7 @@ test_tf_success_and_scrub() {
   : >"$glog"
 
   if ! STUB_LOG="$glog" STUB_TF_LOG="$tflog" \
-    run_with_leaks "$TF_SH" --tfvars "$tfvars" plan -no-color; then
+    run_with_leaks "$TF_SH" --tfvars "$tfvars" plan -no-color -var=allow_iap_ssh=false; then
     fail "tf.sh matching guard should succeed"
     return
   fi
@@ -258,10 +258,10 @@ test_tf_success_and_scrub() {
   assert_contains "$tf_out" "PROJECT:my-gcp-project" "terraform must receive pinned GOOGLE_PROJECT" || return
   assert_contains "$tf_out" "BILLING_PROJECT:my-gcp-project" "terraform must receive pinned GOOGLE_BILLING_PROJECT" || return
   assert_contains "$tf_out" "USER_PROJECT_OVERRIDE:true" "terraform must receive GOOGLE_USER_PROJECT_OVERRIDE=true" || return
-  assert_contains "$tf_out" "ARGS:plan -no-color -var-file=$tfvars -var=project_id=my-gcp-project -var=expected_account=owner@example.com -var=expected_billing_account=billingAccounts/000000-111111-222222" \
-    "terraform must receive final explicit -var overrides" || return
+  assert_contains "$tf_out" "ARGS:plan -var-file=$tfvars -no-color -var=allow_iap_ssh=false -var=project_id=my-gcp-project -var=expected_account=owner@example.com -var=expected_billing_account=billingAccounts/000000-111111-222222" \
+    "custom -var-file must precede user flags and guarded -var flags must come last" || return
   assert_contains "$tf_out" "PWD:$SCRIPT_DIR" "terraform must run in infra/gcp-machines" || return
-  pass "tf.sh succeeds on match, scrubs ambient leaks + TF_CLI_ARGS, and passes explicit -var"
+  pass "tf.sh succeeds on match, scrubs ambient leaks + TF_CLI_ARGS, and preserves -var precedence"
 }
 
 # 2. tf.sh passes --account/--project/--billing flags to Terraform even without a tfvars file

@@ -127,11 +127,10 @@ cannot filter `compute.instances.create`, `compute.instances.setMetadata`, or
 `compute.instances.delete` by user-defined VM labels. Inside a shared project, the Worker's normal
 code path isolates itself via this dedicated VPC, the zero-privilege VM service account, and exact
 `<tag_prefix>-managed=true` label checks (default `clm-managed=true`) before deleting any VM.
-However, a leaked Worker key has project-scoped `compute.instances.setMetadata` (which can add SSH
-keys to co-resident VMs that allow metadata-based SSH, reaching those VMs' attached service
-accounts) and `compute.instances.delete` across all VMs in the project. Enable OS Login (or
-`block-project-ssh-keys`) on co-resident VMs, and move the Worker into a dedicated GCP project if
-hard blast-radius isolation is required.
+However, a leaked Worker key has project-scoped `compute.instances.setMetadata` (which can add
+instance-level SSH keys or startup scripts to co-resident VMs, reaching those VMs' attached
+service accounts) and `compute.instances.delete` across all VMs in the project. Move the Worker
+into a dedicated GCP project if hard blast-radius isolation from co-resident VMs is required.
 
 ## Apply
 

@@ -441,23 +441,24 @@ cd "$SCRIPT_DIR"
 subcmd=$1
 shift
 
-# Pass the checked guard values explicitly to every Terraform command that evaluates variables
+# Pass custom -var-file before user flags (so user -var overrides for non-guarded variables win)
+# and pass the checked guard values explicitly so they can never be overridden
 case "$subcmd" in
   plan|apply|destroy|refresh|import|console)
-    tf_extra=()
+    tf_pre=()
     if (( tfvars_is_custom == 1 )); then
-      tf_extra+=("-var-file=$tfvars_file")
+      tf_pre+=("-var-file=$tfvars_file")
     fi
-    tf_extra+=(
+    tf_guarded=(
       "-var=project_id=${project_id}"
       "-var=expected_account=${expected_account}"
       "-var=expected_billing_account=${expected_billing}"
     )
     if [[ "$subcmd" == "import" ]]; then
       # import requires flags before positional ADDR ID arguments
-      exec "$TERRAFORM_BIN" "$subcmd" "${tf_extra[@]}" "$@"
+      exec "$TERRAFORM_BIN" "$subcmd" "${tf_pre[@]}" "${tf_guarded[@]}" "$@"
     else
-      exec "$TERRAFORM_BIN" "$subcmd" "$@" "${tf_extra[@]}"
+      exec "$TERRAFORM_BIN" "$subcmd" "${tf_pre[@]}" "$@" "${tf_guarded[@]}"
     fi
     ;;
   *)
