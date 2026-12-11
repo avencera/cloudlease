@@ -196,6 +196,10 @@ assert_not_contains() {
   fi
 }
 
+file_mode() {
+  stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"
+}
+
 write_tfvars() {
   local path=$1
   local project=${2-my-gcp-project}
@@ -595,7 +599,7 @@ test_mint_out_and_validation() {
 
   [[ -f "$key_out" ]] || { fail "expected key file at $key_out"; return; }
   local perms
-  perms=$(stat -c '%a' "$key_out")
+  perms=$(file_mode "$key_out")
   assert_eq "$perms" "600" "minted key file must have 0600 permissions" || return
   assert_contains "$out" "custom-worker-sa@my-gcp-project.iam.gserviceaccount.com" "output must name custom worker SA" || return
   assert_contains "$out" "wrangler secret put GCP_SERVICE_ACCOUNT_KEY" "output must include GCP_SERVICE_ACCOUNT_KEY command" || return
@@ -647,7 +651,7 @@ test_mint_default_temp_file() {
   created_key=$(sed -n 's/^Key file (mode 0600): //p' <<<"$out")
   [[ -n "$created_key" && -f "$created_key" ]] || { fail "expected temp key path in output"; return; }
   local perms
-  perms=$(stat -c '%a' "$created_key")
+  perms=$(file_mode "$created_key")
   assert_eq "$perms" "600" "default temp key file must have 0600 permissions" || return
   rm -f -- "$created_key"
   pass "mint-key.sh creates a 0600 temp key file when --out is omitted"

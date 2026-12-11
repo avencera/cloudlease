@@ -3,8 +3,9 @@
 This Terraform configuration creates the dedicated VPC, firewall rules, service accounts, and
 least-privilege IAM role that the machines Worker (`apps/machines`) uses to launch Compute Engine
 VMs (Spot, On-Demand, and Flex-start, CPU and GPU) inside a single GCP project. No GCP
-Organization or Folder is required, and the stack is safe to run inside a shared project alongside
-other workloads.
+Organization or Folder is required, and the stack can run inside a shared project alongside other
+workloads (see [Permissions and shared-project isolation](#permissions-and-shared-project-isolation)
+for the project-scoped IAM blast-radius trade-off).
 
 It does not create a `google_service_account_key` resource: a Terraform-managed key would keep the
 private key in Terraform state. Mint and rotate keys outside Terraform with `./mint-key.sh` and
@@ -62,7 +63,8 @@ configuration. Two independent layers block that here:
    - Read `expected_account`, `project_id`, and optional `expected_billing_account` from
      `terraform.tfvars` without executing it, and refuse auto-loaded `terraform.tfvars.json` /
      `*.auto.tfvars*` files, saved plan files (`plan -out=...` / `apply <plan>`), conflicting CLI
-     flags, `TF_VAR_*` env vars, or `-var` / `-var-file` / `-chdir` bypasses.
+     flags, conflicting `TF_VAR_*` overrides for the guarded inputs, or `-var` / `-var-file` /
+     `-chdir` bypasses.
    - Verify `expected_account` is logged into `gcloud auth list`, verify `project_id` is `ACTIVE`
      via `gcloud --account=... --project=... projects describe`, and (when
      `expected_billing_account` is non-empty) verify `billingEnabled=True` and the exact
@@ -142,8 +144,14 @@ cp terraform.tfvars.example terraform.tfvars
 # Edit project_id, expected_account, and expected_billing_account
 ```
 
-On a brand-new project where `cloudresourcemanager.googleapis.com` has never been enabled, enable
-it once with `gcloud --account=<expected_account> --project=<project_id> services enable cloudresourcemanager.googleapis.com` before running `plan`.
+On a brand-new project where `cloudresourcemanager.googleapis.com` (or
+`cloudbilling.googleapis.com`, needed when `expected_billing_account` is set) has never been
+enabled, enable them once before running `plan`:
+
+```sh
+gcloud --account=<expected_account> --project=<project_id> services enable \
+  cloudresourcemanager.googleapis.com cloudbilling.googleapis.com
+```
 
 2. Initialize, plan, and apply through `./tf.sh` (never raw `terraform` with ambient ADC):
 

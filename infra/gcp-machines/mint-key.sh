@@ -93,6 +93,14 @@ parse_tfvars_string() {
   printf '%s' "$result"
 }
 
+to_lower() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+to_upper() {
+  printf '%s' "$1" | tr '[:lower:]' '[:upper:]'
+}
+
 normalize_billing() {
   local raw=$1
   if [[ -z "$raw" ]]; then
@@ -100,7 +108,7 @@ normalize_billing() {
     return 0
   fi
   local id=${raw#billingAccounts/}
-  printf 'billingAccounts/%s' "${id^^}"
+  printf 'billingAccounts/%s' "$(to_upper "$id")"
 }
 
 validate_account() {
@@ -144,7 +152,7 @@ check_reconcile() {
         || die "$label mismatch: tfvars has '$file_val' but flag/env gave '$resolved_val'"
       ;;
     lower)
-      [[ "${file_val,,}" == "${resolved_val,,}" ]] \
+      [[ "$(to_lower "$file_val")" == "$(to_lower "$resolved_val")" ]] \
         || die "$label mismatch: tfvars has '$file_val' but flag/env gave '$resolved_val'"
       ;;
     billing)
@@ -317,7 +325,7 @@ if [[ -n "$expected_billing" ]]; then
     || die "failed to check billing for project '$project_id' as '$expected_account': $bill_info"
 
   IFS=$'\t' read -r bill_enabled bill_account <<<"$bill_info"
-  if [[ "${bill_enabled,,}" != "true" || "${bill_account,,}" != "${expected_billing_norm,,}" ]]; then
+  if [[ "$(to_lower "$bill_enabled")" != "true" || "$(to_lower "$bill_account")" != "$(to_lower "$expected_billing_norm")" ]]; then
     die "project '$project_id' billing is '$bill_info', expected 'True<TAB>${expected_billing_norm}'"
   fi
 fi
@@ -387,7 +395,8 @@ trap cleanup_tmp EXIT
 if [[ -n "$out_path" ]]; then
   tmp_key=$(mktemp "${out_dir}/.cloudlease-gcp-key.XXXXXX")
 else
-  tmp_key=$(mktemp "${TMPDIR:-/tmp}/cloudlease-gcp-key.XXXXXX.json")
+  # Keep XXXXXX at the end for BSD/macOS mktemp compatibility
+  tmp_key=$(mktemp "${TMPDIR:-/tmp}/cloudlease-gcp-key.XXXXXX")
 fi
 chmod 600 "$tmp_key"
 

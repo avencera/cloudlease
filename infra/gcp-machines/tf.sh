@@ -100,6 +100,14 @@ parse_tfvars_string() {
   printf '%s' "$result"
 }
 
+to_lower() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+to_upper() {
+  printf '%s' "$1" | tr '[:lower:]' '[:upper:]'
+}
+
 normalize_billing() {
   local raw=$1
   if [[ -z "$raw" ]]; then
@@ -107,7 +115,7 @@ normalize_billing() {
     return 0
   fi
   local id=${raw#billingAccounts/}
-  printf 'billingAccounts/%s' "${id^^}"
+  printf 'billingAccounts/%s' "$(to_upper "$id")"
 }
 
 validate_account() {
@@ -145,7 +153,7 @@ check_reconcile() {
         || die "$label mismatch: tfvars has '$file_val' but flag/env gave '$resolved_val'"
       ;;
     lower)
-      [[ "${file_val,,}" == "${resolved_val,,}" ]] \
+      [[ "$(to_lower "$file_val")" == "$(to_lower "$resolved_val")" ]] \
         || die "$label mismatch: tfvars has '$file_val' but flag/env gave '$resolved_val'"
       ;;
     billing)
@@ -370,7 +378,7 @@ validate_project "$project_id"
 validate_billing "$expected_billing"
 
 # Refuse ambient TF_VAR_* overrides that conflict with the guarded identity or project
-if [[ -n "${TF_VAR_expected_account:-}" && "${TF_VAR_expected_account,,}" != "${expected_account,,}" ]]; then
+if [[ -n "${TF_VAR_expected_account:-}" && "$(to_lower "$TF_VAR_expected_account")" != "$(to_lower "$expected_account")" ]]; then
   die "TF_VAR_expected_account='${TF_VAR_expected_account}' does not match guarded expected_account '$expected_account'"
 fi
 if [[ -n "${TF_VAR_project_id:-}" && "${TF_VAR_project_id}" != "$project_id" ]]; then
@@ -417,7 +425,7 @@ if [[ -n "$expected_billing" ]]; then
     || die "failed to check billing for project '$project_id' as '$expected_account': $bill_info"
 
   IFS=$'\t' read -r bill_enabled bill_account <<<"$bill_info"
-  if [[ "${bill_enabled,,}" != "true" || "${bill_account,,}" != "${expected_billing_norm,,}" ]]; then
+  if [[ "$(to_lower "$bill_enabled")" != "true" || "$(to_lower "$bill_account")" != "$(to_lower "$expected_billing_norm")" ]]; then
     die "project '$project_id' billing is '$bill_info', expected 'True<TAB>${expected_billing_norm}'"
   fi
 fi
