@@ -133,7 +133,7 @@ An optional `ARTIFACT_ISSUER` service binding issues result artifact access.
 ## Build and test
 
 ```sh
-worker-build apps/queue --release
+pnpm run build:queue
 pnpm run test:queue   # builds the Worker and runs its miniflare suite
 ```
 
