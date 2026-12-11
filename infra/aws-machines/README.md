@@ -45,9 +45,13 @@ instance, and an AWS FIS interruption of it ran end to end.
 
 ## What the policies allow
 
-- **inventory:** `DescribeInstances` and `DescribeSpotInstanceRequests` in the region. The
-  sweep lists by the `clm-managed` tag key; describes cannot be scoped by tag. Cleanup reads
-  an instance's Spot request before it terminates the instance.
+- **inventory:** `DescribeInstances`, `DescribeSpotInstanceRequests` and
+  `DescribeSpotPriceHistory` in the region. The sweep lists by the `clm-managed` tag key;
+  describes cannot be scoped by tag. Cleanup reads an instance's Spot request before it
+  terminates the instance. The run object reads a machine's pool price at launch and the
+  pool's price history once the machine is gone, to report what it actually cost beside the
+  price cap the spend caps hold it to. Without this action launches, releases and permits
+  work as before, the Worker logs a warning naming it, and the reports show no actual cost.
 - **fleet:** `CreateFleet`, which the Worker launches with
   - from this configuration's launch template, pinned AMIs and subnets, in the region
   - with the exact managed tag keys, `clm-managed=true` and `clm-kind=instance` on the
@@ -206,17 +210,22 @@ machines just fit, but two 192 vCPU machines, or one of each, do not.
 
 An AWS class names requirements, and the Worker expands them to every matching type of the
 committed catalog, so the launch policy allows families rather than types:
-`allowed_instance_type_patterns` defaults to `a*.*`, `c*.*`, `i*.*`, `m*.*`, `r*.*` and
-`z*.*`, and `denied_instance_type_patterns` to `inf*.*` (Inferentia) and `mac*.*`, which a
-`StringNotLike` condition on `ec2:InstanceType` refuses even though an allowed pattern
-matches them. These are the families of the account's Standard Spot quota that a class can
-match; D and H hold only HDD instance store and T only burstable types, which no class
-launches. X types have no Spot quota in the account (0 vCPUs on 2026-12-01), and G, P, F,
+`allowed_instance_type_patterns` defaults to `a*.*`, `c*.*`, `i*.*`, `m*.*`, `r*.*`,
+`z*.*`, `t3.*`, `t3a.*` and `t4g.*`, and `denied_instance_type_patterns` to `inf*.*`
+(Inferentia) and `mac*.*`, which a `StringNotLike` condition on `ec2:InstanceType` refuses
+even though an allowed pattern matches them. These are the families of the account's
+Standard Spot quota that a class can match; D and H hold only HDD instance store, and of the
+burstable T families only t3, t3a and t4g are granted, the ones whose surplus credit rate
+the Worker counts in a class's price (`t*.*` would also cover Trainium). In unlimited mode
+with every vCPU busy, a T3 type costs under $0.10 per vCPU-hour On-Demand with its surplus
+credits ($0.0416 for the instance and at most $0.05 in credits), below the dearest type
+below. X types have no Spot quota in the account (0 vCPUs on 2026-12-01), and G, P, F,
 VT, Inf, Trn and DL none either, so the Worker's `aws_launch` excludes `x*`.
 
 The cost of the Worker's own launches is bounded by the class's max price, which every
-override carries, and the Worker's hourly and per-run spend caps, which count the class's
-price; neither depends on the type list. What the patterns bound is a leaked key used outside
+override carries, plus a burstable type's surplus credits, and the Worker's hourly and
+per-run spend caps, which count the class's price, itself at least both; neither depends on
+the type list. What the patterns bound is a leaked key used outside
 the Worker, which can set no max price and pay up to the On-Demand price. The Standard Spot
 quota of 256 vCPUs caps that either way: at the On-Demand price of the dearest type per vCPU
 in us-east-1 on 2026-12-01, a full quota costs about $37 an hour with these patterns
@@ -228,7 +237,9 @@ if that risk is too high.
 
 `crates/cloudlease-machines/tests/wrangler_config.rs` checks every type of every committed
 class against the patterns in `terraform.tfvars.example`, so keep those equal to the applied
-values.
+values. That check cannot see the live policy: an existing `terraform.tfvars` that sets
+`allowed_instance_type_patterns` overrides the new default, so carry a new pattern into it
+and apply before deploying a Worker whose classes need it, or EC2 rejects those types.
 
 ## AMIs
 

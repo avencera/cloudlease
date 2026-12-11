@@ -4,11 +4,11 @@
   "type": "module",
   "packageManager": "pnpm@11.13.1",
   "scripts": {
-    "build:worker": "worker-build tests/worker --release",
+    "build:worker": "sh scripts/worker-build.sh tests/worker --release",
     "test:worker": "pnpm run build:worker && vitest run --config vitest.worker.config.ts",
-    "build:machines": "worker-build apps/machines --release",
+    "build:machines": "sh scripts/worker-build.sh apps/machines --release",
     "test:machines": "pnpm run build:machines && vitest run --config vitest.machines.config.ts && vitest run --config vitest.machines-bare.config.ts && vitest run --config vitest.machines-nodo.config.ts",
-    "build:queue": "worker-build apps/queue --release",
+    "build:queue": "sh scripts/worker-build.sh apps/queue --release",
     "test:queue": "pnpm run build:queue && vitest run --config vitest.queue.config.ts",
     "typecheck": "tsc --project tests/worker/tsconfig.json --noEmit && tsc --project apps/machines/tsconfig.json --noEmit && tsc --project apps/queue/tsconfig.json --noEmit"
   },

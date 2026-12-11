@@ -16,7 +16,7 @@
 //! the caller finds the instance by label. No offer is rented once the owner's ceiling has
 //! passed, since the pauses between candidates can outlast the lease.
 //!
-//! The adapter lists the account with the unpaginated `GET /api/v0/instances/`, so
+//! The adapter lists the account with paginated `GET /api/v1/instances/`, so
 //! [`CloudProvider::find`] and [`CloudProvider::inventory`] see every instance. An instance
 //! that has exited or stopped still exists, and bills for storage, until it is destroyed.
 

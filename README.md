@@ -16,7 +16,7 @@ existed, such as leftovers from a crashed create.
 | `cloudlease-queue` | The leased-work queue: units, leases, progress, artifacts, capability handshakes, worker profiles, managed pools with optional spend caps, the external adapter contract, and the Vast.ai profile-to-`VastInstanceSpec` conversion. Work protocols v2 and v3 match CloudDeck's byte for byte | any, including `wasm32-unknown-unknown` |
 | `cloudlease-client` | Async HTTP client for workers and operators over the work protocols, including managed bootstrap | native |
 | `cloudlease-worker-runtime` | A reusable worker loop: claim, renew, heartbeat, artifacts, observations and log push. See its [README](crates/cloudlease-worker-runtime/README.md) | native |
-| `cloudlease-cli` | The `cloudlease` binary: the operator commands for queues, workers, units, pools, profiles and provider cleanup, and the operations commands for staging and pulling runs, scratch disks on AWS machines and the guarded machines Worker deploy. See its [README](crates/cloudlease-cli/README.md) | native Linux and macOS |
+| `cloudlease-cli` | The `cloudlease` binary: `status` and the `machines` views of the machines Worker (classes, runs, spend), the operator commands for queues, workers, units, managed pools, worker profiles and provider cleanup, and the operations commands for staging and pulling runs, scratch disks on AWS machines and the guarded machines Worker deploy. See its [README](crates/cloudlease-cli/README.md) | native Linux and macOS |
 | `cloudlease-smoke` | `cloudlease-smoke`, which drives a live queue deployment over real HTTP | native |
 | `cloudlease-sim` | Deterministic simulation of the machines run objects, the sweep and the capacity gate over the real provider adapters and faulty fake provider APIs; tests only | any |
 
@@ -24,7 +24,8 @@ existed, such as leftovers from a crashed create.
 template and IAM user), `aws-operator` (permissions boundaries and the operator's IAM grants)
 and `aws-staging` (a private S3 bucket and a signed CloudFront distribution that machines stage
 outputs through). The `cloudlease` CLI drives the operational side of it: minting a run's
-credentials, staging, pulling and mounting scratch.
+credentials, staging and pulling (through [blob-beam](https://crates.io/crates/blob-beam),
+resumable both ways) and mounting scratch.
 
 The app declares its own Durable Object classes and wraps the handlers in
 `cloudlease-worker`, so it keeps its own class names, bindings and settings.
@@ -151,11 +152,13 @@ The queue crates came from CloudDeck, and existing workers and callers keep work
 - Workers still read `CLOUDECK_API_BASE_URL`, `CLOUDECK_WORK_QUEUE_ID`,
   `CLOUDECK_WORKER_ID` and `CLOUDECK_WORK_CREDENTIAL`, or `CLOUDECK_BOOTSTRAP_URL` and
   `CLOUDECK_BOOTSTRAP_TOKEN` when managed.
-- The `cloudlease` CLI reads `CLOUDLEASE_CONFIG`, `CLOUDLEASE_PROFILE`,
-  `CLOUDLEASE_API_BASE_URL`, `CLOUDLEASE_ADMIN_TOKEN`, `CLOUDLEASE_OPERATOR_TOKEN` and
-  `CLOUDLEASE_CLEANUP_CONFIG`, and falls back to the `CLOUDECK_*` name of each when the
-  new one is unset. Its config file lives in the `cloudlease` config directory, and the
-  `cloudeck` one is read while only that exists.
+- The `cloudlease` CLI still reads `CLOUDECK_CONFIG`, `CLOUDECK_API_BASE_URL`,
+  `CLOUDECK_OPERATOR_TOKEN`, `CLOUDECK_ADMIN_TOKEN` and `CLOUDECK_CLEANUP_CONFIG` when the
+  `CLOUDLEASE_*` name is unset, and the `cloudeck` config file when no `cloudlease` one
+  exists. The config file itself moved to `[queue]`, `[machines]` and
+  `[contexts.<name>.*]` tables, and CloudDeck's `default_profile` / `[profiles.<name>]`
+  layout and `CLOUDECK_PROFILE` are no longer read (see the CLI's
+  [README](crates/cloudlease-cli/README.md#configuration)).
 - Managed workers run a command only. The Modal private-IPv6 service workers are gone, so
   the `egress_private_ipv6` network policy no longer parses, and a pool request or
   inspection whose `service` or `service_endpoint` is anything but `null` or omitted is
@@ -212,8 +215,10 @@ the cloudlease sweep deletes only Vast.ai instances labelled with its own
 
 ## Development
 
-Requirements: stable Rust with the `wasm32-unknown-unknown` target, `worker-build` 0.8.5
-(`cargo install worker-build --version 0.8.5 --locked`), Node 22 and pnpm.
+Requirements: stable Rust with the `wasm32-unknown-unknown` target, Node 22 and pnpm. The
+`build:*` scripts run `scripts/worker-build.sh`, which installs the `worker-build` release matching
+the workspace's `worker` pin under `target/` on first use, so a global `worker-build` from another
+release doesn't matter.
 
 The Modal adapter also needs [uv](https://docs.astral.sh/uv/).
 

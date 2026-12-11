@@ -1,4 +1,6 @@
-//! The two manifests a sealed run carries, parsed as untrusted input
+//! The two manifests a sealed run carries, parsed as untrusted input, more strictly than
+//! blob-beam's own parsers: a `\r` stays part of a name (and so is refused), lists are capped
+//! at [`MAX_ENTRIES`] lines, and the names pull reserves are refused
 //!
 //! A final line without a newline counts like any other line; the seal always writes one, so
 //! only a hand-made manifest lacks it
@@ -8,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 use crate::types::{
-    ASSEMBLE_NAME, Blake3Hex, ManifestName, ManifestNameError, PartCount, TreeConflict,
+    ASSEMBLE_NAME, Blake3Hex, ManifestName, ManifestNameError, PartCount, SUMS_NAME, TreeConflict,
 };
 
 /// The most lines `BLAKE3SUMS` or `ASSEMBLE` may hold, so an unpinned manifest cannot make
@@ -18,8 +20,6 @@ pub const MAX_ENTRIES: usize = 500_000;
 /// One `BLAKE3SUMS` line
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
-    /// The line number, from 1, which keys the object's partial download
-    pub line: usize,
     /// The object's BLAKE3 hash
     pub hash: Blake3Hex,
     /// The object's name
@@ -104,11 +104,7 @@ impl Manifest {
             manifest
                 .by_name
                 .insert(name.as_str().to_owned(), manifest.entries.len());
-            manifest.entries.push(Entry {
-                line: index + 1,
-                hash,
-                name,
-            });
+            manifest.entries.push(Entry { hash, name });
         }
         Ok(manifest)
     }
@@ -157,18 +153,19 @@ impl Manifest {
     }
 
     /// Refuses names that cannot all land, before anything does: a name or joined file that
-    /// is also a directory of another, or two equal but for case, which a case-insensitive
-    /// file system would land in one place
+    /// is also a directory of another, two equal but for case (files or directories), which a
+    /// case-insensitive file system would land in one place, or one that is another's
+    /// download working file
     ///
-    /// `ASSEMBLE` lands in `.pull`, so it collides with nothing in the tree
+    /// `BLAKE3SUMS` and `ASSEMBLE` land in the output beside the files, so they count too
     pub fn check_tree(&self, joined: &[Joined]) -> Result<(), ManifestError> {
         let names = self
             .entries
             .iter()
-            .filter(|entry| !entry.name.is_assemble())
             .map(|entry| entry.name.as_str())
-            .chain(joined.iter().map(|joined| joined.base.as_str()));
-        Ok(crate::types::check_tree(names)?)
+            .chain(joined.iter().map(|joined| joined.base.as_str()))
+            .chain([SUMS_NAME]);
+        Ok(crate::types::check_landing(names)?)
     }
 }
 
@@ -197,12 +194,12 @@ mod tests {
     fn sums_lines_parse_with_or_without_a_final_newline() {
         let text = format!("{}  a.bin\n{}  sub/b.bin", hex('a'), hex('b'));
         let manifest = Manifest::parse(text.as_bytes()).unwrap();
-        let names: Vec<(usize, &str)> = manifest
+        let names: Vec<&str> = manifest
             .entries()
             .iter()
-            .map(|entry| (entry.line, entry.name.as_str()))
+            .map(|entry| entry.name.as_str())
             .collect();
-        assert_eq!(names, [(1, "a.bin"), (2, "sub/b.bin")]);
+        assert_eq!(names, ["a.bin", "sub/b.bin"]);
         assert_eq!(
             manifest.get("sub/b.bin").unwrap().hash.to_string(),
             hex('b')
@@ -326,10 +323,33 @@ mod tests {
                 .to_string(),
             "Dir is both a file and a directory"
         );
-        // ASSEMBLE lands in .pull, beside nothing in the tree
+        // ASSEMBLE lands in the output beside the files, as does BLAKE3SUMS
         assert_eq!(
-            check(format!("{}  ASSEMBLE\n{}  assemble\n", hex('a'), hex('b'))),
-            Ok(())
+            check(format!("{}  ASSEMBLE\n{}  assemble\n", hex('a'), hex('b')))
+                .unwrap_err()
+                .to_string(),
+            "ASSEMBLE and assemble differ only in case"
+        );
+        assert_eq!(
+            check(format!("{}  blake3sums\n", hex('a')))
+                .unwrap_err()
+                .to_string(),
+            "blake3sums and BLAKE3SUMS differ only in case"
+        );
+        // two spellings of one directory
+        assert_eq!(
+            check(format!("{}  Data/a\n{}  data/b\n", hex('a'), hex('b')))
+                .unwrap_err()
+                .to_string(),
+            "Data and data differ only in case"
+        );
+        // a name that is another's download working file never parses, with or without it
+        let working = format!("{}  a\n{}  a.blob-beam.part\n", hex('a'), hex('b'));
+        assert!(
+            Manifest::parse(working.as_bytes())
+                .unwrap_err()
+                .to_string()
+                .contains("bad BLAKE3SUMS name: a.blob-beam.part")
         );
         // a joined file and another file's parts are checked together
         let sums = format!(

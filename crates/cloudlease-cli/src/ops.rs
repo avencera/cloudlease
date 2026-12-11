@@ -7,8 +7,11 @@
 //! stdout ends the command quietly
 
 use std::ffi::OsString;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
+use blob_beam::WriteMode;
+use blob_beam::types::ByteSize;
 use clap::{Args, Subcommand};
 use thiserror::Error;
 
@@ -16,27 +19,29 @@ use crate::ExitClass;
 use crate::deploy::{self, DeployDir, DeployError};
 use crate::env::Env;
 use crate::output::{self, StdoutError};
-use crate::pull::{self, PullCommand, PullError};
+use crate::pull::{self, PullCommand, PullError, PullFlags};
 use crate::scratch::{self, MountPoint, ScratchError};
 use crate::stage::mint::MintError;
-use crate::stage::{self, StageCommand, StageError, StageOutcome};
+use crate::stage::{self, PutFlags, StageCommand, StageError, StageOutcome};
 
 /// The operations subcommands of `cloudlease`
 #[derive(Clone, Debug, Subcommand)]
 pub enum OpsCommand {
     /// Stage a run's outputs in the staging bucket from an AWS machine.
     /// Environment: the lines `stage mint` writes (STAGE_BUCKET, STAGE_REGION, STAGE_PREFIX,
-    /// STAGE_RUN and the run's AWS_* credentials); STAGE_CONCURRENCY (32) multipart uploads in
-    /// flight per object
+    /// STAGE_RUN and the run's AWS_* credentials); STAGE_CONCURRENCY (32) requests in flight,
+    /// STAGE_CHUNK_BYTES (134217728) multipart part size, STAGE_UPLOAD_MEMORY (4294967296) part
+    /// buffers, STAGE_STATE_DIR upload journals
     Stage {
         /// The staging operation
         #[command(subcommand)]
         action: StageAction,
     },
     /// Pull a sealed run through CloudFront, checking every file's BLAKE3 hash.
-    /// Environment: STAGE_DOMAIN, STAGE_KEY_PAIR_ID and STAGE_PRIVATE_KEY; optional
-    /// STAGE_SUMS_BLAKE3, STAGE_PREFIX (staging/), STAGE_URL_HOURS (6), STAGE_JOBS (8),
-    /// STAGE_RANGE_JOBS (4) and STAGE_RANGE_BYTES (67108864)
+    /// Environment: STAGE_DOMAIN, and STAGE_KEY_PAIR_ID and STAGE_PRIVATE_KEY unless
+    /// STAGE_SIGNED_QUERY is set; optional STAGE_SUMS_BLAKE3, STAGE_PREFIX (staging/),
+    /// STAGE_URL_HOURS (6), STAGE_JOBS (8), STAGE_RANGE_JOBS (4), STAGE_RANGE_BYTES (67108864)
+    /// and STAGE_CONNECTIONS (jobs × range jobs)
     Pull(PullArgs),
     /// Mount build scratch on an AWS machine: instance store striped and formatted ext4, or a
     /// directory on the root volume when there is none
@@ -98,13 +103,9 @@ pub enum DeployAction {
 /// `cloudlease stage` operations
 #[derive(Clone, Debug, Subcommand)]
 pub enum StageAction {
-    /// Upload one finished output, skipped when it is already staged unchanged
-    Put {
-        /// The file; a symlink uploads its target's bytes
-        file: PathBuf,
-        /// The name to stage it as (default: the file's name)
-        name: Option<String>,
-    },
+    /// Upload one finished output, or every file of a directory, each skipped when it is
+    /// already staged unchanged
+    Put(PutArgs),
     /// Exit 0 when a name is staged in full, 1 when it is not
     Has {
         /// The staged name
@@ -129,6 +130,61 @@ pub enum StageAction {
     },
 }
 
+/// `stage put <path> [<name>]`
+#[derive(Clone, Debug, Args)]
+pub struct PutArgs {
+    /// The file (a symlink uploads its target's bytes), or a directory whose every file is
+    /// staged as `<name>/<relative path>`
+    pub path: PathBuf,
+    /// The name to stage it as (default: the file's name; for a directory, no prefix)
+    pub name: Option<String>,
+    /// Upload even objects already staged unchanged
+    #[arg(long)]
+    pub force: bool,
+    /// Requests in flight at once [env: STAGE_CONCURRENCY] [default: 32]
+    #[arg(long, value_name = "N")]
+    pub concurrency: Option<NonZeroUsize>,
+    /// Multipart part size, 5MiB to 5GiB [env: STAGE_CHUNK_BYTES] [default: 128MiB]
+    #[arg(long, value_name = "BYTES")]
+    pub part_size: Option<ByteSize>,
+    /// Memory for part buffers [env: STAGE_UPLOAD_MEMORY] [default: 4GiB]
+    #[arg(long, value_name = "BYTES")]
+    pub upload_memory: Option<ByteSize>,
+    /// Multipart uploads open at once [default: 16]
+    #[arg(long, value_name = "N")]
+    pub max_open_uploads: Option<NonZeroUsize>,
+    /// Single-request uploads at once beside them [default: 64]
+    #[arg(long, value_name = "N")]
+    pub small_streams: Option<NonZeroUsize>,
+    /// Bytes hashed ahead of the upload queue [default: 4GiB]
+    #[arg(long, value_name = "BYTES")]
+    pub hash_ahead: Option<ByteSize>,
+    /// Where multipart upload journals live, so a rerun resumes an interrupted upload
+    /// [env: STAGE_STATE_DIR] [default: $XDG_STATE_HOME or ~/.local/state, then
+    /// cloudlease/stage-uploads]
+    #[arg(long, value_name = "DIR")]
+    pub state_dir: Option<PathBuf>,
+}
+
+impl PutArgs {
+    fn into_command(self) -> StageCommand {
+        StageCommand::Put {
+            path: self.path,
+            name: self.name,
+            flags: PutFlags {
+                force: self.force,
+                concurrency: self.concurrency,
+                part_size: self.part_size.map(|size| size.0),
+                upload_memory: self.upload_memory.map(|size| size.0),
+                max_open_uploads: self.max_open_uploads,
+                small_streams: self.small_streams,
+                hash_ahead: self.hash_ahead.map(|size| size.0),
+                state_dir: self.state_dir,
+            },
+        }
+    }
+}
+
 /// `pull <run> <out-dir>`, or `pull sign <run>`; a run named `sign`, or starting with `-`,
 /// goes after `--`
 #[derive(Clone, Debug, Args)]
@@ -143,6 +199,51 @@ pub struct PullArgs {
     /// The directory to pull it into; safe to rerun after a failure
     #[arg(required = true)]
     pub out: Option<OsString>,
+    /// Skip hashing each file, so a file already in place is kept when its size matches (a
+    /// joined file whenever it exists); BLAKE3SUMS is still checked against
+    /// STAGE_SUMS_BLAKE3, and ASSEMBLE against BLAKE3SUMS
+    #[arg(long)]
+    pub no_verify: bool,
+    /// Keep the .part-NNNN files of each file this pull joins (a joined file already in
+    /// place that checks out is not joined again, so its parts need --force)
+    #[arg(long)]
+    pub keep_parts: bool,
+    /// Download every file again, even those already in place
+    #[arg(long)]
+    pub force: bool,
+    /// Small files (4 MiB or less) downloaded at once beside the large ones [default: 64]
+    #[arg(long, value_name = "N")]
+    pub small_streams: Option<NonZeroUsize>,
+    /// Requests in flight at once [env: STAGE_CONNECTIONS] [default: jobs × range jobs]
+    #[arg(long, value_name = "N")]
+    pub connections: Option<NonZeroUsize>,
+    /// A file holding a signed query (as `pull sign` prints it) to use instead of a private
+    /// key [env: STAGE_SIGNED_QUERY holds the query itself]
+    #[arg(long, value_name = "FILE")]
+    pub signed_query_file: Option<PathBuf>,
+    /// How downloads write: `direct` (around the page cache where the file system allows)
+    /// or `buffered` (through it) [default: direct]
+    #[arg(long, value_name = "MODE", value_parser = write_mode)]
+    pub write_mode: Option<WriteMode>,
+}
+
+impl PullArgs {
+    fn flags(&self) -> PullFlags {
+        PullFlags {
+            no_verify: self.no_verify,
+            keep_parts: self.keep_parts,
+            force: self.force,
+            small_streams: self.small_streams,
+            connections: self.connections,
+            signed_query_file: self.signed_query_file.clone(),
+            write_mode: self.write_mode,
+        }
+    }
+}
+
+fn write_mode(raw: &str) -> Result<WriteMode, String> {
+    raw.parse()
+        .map_err(|error: eyre::Report| format!("{error:#}"))
 }
 
 /// `cloudlease pull` operations other than a pull itself
@@ -230,7 +331,7 @@ fn dispatch(command: OpsCommand, env: &Env) -> Result<ExitClass, OpsError> {
     match command {
         OpsCommand::Stage { action } => {
             let command = match action {
-                StageAction::Put { file, name } => StageCommand::Put { file, name },
+                StageAction::Put(args) => args.into_command(),
                 StageAction::Has { name } => StageCommand::Has { name },
                 StageAction::Seal => StageCommand::Seal,
                 StageAction::Watch { flag } => StageCommand::Watch { flag: Some(flag) },
@@ -247,9 +348,10 @@ fn dispatch(command: OpsCommand, env: &Env) -> Result<ExitClass, OpsError> {
             });
         }
         OpsCommand::Pull(args) => {
+            let flags = args.flags();
             let command = match (args.action, args.run, args.out) {
                 (Some(PullAction::Sign { run }), _, _) => PullCommand::Sign { run },
-                (None, Some(run), Some(out)) => PullCommand::Pull { run, out },
+                (None, Some(run), Some(out)) => PullCommand::Pull { run, out, flags },
                 // clap requires both when there is no subcommand
                 (None, _, _) => return Ok(ExitClass::Failure),
             };

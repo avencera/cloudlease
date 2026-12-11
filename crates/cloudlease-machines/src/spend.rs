@@ -17,6 +17,7 @@ use crate::{
     money::{Dollars, MicroUsd},
     provider::ProviderName,
     run::{MachineEntry, RunEnd, RunRecord, run_state},
+    spot::run_cost_within,
     time::Timestamp,
     wire::RunState,
 };
@@ -41,6 +42,16 @@ impl SpendWindow {
         }
 
         Ok(Self { since, until })
+    }
+
+    /// Creates the window that ends at `until` and starts at `since`, or at `until` when
+    /// `since` is after it
+    #[must_use]
+    pub fn clamped(since: UnixMillis, until: UnixMillis) -> Self {
+        Self {
+            since: since.min(until),
+            until,
+        }
     }
 
     /// Returns the start
@@ -152,6 +163,14 @@ pub struct RunSpend {
     pub accrued_usd: Dollars,
     /// What its machines that may still exist cost per hour at the window's end
     pub per_hour_usd: Dollars,
+    /// What an AWS Spot run's machines actually cost within the window; absent for other
+    /// providers and when any machine's cost is unknown, so it is never a partial sum
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_accrued_usd: Option<Dollars>,
+    /// What an AWS Spot run's machines that may still exist actually cost per hour at the
+    /// window's end, Spot price and overhead; absent with `actual_accrued_usd`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_per_hour_usd: Option<Dollars>,
 }
 
 /// Reports a run's spend within `window`, as of the window's end
@@ -176,12 +195,14 @@ pub fn run_spend_within(
             window.until,
         ))
     });
+    // a machine admitted after the window ends costs nothing per hour as of its end
     let per_hour = lives
         .iter()
-        .filter(|life| life.gone_at.is_none())
+        .filter(|life| life.gone_at.is_none() && life.from <= window.until)
         .fold(MicroUsd::ZERO, |total, _| {
             total.saturating_add(run.price_per_hour)
         });
+    let actual = run_cost_within(run, machines, window.since, window.until);
 
     RunSpend {
         run_id: run.run_id.clone(),
@@ -194,6 +215,8 @@ pub fn run_spend_within(
         ended_at: run_ended_at(run, machines, window.until).map(Timestamp),
         accrued_usd: Dollars(accrued),
         per_hour_usd: Dollars(per_hour),
+        actual_accrued_usd: actual.map(|(accrued, _)| Dollars(accrued)),
+        actual_per_hour_usd: actual.map(|(_, per_hour)| Dollars(per_hour)),
     }
 }
 
@@ -249,6 +272,14 @@ pub struct ProviderSpend {
     pub accrued_usd: Dollars,
     /// What the answered runs' machines that may still exist cost per hour now
     pub per_hour_usd: Dollars,
+    /// What the answered AWS Spot runs' machines actually cost within the window; absent
+    /// for other providers and when any answered run's actual cost is unknown
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_accrued_usd: Option<Dollars>,
+    /// What the answered AWS Spot runs' machines that may still exist actually cost per
+    /// hour now; absent with `actual_accrued_usd`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_per_hour_usd: Option<Dollars>,
     /// How many runs answered
     pub runs: usize,
     /// How many runs gave no answer
@@ -274,13 +305,61 @@ pub struct SpendReport {
     pub unanswered: Vec<UnansweredRun>,
 }
 
-/// What asking one run object gave
+impl AsRef<Self> for RunSpend {
+    fn as_ref(&self) -> &Self {
+        self
+    }
+}
+
+impl UnansweredRun {
+    /// Lists an indexed run whose object gave no answer, with why
+    #[must_use]
+    pub fn of(entry: IndexEntry, error: String) -> Self {
+        let run = entry.run;
+        Self {
+            run_id: run.run_id,
+            app: run.app,
+            name: run.name,
+            class: run.class,
+            provider: run.provider,
+            created_at: Timestamp(run.created_at),
+            error,
+        }
+    }
+}
+
+/// What asking one run object gave: its spend for the spend report, or its summary for the
+/// runs report
 #[derive(Clone, Debug)]
-pub enum RunAnswer {
-    /// It reported its spend
-    Answered(RunSpend),
+pub enum RunAnswer<T = RunSpend> {
+    /// It answered
+    Answered(T),
     /// It failed, timed out, or had no run
     Unanswered(String),
+}
+
+/// Returns each run the answers found released that the index does not yet mark released,
+/// with when it was released, so later listings can skip it
+#[must_use]
+pub fn newly_released<T: AsRef<RunSpend>>(
+    answers: &[(IndexEntry, RunAnswer<T>)],
+) -> Vec<(RunId, UnixMillis)> {
+    answers
+        .iter()
+        .filter(|(entry, _)| entry.ended_at.is_none())
+        .filter_map(|(entry, answer)| match answer {
+            RunAnswer::Answered(answered) => answered
+                .as_ref()
+                .ended_at
+                .map(|at| (entry.run.run_id.clone(), at.0)),
+            RunAnswer::Unanswered(_) => None,
+        })
+        .collect()
+}
+
+/// Adds two amounts that are each known, or gives `None` if either is not
+fn add_known(total: Option<Dollars>, more: Option<Dollars>) -> Option<Dollars> {
+    Some(Dollars(total?.0.saturating_add(more?.0)))
 }
 
 impl SpendReport {
@@ -297,6 +376,10 @@ impl SpendReport {
                     provider: entry.run.provider,
                     accrued_usd: Dollars(MicroUsd::ZERO),
                     per_hour_usd: Dollars(MicroUsd::ZERO),
+                    actual_accrued_usd: (entry.run.provider == ProviderName::Aws)
+                        .then_some(Dollars(MicroUsd::ZERO)),
+                    actual_per_hour_usd: (entry.run.provider == ProviderName::Aws)
+                        .then_some(Dollars(MicroUsd::ZERO)),
                     runs: 0,
                     unanswered: 0,
                     complete: true,
@@ -307,22 +390,17 @@ impl SpendReport {
                         Dollars(total.accrued_usd.0.saturating_add(spend.accrued_usd.0));
                     total.per_hour_usd =
                         Dollars(total.per_hour_usd.0.saturating_add(spend.per_hour_usd.0));
+                    total.actual_accrued_usd =
+                        add_known(total.actual_accrued_usd, spend.actual_accrued_usd);
+                    total.actual_per_hour_usd =
+                        add_known(total.actual_per_hour_usd, spend.actual_per_hour_usd);
                     total.runs += 1;
                     runs.push(spend);
                 }
                 RunAnswer::Unanswered(error) => {
                     total.unanswered += 1;
                     total.complete = false;
-                    let run = entry.run;
-                    unanswered.push(UnansweredRun {
-                        run_id: run.run_id,
-                        app: run.app,
-                        name: run.name,
-                        class: run.class,
-                        provider: run.provider,
-                        created_at: Timestamp(run.created_at),
-                        error,
-                    });
+                    unanswered.push(UnansweredRun::of(entry, error));
                 }
             }
         }
@@ -382,6 +460,15 @@ mod tests {
     }
 
     fn answered(entry: &IndexEntry, accrued: u64, per_hour: u64) -> RunAnswer {
+        answered_actual(entry, accrued, per_hour, None)
+    }
+
+    fn answered_actual(
+        entry: &IndexEntry,
+        accrued: u64,
+        per_hour: u64,
+        actual: Option<(u64, u64)>,
+    ) -> RunAnswer {
         RunAnswer::Answered(RunSpend {
             run_id: entry.run.run_id.clone(),
             app: entry.run.app.clone(),
@@ -393,6 +480,8 @@ mod tests {
             ended_at: None,
             accrued_usd: Dollars(MicroUsd::new(accrued)),
             per_hour_usd: Dollars(MicroUsd::new(per_hour)),
+            actual_accrued_usd: actual.map(|(accrued, _)| Dollars(MicroUsd::new(accrued))),
+            actual_per_hour_usd: actual.map(|(_, per_hour)| Dollars(MicroUsd::new(per_hour))),
         })
     }
 
@@ -414,8 +503,14 @@ mod tests {
         let silent = entry(3, ProviderName::Aws, None);
         let droplet = entry(4, ProviderName::DigitalOcean, Some(40_000));
         let answers = vec![
-            (second.clone(), answered(&second, 250_000, 0)),
-            (first.clone(), answered(&first, 1_000_000, 3_210_000)),
+            (
+                second.clone(),
+                answered_actual(&second, 250_000, 0, Some((90_000, 0))),
+            ),
+            (
+                first.clone(),
+                answered_actual(&first, 1_000_000, 3_210_000, Some((400_000, 1_100_000))),
+            ),
             (silent.clone(), RunAnswer::Unanswered("timed out".into())),
             (droplet.clone(), answered(&droplet, 10_000, 0)),
         ];
@@ -438,6 +533,8 @@ mod tests {
                     "provider": "aws",
                     "accrued_usd": "1.250000",
                     "per_hour_usd": "3.210000",
+                    "actual_accrued_usd": "0.490000",
+                    "actual_per_hour_usd": "1.100000",
                     "runs": 2,
                     "unanswered": 1,
                     "complete": false,
@@ -451,5 +548,29 @@ mod tests {
         );
         assert_eq!(report.unanswered[0].run_id, silent.run.run_id);
         assert_eq!(report.unanswered[0].error, "timed out");
+    }
+
+    #[test]
+    fn a_provider_reports_no_actual_cost_when_any_answered_run_lacks_one() {
+        let window = SpendWindow::new(at(0), at(50_000)).unwrap();
+        let priced = entry(1, ProviderName::Aws, None);
+        let unpriced = entry(2, ProviderName::Aws, None);
+        let answers = vec![
+            (
+                priced.clone(),
+                answered_actual(&priced, 1_000_000, 0, Some((400_000, 0))),
+            ),
+            (unpriced.clone(), answered(&unpriced, 250_000, 0)),
+        ];
+
+        let report = SpendReport::build(window, answers);
+        let aws = &report.providers[0];
+        assert_eq!(aws.accrued_usd, Dollars(MicroUsd::new(1_250_000)));
+        assert_eq!(aws.actual_accrued_usd, None);
+        assert_eq!(aws.actual_per_hour_usd, None);
+        let json = serde_json::to_value(&report).unwrap();
+        assert!(json["providers"][0].get("actual_accrued_usd").is_none());
+        assert_eq!(json["runs"][0]["actual_accrued_usd"], "0.400000");
+        assert!(json["runs"][1].get("actual_accrued_usd").is_none());
     }
 }

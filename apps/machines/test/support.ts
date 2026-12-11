@@ -33,6 +33,16 @@ export interface ReleaseView {
   out_of_stock: boolean;
 }
 
+// what an AWS Spot machine costs, from EC2's price history of the pool it launched in
+export interface AwsSpotView {
+  instance_type: string;
+  availability_zone: string;
+  spot_price_per_hour_usd?: string;
+  overhead_per_hour_usd: string;
+  actual_cost_usd?: string;
+  finalized: boolean;
+}
+
 export interface LeaseView {
   lease_id: string;
   run_id: string;
@@ -44,6 +54,7 @@ export interface LeaseView {
   heartbeat_deadline_at: string;
   release: ReleaseView | null;
   gone_at: string | null;
+  spot?: AwsSpotView;
 }
 
 export interface RunView {
@@ -55,6 +66,9 @@ export interface RunView {
   state: "open" | "releasing" | "released";
   created_at: string;
   machines: LeaseView[];
+  accrued_usd: string;
+  actual_cost_usd?: string;
+  actual_cost_final?: boolean;
 }
 
 export interface ErrorBody {
@@ -242,3 +256,37 @@ export async function scheduled(): Promise<void> {
   await waitOnExecutionContext(context);
 }
 
+
+// the micro-dollars of a wire amount, exactly
+export function micros(amount: string): number {
+  const [whole, fraction = ""] = amount.split(".");
+  return Number(whole) * 1_000_000 + Number(fraction.padEnd(6, "0"));
+}
+
+// a wire amount of micro-dollars
+export function dollars(amount: number): string {
+  return `${Math.floor(amount / 1_000_000)}.${String(amount % 1_000_000).padStart(6, "0")}`;
+}
+
+// what EC2 bills a Linux Spot instance from `from` to `to`, in micro-dollars: every started
+// second of compute with a one minute minimum, each instance hour at the price `priceAt` gives
+// for its start and the sum rounded up once, plus the root volume and public IPv4 address by
+// the started second; compute is free when EC2 interrupts the instance in its first hour
+export function spotBill(
+  from: number,
+  to: number,
+  priceAt: (at: number) => number,
+  overheadPerHour: number,
+  interruptedEarly = false,
+): number {
+  const billedSecs = Math.max(60, Math.ceil((to - from) / 1000));
+  let microSecs = 0n;
+  for (let hourStart = 0; hourStart < billedSecs; hourStart += 3600) {
+    const secs = Math.min(3600, billedSecs - hourStart);
+    microSecs += BigInt(priceAt(from + hourStart * 1000)) * BigInt(secs);
+  }
+  const compute = interruptedEarly ? 0n : (microSecs + 3599n) / 3600n;
+  const overheadMillis = Math.max((Math.floor((to - from) / 1000) + 1) * 1000, 60_000);
+  const overhead = (BigInt(overheadPerHour) * BigInt(overheadMillis) + 3_599_999n) / 3_600_000n;
+  return Number(compute + overhead);
+}

@@ -250,6 +250,8 @@ struct RawRequirements {
     #[serde(default)]
     min_network_gbps: Option<NonZeroU32>,
     #[serde(default)]
+    allow_burstable: bool,
+    #[serde(default)]
     allow_bare_metal: bool,
     #[serde(default)]
     allow_accelerators: bool,
@@ -381,6 +383,9 @@ pub struct AwsClass {
     /// Every pool that meets the requirements in the region's zones, each with the subnet to
     /// launch into and the AMI of its architecture, smallest types first
     pub pools: LaunchPools,
+    /// The most a pool's burstable type bills per hour in surplus credits beyond the Spot
+    /// price, every vCPU above its baseline; zero when the class matches no burstable type
+    pub surplus_credits_per_hour: MicroUsd,
     /// The encrypted gp3 root volume, deleted with the instance: its size, and its
     /// provisioned IOPS and throughput when the class sets them
     pub root_volume: Gp3RootVolume,
@@ -463,6 +468,9 @@ pub struct MachineClass {
     pub heartbeat: Heartbeat,
     /// The longest a machine of this class may live
     pub max_lifetime: Duration,
+    /// Whether the class is above a configured spend cap, so every create of it is refused
+    /// until a deploy raises that cap
+    pub needs_raised_cap: bool,
 }
 
 /// How long a lease lives without a renew, fixed on a run when it is created
@@ -555,6 +563,9 @@ pub struct MachinesConfig {
     pub run_spend_cap: MicroUsd,
     /// The heartbeat window new runs take; each class adds its own boot grace
     pub heartbeat_ttl: Duration,
+    /// The configured `HOURLY_SPEND_CAP_CENTS` the classes were checked against; the gate's
+    /// override may hold it lower
+    pub hourly_spend_cap: CapacityLimit,
     classes: BTreeMap<ClassName, MachineClass>,
     apps: BTreeMap<AppName, BTreeSet<ClassName>>,
 }
@@ -658,6 +669,7 @@ impl MachinesConfig {
             max_machines_per_run: raw.max_machines_per_run,
             run_spend_cap,
             heartbeat_ttl,
+            hourly_spend_cap: hourly_cap,
             classes,
             apps,
         })
@@ -682,6 +694,18 @@ impl MachinesConfig {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Returns every class, by name
+    #[must_use]
+    pub const fn classes(&self) -> &BTreeMap<ClassName, MachineClass> {
+        &self.classes
+    }
+
+    /// Returns the classes each app may use, by app
+    #[must_use]
+    pub const fn apps(&self) -> &BTreeMap<AppName, BTreeSet<ClassName>> {
+        &self.apps
     }
 
     /// Returns the class when `app` may use it
@@ -943,16 +967,22 @@ fn machine_class(
     if let ProviderClass::Aws(aws) = &provider {
         let cap = MicroUsd::parse_dollars(aws.spot_max_price.as_str())
             .map_err(|error| ConfigError::invalid(field("spot_max_price_usd"), error))?;
-        // EC2 may pick any pool at up to the cap, and the root volume and public IPv4 address
-        // bill on top, so a lower price would let AWS bill more than the run's spend shows
-        let least = cap.saturating_add(aws_overhead_per_hour(aws.root_volume));
+        // EC2 may pick any pool at up to the cap, and the root volume, the public IPv4 address
+        // and a burstable type's surplus credits bill on top, so a lower price would let AWS
+        // bill more than the run's spend shows
+        let least = cap
+            .saturating_add(aws_overhead_per_hour(aws.root_volume))
+            .saturating_add(aws.surplus_credits_per_hour);
         if price_per_hour < least {
+            let burstable = if aws.surplus_credits_per_hour > MicroUsd::ZERO {
+                ", the root volume, the public IPv4 address and a burstable type's surplus \
+                 credits"
+            } else {
+                " plus the root volume and public IPv4 address"
+            };
             return Err(ConfigError::invalid(
                 field("price_per_hour_usd"),
-                format!(
-                    "must be at least {least}: spot_max_price_usd plus the root volume and \
-                     public IPv4 address"
-                ),
+                format!("must be at least {least}: spot_max_price_usd{burstable}"),
             ));
         }
     }
@@ -995,6 +1025,7 @@ fn machine_class(
         billing,
         heartbeat,
         max_lifetime: hours(&field("max_hours"), common.max_hours)?,
+        needs_raised_cap: common.needs_raised_cap,
     };
     heartbeat
         .lease_policy(class.max_lifetime)
@@ -1114,10 +1145,10 @@ fn aws_class(
     })?;
     let requirements = requirements(raw.requirements, &launch.excluded)
         .map_err(|error| ConfigError::invalid(field("requirements"), error))?;
-    let pools = Catalog::for_region(&region)
+    let expansion = Catalog::for_region(&region)
         .and_then(|catalog| catalog.pools(&requirements, launch.zones.as_slice(), &launch.images))
         .map_err(|error| ConfigError::invalid(field("requirements"), error))?;
-    let pools = LaunchPools::new(pools).map_err(invalid("requirements"))?;
+    let pools = LaunchPools::new(expansion.pools).map_err(invalid("requirements"))?;
     // gp3 allows up to 65,536 GiB, above any u16, so only the floor needs a check
     let root_volume_gib = NonZeroU16::new(raw.root_volume_gib)
         .filter(|size| size.get() >= MIN_ROOT_VOLUME_GIB)
@@ -1150,6 +1181,7 @@ fn aws_class(
         region,
         requirements,
         pools,
+        surplus_credits_per_hour: expansion.surplus_credits_per_hour,
         root_volume,
         launch_template: launch.launch_template.clone(),
         spot_max_price: SpotMaxPrice::parse(raw.spot_max_price_usd)
@@ -1176,6 +1208,7 @@ fn requirements(
         memory_gib: raw.memory_gib.map_or(Range::new(0, None), range)?,
         local_storage,
         min_network_gbps: raw.min_network_gbps,
+        burstable: raw.allow_burstable,
         bare_metal: raw.allow_bare_metal,
         accelerators: raw.allow_accelerators,
         excluded: raw
@@ -1194,7 +1227,8 @@ const SHORTEST_MONTH_HOURS: u64 = 672;
 /// What an AWS machine costs per hour besides its instance, at us-east-1 list prices on
 /// 2026-12-01, rounded up: its gp3 root at $0.08 per GiB-month, $0.005 per IOPS-month above
 /// 3,000 and $0.04 per MiB/s-month above 125, and its public IPv4 address at $0.005 an hour
-fn aws_overhead_per_hour(root: Gp3RootVolume) -> MicroUsd {
+#[must_use]
+pub fn aws_overhead_per_hour(root: Gp3RootVolume) -> MicroUsd {
     const GIB_MONTH: u64 = 80_000;
     const IOPS_MONTH: u64 = 5_000;
     const MIBPS_MONTH: u64 = 40_000;
@@ -1225,7 +1259,7 @@ const fn gp3_field(error: Gp3Error) -> &'static str {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::time::Duration;
+    use std::{collections::BTreeSet, time::Duration};
 
     use cloudlease_core::capacity::CapacityLimit;
     use serde_json::{Value, json};
@@ -1233,7 +1267,7 @@ pub(crate) mod tests {
     use super::{ConfigError, Heartbeat, MachinesConfig, ProviderClass, UnknownClass};
     use crate::{
         ids::{AppName, ClassName},
-        money::Billing,
+        money::{Billing, MicroUsd},
     };
 
     /// The hourly cap the sample config is checked against, $10 an hour
@@ -1507,6 +1541,93 @@ pub(crate) mod tests {
                 .to_string()
                 .contains("do-s1 is configured twice")
         );
+    }
+
+    #[test]
+    fn a_burstable_aws_class_offers_t_types_and_prices_in_their_surplus_credits() {
+        let homebased = AppName::parse("homebased").unwrap();
+        let spot = ClassName::parse("aws-c8a").unwrap();
+        let parse = |requirements: Value, price: &str| {
+            let mut config = sample();
+            let class = &mut config["classes"]["aws-c8a"];
+            class["requirements"] = requirements;
+            class["root_volume_gib"] = json!(50);
+            class["spot_max_price_usd"] = json!("0.05");
+            class["price_per_hour_usd"] = json!(price);
+            MachinesConfig::parse(&config.to_string(), hourly_cap())
+        };
+        let two_vcpus = json!({
+            "architectures": ["x86_64", "arm64"],
+            "vcpus": { "min": 2, "max": 2 },
+            "memory_gib": { "min": 4, "max": 8 },
+            "local_storage": "excluded",
+            "allow_burstable": true
+        });
+
+        // the max price of $0.05, a 50 GiB root and the public IPv4 address ($0.010953 an
+        // hour), and both vCPUs of a t3 or t3a at $0.05 of surplus credits
+        assert_eq!(
+            parse(two_vcpus.clone(), "0.160952"),
+            Err(ConfigError::Invalid {
+                field: "classes.aws-c8a.price_per_hour_usd".to_owned(),
+                message: "must be at least $0.17: spot_max_price_usd, the root volume, the \
+                          public IPv4 address and a burstable type's surplus credits"
+                    .to_owned()
+            })
+        );
+        let config = parse(two_vcpus.clone(), "0.160953").unwrap();
+        let ProviderClass::Aws(instance) = &config.class_for(&homebased, &spot).unwrap().provider
+        else {
+            panic!("aws-c8a is an AWS class");
+        };
+        let types: BTreeSet<&str> = instance
+            .pools
+            .as_slice()
+            .iter()
+            .map(|pool| pool.instance_type.as_str())
+            .collect();
+        for burstable in ["t3.medium", "t3a.large", "t4g.medium"] {
+            assert!(types.contains(burstable), "{burstable} in {types:?}");
+        }
+        // the class's other bounds still hold: t3.small has 2 GiB, t3.xlarge 4 vCPUs
+        assert!(!types.contains("t3.small") && !types.contains("t3.xlarge"));
+        assert!(types.contains("c7g.large"), "{types:?}");
+        // T2, T8i and T9g have no surplus credit rate here, so they never match
+        assert!(
+            !types.iter().any(|name| ["t2.", "t8i.", "t9g."]
+                .iter()
+                .any(|family| name.starts_with(family))),
+            "{types:?}"
+        );
+
+        // the surplus counted is the matched types' own: 8 vCPUs and 32 GiB of Graviton only
+        // is t4g.2xlarge at $0.04 each, $0.32, while x86 adds t3.2xlarge at $0.05 each, $0.40
+        let surplus = |architectures: Value| {
+            let requirements = json!({
+                "architectures": architectures,
+                "vcpus": { "min": 8, "max": 8 },
+                "memory_gib": { "min": 32, "max": 32 },
+                "allow_burstable": true
+            });
+            let config = parse(requirements, "1.00").unwrap();
+            let ProviderClass::Aws(instance) =
+                &config.class_for(&homebased, &spot).unwrap().provider
+            else {
+                panic!("aws-c8a is an AWS class");
+            };
+            instance.surplus_credits_per_hour
+        };
+        assert_eq!(surplus(json!(["arm64"])), MicroUsd::new(320_000));
+        assert_eq!(surplus(json!(["x86_64", "arm64"])), MicroUsd::new(400_000));
+        // and a class that leaves burstable types out counts none
+        let mut fixed = two_vcpus;
+        fixed["allow_burstable"] = json!(false);
+        let config = parse(fixed, "0.07").unwrap();
+        let ProviderClass::Aws(instance) = &config.class_for(&homebased, &spot).unwrap().provider
+        else {
+            panic!("aws-c8a is an AWS class");
+        };
+        assert_eq!(instance.surplus_credits_per_hour, MicroUsd::ZERO);
     }
 
     #[test]

@@ -75,23 +75,59 @@ describe("the 5-minute Vast.ai sweep in miniflare", () => {
     expect(ntfy.sent.filter((alert) => alert.title.includes("orphaned"))).toHaveLength(1);
   });
 
-  it("alerts once the sweep keeps failing three times in a row", async () => {
+  it("alerts once the sweep keeps failing three times in a row while a worker holds a permit, and stays quiet when idle", async () => {
     // Vast.ai refuses the key, so no sweep gets as far as asking a pool
     vast.addInstance(62_001, vastLabel(uuidv7(), 1, Math.floor(Date.now() / 1000) + 600));
     const fail = vi.spyOn(vast as unknown as { handle: () => Promise<Response> }, "handle");
     fail.mockImplementation(async () => Response.json({ success: false, error: "auth_error" }, { status: 401 }));
 
+    // with no held permits (no Vast.ai workers running), failed sweeps stay in the log only
+    await scheduled();
+    await scheduled();
+    await scheduled();
+    expect(ntfy.sent).toEqual([]);
+    fail.mockRestore();
+
+    // once a Vast.ai pool holds a permit, three consecutive failed sweeps alert
+    const profile = await vastProfile();
+    const queue = await createManagedQueue(profile, await putProfile(profile));
+    await reconcileUntil(
+      queue.poolId,
+      (status) => stateOf(status) === "launching" && status.workers[0]?.lifecycle.provider_resource_id !== null,
+    );
+
+    const failWhileRunning = vi.spyOn(vast as unknown as { handle: () => Promise<Response> }, "handle");
+    failWhileRunning.mockImplementation(async () =>
+      Response.json({ success: false, error: "auth_error" }, { status: 401 }),
+    );
     await scheduled();
     await scheduled();
     expect(ntfy.sent).toEqual([]);
     await scheduled();
     expect(ntfy.sent).toMatchObject([{ title: "cloudlease: the queue sweep keeps failing", priority: "4" }]);
-    fail.mockRestore();
+    failWhileRunning.mockRestore();
 
     // one good sweep resets the streak
     await scheduled();
     await scheduled();
     await scheduled();
     expect(ntfy.sent.filter((alert) => alert.title.includes("keeps failing"))).toHaveLength(1);
+  });
+
+  it("paginates GET /api/v1/instances/ across pages to delete later orphans", async () => {
+    vast.pageSize = 2;
+    const now = Math.floor(Date.now() / 1000);
+    // three foreign instances occupy pages 1 and 2, pushing the orphan onto page 2
+    vast.addInstance(63_001, "foreign-1");
+    vast.addInstance(63_002, "foreign-2");
+    vast.addInstance(63_003, "foreign-3");
+    const orphan = 63_004;
+    vast.addInstance(orphan, vastLabel(uuidv7(), 1, now + 3_600));
+
+    await scheduled();
+
+    expect(vast.log.filter((entry) => entry === "GET /api/v1/instances/")).toHaveLength(2);
+    expect(vast.deletesOf(orphan)).toEqual([`DELETE /api/v0/instances/${orphan}/`]);
+    expect([...vast.instances.keys()].sort()).toEqual([63_001, 63_002, 63_003]);
   });
 });

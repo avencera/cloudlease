@@ -165,6 +165,8 @@ pub(crate) struct World {
     pub(crate) alarm_faults: bool,
     /// Whether provider requests may fail, lose their answer or arrive twice
     pub(crate) http_faults: bool,
+    /// Whether EC2 refuses `DescribeSpotPriceHistory`, as for a policy without the permission
+    pub(crate) spot_prices_refused: bool,
     /// Breaches a task noticed itself
     pub(crate) violations: Vec<String>,
     /// Handlers a task started, which the driver moves into the executor
@@ -198,6 +200,7 @@ impl World {
             storage_faults: false,
             alarm_faults: false,
             http_faults: false,
+            spot_prices_refused: false,
             violations: Vec::new(),
             spawns: Vec::new(),
             answers: BTreeMap::new(),

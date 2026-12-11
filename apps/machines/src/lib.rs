@@ -12,7 +12,8 @@
 //! - **`Gate`** Durable Object: the core capacity gate, weighted in cents per hour, whose
 //!   limit is the hourly spend cap.
 //! - **`RunIndex`** Durable Object: every run, recorded before the run admits a machine, so
-//!   the operator's spend report (`GET /v1/spend`) can find the runs to ask.
+//!   the operator's spend report (`GET /v1/spend`) and the runs report (`GET /v1/runs`) can
+//!   find the runs to ask.
 //! - **`Monitor`** Durable Object: consecutive sweep failures, so a failing owner alerts on
 //!   its third sweep in a row rather than on every one.
 //! - A cron sweep every 5 minutes that deletes every resource with the app's tag prefix that
@@ -58,7 +59,8 @@ pub const CONFIG_VAR: &str = "MACHINES_CONFIG";
 /// The secret mapping each client app to the SHA-256 of its token
 pub const CLIENT_TOKENS: &str = "CLIENT_TOKENS";
 /// The optional secret holding the SHA-256 (lowercase hex) of the operator token, the
-/// read-only bearer of `GET /v1/spend`; without it the route refuses every caller
+/// read-only bearer of `GET /v1/spend`, `GET /v1/classes` and `GET /v1/runs`; without it the
+/// spend report refuses every caller
 pub const OPERATOR_TOKEN_SHA256: &str = "OPERATOR_TOKEN_SHA256";
 /// The secret holding the ntfy topic URL
 pub const NTFY_URL: &str = "NTFY_URL";
@@ -124,12 +126,23 @@ pub const SWEEP: SweepConfig<'static> = SweepConfig {
     owner_timeout: Duration::from_secs(5),
 };
 
-/// How long the spend report waits on one run object before listing it as unanswered
+/// How long the spend and runs reports wait on one run object before listing it as
+/// unanswered
 ///
 /// A run object answers from its own SQLite, as it does the sweep, so 5 seconds means it is
 /// stalled.
-pub const SPEND_RUN_TIMEOUT: Duration = Duration::from_secs(5);
+pub const RUN_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How many run objects the spend report asks at once, the Workers limit on simultaneous
-/// open connections, so a call waiting for a connection never runs down its own timeout
-pub const SPEND_FANOUT: usize = 6;
+/// The longest the spend and runs reports spend asking run objects; a run not asked or not
+/// answered by then is listed as unanswered, so a partial report still reaches a client whose
+/// read gives up after 30 seconds, as `cloudlease` does
+pub const RUN_FANOUT_BUDGET: Duration = Duration::from_secs(20);
+
+/// How many run objects the spend and runs reports ask at once, the Workers limit on
+/// simultaneous open connections, so a call waiting for a connection never runs down its own
+/// timeout
+pub const RUN_FANOUT: usize = 6;
+
+/// The Worker's build version, such as `0.1.0+0123456789ab`, stamped by `build.rs`: the
+/// package version, the commit, and `-dirty` when tracked files differed from it
+pub const BUILD_VERSION: &str = env!("CLOUDLEASE_BUILD_VERSION");

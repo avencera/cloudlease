@@ -52,6 +52,18 @@ export interface SpotRequest {
   tags: Tag[];
 }
 
+// one change of a Spot pool's price, as DescribeSpotPriceHistory reports it
+export interface SpotPriceChange {
+  instanceType: string;
+  zone: string;
+  at: number;
+  price: string;
+}
+
+// the price every pool has had since long before any test, unless a test sets its own
+export const DEFAULT_SPOT_PRICE = "0.015000";
+const DEFAULT_PRICE_SINCE = Date.UTC(2026, 0, 1);
+
 export class FakeEc2 {
   readonly instances = new Map<string, Instance>();
   readonly spotRequests = new Map<string, SpotRequest>();
@@ -63,6 +75,14 @@ export class FakeEc2 {
   readonly fleets: string[][] = [];
   // fails every instance list, as during an EC2 outage
   failLists = false;
+  // price changes by pool; a pool with none has had DEFAULT_SPOT_PRICE all along
+  readonly spotPrices: SpotPriceChange[] = [];
+  // refuses every price history read, as for a role without ec2:DescribeSpotPriceHistory
+  refuseSpotPrices = false;
+  // fails every price history read, as during an EC2 outage
+  failSpotPrices = false;
+  // the most prices one page holds, below EC2's own to make the Worker page
+  spotPricePage = 2;
   // awaited before the next call is answered, then cleared
   beforeAnswer: ((action: string) => Promise<void>) | undefined;
   // client token to the response the first call got, like EC2's idempotent CreateFleet
@@ -181,6 +201,8 @@ export class FakeEc2 {
         }
         return xml("TerminateInstancesResponse", "");
       }
+      case "DescribeSpotPriceHistory":
+        return this.describeSpotPriceHistory(params);
       case "DescribeSpotInstanceRequests":
         return this.describeSpotRequests(params);
       case "CancelSpotInstanceRequests": {
@@ -313,6 +335,52 @@ export class FakeEc2 {
       return instance.tags.some((tag) => tag.key === key && tag.value === value);
     };
     return describeResponse([...this.instances.values()].filter(matches));
+  }
+
+  // like EC2, the answer holds the price in effect at the start and every change up to the end,
+  // newest first, a page at a time, and its last page carries an empty next token
+  private describeSpotPriceHistory(params: URLSearchParams): Response {
+    const instanceType = params.get("InstanceType.1") ?? "";
+    const zone = params.get("AvailabilityZone") ?? "";
+    this.log.push(`DescribeSpotPriceHistory ${instanceType}@${zone}`);
+    if (this.refuseSpotPrices) {
+      return error(403, "UnauthorizedOperation", "You are not authorized to perform this operation.");
+    }
+    if (this.failSpotPrices) {
+      return error(503, "Unavailable", "The service is unavailable");
+    }
+    if (params.get("ProductDescription.1") !== "Linux/UNIX") {
+      return error(400, "InvalidParameterValue", "the product must be Linux/UNIX");
+    }
+    const start = Date.parse(params.get("StartTime") ?? "");
+    const end = Date.parse(params.get("EndTime") ?? "");
+    if (Number.isNaN(start) || Number.isNaN(end) || end < start) {
+      return error(400, "InvalidParameterValue", "the time range is invalid");
+    }
+
+    const configured = this.spotPrices.filter((change) => change.instanceType === instanceType && change.zone === zone);
+    const changes =
+      configured.length > 0 ? [...configured] : [{ instanceType, zone, at: DEFAULT_PRICE_SINCE, price: DEFAULT_SPOT_PRICE }];
+    changes.sort((left, right) => left.at - right.at);
+    const inEffect = changes.filter((change) => change.at <= start).at(-1);
+    const answered = changes.filter((change) => change === inEffect || (change.at > start && change.at <= end)).reverse();
+
+    const offset = Number((params.get("NextToken") ?? "price-0").replace(/^price-/, ""));
+    const page = answered.slice(offset, offset + this.spotPricePage);
+    const next = offset + this.spotPricePage < answered.length ? `price-${offset + this.spotPricePage}` : "";
+    const items = page
+      .map(
+        (change) =>
+          `<item><instanceType>${change.instanceType}</instanceType><productDescription>Linux/UNIX</productDescription>` +
+          `<spotPrice>${change.price}</spotPrice><timestamp>${new Date(change.at).toISOString()}</timestamp>` +
+          `<availabilityZone>${change.zone}</availabilityZone></item>`,
+      )
+      .join("");
+    return xml("DescribeSpotPriceHistoryResponse", `<spotPriceHistorySet>${items}</spotPriceHistorySet><nextToken>${next}</nextToken>`);
+  }
+
+  spotPriceReads(): string[] {
+    return this.log.filter((entry) => entry.startsWith("DescribeSpotPriceHistory "));
   }
 
   // EC2 refuses a call that names a request that does not exist

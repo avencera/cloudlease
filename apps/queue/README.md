@@ -96,8 +96,9 @@ ones no pool claims. Alerts go to ntfy at priority 4 or below when:
 - the hourly spend gate holds a pool back (at most hourly per pool)
 - Vast.ai refuses a create
 - the sweep deletes an orphan
-- the sweep keeps failing to reach a pool or delete an instance (after three passes, then
-  every hour)
+- the sweep keeps failing to reach a pool, delete an instance, or — while the `GATE` holds
+  at least one permit — list Vast.ai (after three passes, then every hour; when no Vast.ai
+  workers hold permits, sweep-level failures only log and do not notify)
 
 ## Configuration
 
@@ -132,7 +133,7 @@ An optional `ARTIFACT_ISSUER` service binding issues result artifact access.
 ## Build and test
 
 ```sh
-worker-build apps/queue --release
+pnpm run build:queue
 pnpm run test:queue   # builds the Worker and runs its miniflare suite
 ```
 

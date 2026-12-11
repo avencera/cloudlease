@@ -31,6 +31,8 @@ import {
   settle,
 } from "./support";
 
+const VERSION = /^\d+\.\d+\.\d+(\+[0-9a-f]{12}(-dirty)?)?$/;
+
 let fake: FakeDigitalOcean;
 let ntfy: FakeNtfy;
 
@@ -85,6 +87,8 @@ describe("cloudlease machines in miniflare", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
       ok: true,
+      // the package version and the commit build.rs stamped, dirty or not
+      version: expect.stringMatching(VERSION),
       config: true,
       client_tokens: true,
       digitalocean: true,
@@ -622,7 +626,19 @@ describe("cloudlease machines in miniflare", () => {
     expect(fake.droplets.has(7009)).toBe(false);
   }, 30_000);
 
-  it("alerts when the sweep keeps failing to list DigitalOcean", async () => {
+  it("alerts when the sweep keeps failing to list DigitalOcean while a machine is running, and stays quiet when idle", async () => {
+    fake.failLists = true;
+
+    // with no held permits (nothing running), provider list failures stay in the log only
+    await scheduled();
+    await scheduled();
+    await scheduled();
+    expect(ntfy.titles()).toEqual([]);
+
+    // once a machine holds a permit, three consecutive list failures alert
+    fake.failLists = false;
+    const run = await createRun();
+    const lease = await createMachine(run, "hb-sweep-fail");
     fake.failLists = true;
 
     await scheduled();
@@ -639,7 +655,20 @@ describe("cloudlease machines in miniflare", () => {
     fake.failLists = true;
     await scheduled();
     expect(ntfy.titles()).toHaveLength(1);
-  });
+
+    // releasing the machine clears the gate, so later idle failures stop alerting
+    fake.failLists = false;
+    await call("POST", `/v1/leases/${lease.lease_id}/release`, CLIENT, { reason: "done" });
+    expect((await settle(lease)).state).toBe("released");
+    expect(await permits()).toEqual([]);
+
+    fake.failLists = true;
+    await scheduled();
+    await scheduled();
+    await scheduled();
+    expect(ntfy.titles()).toHaveLength(1);
+    // each failed DigitalOcean list retries with backoff, so ten sweeps exceed the 15 second default
+  }, 60_000);
   it("keeps the spend check due while another machine's create is in flight", async () => {
     const run = await createRun();
     const first = await createMachine(run, "hb-spend-wake-1");

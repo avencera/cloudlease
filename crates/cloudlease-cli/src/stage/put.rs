@@ -1,93 +1,196 @@
-//! `stage put`: uploads one file whole or as parts, with the old shape of its name removed
-//! first
+//! `stage put`: uploads one file, or every file of a directory, whole or as parts, with the
+//! old shape of each name removed first, all on one blob-beam upload plan
 
-use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use super::s3::{Bucket, Metadata};
-use super::{StageEnv, StageError};
-use crate::hash::{self, FileHashes};
+use blob_beam::upload::{
+    BulkUploadOptions, ContentDigest, LocalRange, ObjectMetadata, Overwrite, UploadJob,
+    UploadOutcome, UploadPlan, UploadSource, WholeFileDigest, WholeFileDigestMode, walk_tree,
+};
+
+use super::bucket::{Bucket, S3Error};
+use super::{PutOptions, StageEnv, StageError};
 use crate::output;
-use crate::types::{Blake3Hex, ObjectName, PartCount, PartIndex};
+use crate::types::{ASSEMBLE_NAME, ObjectName, PartCount, PartIndex, SUMS_NAME, check_landing};
 
-/// The metadata one staged object carries
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ObjectMeta {
-    hash: Blake3Hex,
-    /// The whole file's hash and part count, on a part of a split file
-    whole: Option<(Blake3Hex, PartCount)>,
+/// One local file and the name it is staged as
+#[derive(Debug, Clone)]
+struct Source {
+    name: ObjectName,
+    path: PathBuf,
+    size: u64,
 }
 
-impl ObjectMeta {
-    // field by field with absent fields as "", so a part's whole-file fields never match a
-    // whole object's, nor the other way round
-    fn matches(&self, staged: &Metadata) -> bool {
-        let (whole, parts) = match &self.whole {
-            Some((whole, parts)) => (whole.to_string(), parts.to_string()),
-            None => (String::new(), String::new()),
-        };
-        staged.field("blake3") == self.hash.to_string()
-            && staged.field("whole-blake3") == whole
-            && staged.field("whole-parts") == parts
-    }
-
-    fn to_map(&self) -> HashMap<String, String> {
-        let mut map = HashMap::from([("blake3".to_owned(), self.hash.to_string())]);
-        if let Some((whole, parts)) = &self.whole {
-            map.insert("whole-blake3".to_owned(), whole.to_string());
-            map.insert("whole-parts".to_owned(), parts.to_string());
-        }
-        map
-    }
+/// The shape a name is staged in
+#[derive(Debug, Clone, Copy)]
+enum Shape {
+    Whole,
+    Split(PartCount),
 }
 
-/// Stages `file` as `name`, or as its basename when no name is given
+/// Stages `path` as `name`: a file (a symlink stages its target's bytes) under `name` or its
+/// own name, or every file of a directory under `<name>/<relative path>`, or its relative path
+/// alone when no name is given
 pub(super) async fn put(
     stage: &StageEnv,
     bucket: &Bucket,
-    file: &Path,
+    path: &Path,
     name: Option<String>,
+    options: &PutOptions,
 ) -> Result<(), StageError> {
-    let name = ObjectName::parse(&name.unwrap_or_else(|| basename(file.as_os_str())))?;
-    let shown = file.display().to_string();
-    // a symlink stages its target's bytes, as [[ -f ]] and stat -L followed it
-    let size = match std::fs::metadata(file) {
-        Ok(meta) if meta.is_file() => meta.len(),
+    let shown = path.display().to_string();
+    let sources = match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            let name = ObjectName::parse(&name.unwrap_or_else(|| basename(path.as_os_str())))?;
+            vec![Source {
+                name,
+                path: path.to_owned(),
+                size: meta.len(),
+            }]
+        }
+        Ok(meta) if meta.is_dir() => tree(path, name.as_deref(), &shown)?,
         _ => return Err(StageError::NotAFile(shown)),
     };
     let part_bytes = stage.part_bytes.get();
-    let key = stage.root.key(name.as_str());
-
-    if size <= part_bytes {
-        let hashes = hash_file(file, size, part_bytes, &shown).await?;
-        remove_stale(stage, bucket, &name, Shape::Whole).await?;
-        let meta = ObjectMeta {
-            hash: hashes.whole.into(),
-            whole: None,
-        };
-        return upload(stage, bucket, file, 0, size, &key, &meta).await;
+    let overwrite = if options.force {
+        Overwrite::Always
+    } else {
+        Overwrite::IfChecksumDiffers
+    };
+    let mut plan = UploadPlan::default();
+    let mut keys = Vec::new();
+    let mut shapes = Vec::new();
+    // every name seal will list for what this put sends, the manifests included
+    let mut landing = vec![SUMS_NAME.to_owned()];
+    for source in &sources {
+        let key = stage.root.key(source.name.as_str());
+        let shown = source.path.display().to_string();
+        let read = |error: eyre::Report| StageError::Read(shown.clone(), format!("{error:#}"));
+        if source.size <= part_bytes {
+            plan.jobs.push(UploadJob {
+                source: UploadSource::deferred(&source.path).map_err(read)?,
+                target: bucket.object(&key)?,
+                metadata: ObjectMetadata::new(),
+                overwrite: overwrite.clone(),
+                digest: blake3_digest()?,
+            });
+            keys.push(key);
+            landing.push(source.name.as_str().to_owned());
+            shapes.push((source.name.clone(), Shape::Whole));
+            continue;
+        }
+        let parts = PartCount::new(source.size.div_ceil(part_bytes))
+            .map_err(|_| StageError::TooManyParts(shown.clone()))?;
+        let mut metadata = ObjectMetadata::new();
+        metadata
+            .insert("whole-parts", &parts.to_string())
+            .map_err(metadata_error)?;
+        let mut group = Vec::new();
+        for index in parts.indices() {
+            let offset = u64::from(index.get()) * part_bytes;
+            let range = LocalRange {
+                offset,
+                len: part_bytes.min(source.size - offset),
+            };
+            let part_key = format!("{key}{}", index.suffix());
+            group.push(plan.jobs.len());
+            plan.jobs.push(UploadJob {
+                source: UploadSource::deferred_range(&source.path, range).map_err(read)?,
+                target: bucket.object(&part_key)?,
+                metadata: metadata.clone(),
+                overwrite: overwrite.clone(),
+                digest: blake3_digest()?,
+            });
+            keys.push(part_key);
+            landing.push(format!("{}{}", source.name, index.suffix()));
+        }
+        plan.whole_files.push(WholeFileDigest {
+            jobs: group,
+            mode: WholeFileDigestMode::metadata("whole-blake3").map_err(metadata_error)?,
+        });
+        shapes.push((source.name.clone(), Shape::Split(parts)));
     }
-
-    let parts = PartCount::new(size.div_ceil(part_bytes))
-        .map_err(|_| StageError::TooManyParts(shown.clone()))?;
-    let hashes = hash_file(file, size, part_bytes, &shown).await?;
+    if shapes
+        .iter()
+        .any(|(_, shape)| matches!(shape, Shape::Split(_)))
+    {
+        landing.push(ASSEMBLE_NAME.to_owned());
+    }
+    // a tree whose names cannot all land, or that seal would refuse, is refused before
+    // anything is sent
+    check_landing(landing.iter().map(String::as_str)).map_err(StageError::Tree)?;
+    // checked before any old shape goes, so a plan that cannot run changes nothing
+    bucket.check_plan(&plan)?;
     // the old shape goes first, so a machine stopped partway leaves a name has refuses, never
     // one has accepts and seal rejects
-    remove_stale(stage, bucket, &name, Shape::Split(parts)).await?;
-    let whole = Blake3Hex::from(hashes.whole);
-    for (index, hash) in parts.indices().zip(hashes.parts) {
-        let offset = u64::from(index.get()) * part_bytes;
-        let part_key = format!("{key}{}", index.suffix());
-        let meta = ObjectMeta {
-            hash: hash.into(),
-            whole: Some((whole, parts)),
-        };
-        let length = part_bytes.min(size - offset);
-        upload(stage, bucket, file, offset, length, &part_key, &meta).await?;
+    for (name, shape) in &shapes {
+        remove_stale(stage, bucket, name, *shape).await?;
+    }
+    let report = bucket
+        .upload(
+            &plan,
+            BulkUploadOptions {
+                max_open_uploads: options.max_open_uploads,
+                small_streams: options.small_streams,
+                hash_ahead_bytes: options.hash_ahead,
+                progress_interval: None,
+            },
+        )
+        .await?;
+    for (key, object) in keys.iter().zip(&report.objects) {
+        match &object.outcome {
+            UploadOutcome::Uploaded { .. } => output::line(&format!("staged: {key}"))?,
+            UploadOutcome::Skipped { .. } => output::line(&format!("already staged: {key}"))?,
+            UploadOutcome::Conflict => {
+                return Err(StageError::Unsettled(
+                    key.clone(),
+                    "a write raced it".into(),
+                ));
+            }
+            UploadOutcome::Unknown { reason } => {
+                return Err(StageError::Unsettled(key.clone(), reason.clone()));
+            }
+        }
     }
     Ok(())
+}
+
+fn metadata_error(error: eyre::Report) -> StageError {
+    StageError::Metadata(format!("{error:#}"))
+}
+
+fn blake3_digest() -> Result<ContentDigest, StageError> {
+    ContentDigest::metadata("blake3").map_err(metadata_error)
+}
+
+// every regular file under `dir`, named `<name>/<relative path>` or its relative path alone
+fn tree(dir: &Path, name: Option<&str>, shown: &str) -> Result<Vec<Source>, StageError> {
+    let files =
+        walk_tree(dir).map_err(|error| StageError::Read(shown.to_owned(), format!("{error:#}")))?;
+    if files.is_empty() {
+        return Err(StageError::EmptyDirectory(shown.to_owned()));
+    }
+    files
+        .into_iter()
+        .map(|file| {
+            let full = match name {
+                Some(name) => format!("{name}/{}", file.rel_path),
+                None => file.rel_path,
+            };
+            let size = std::fs::metadata(&file.path)
+                .map_err(|error| {
+                    StageError::Read(file.path.display().to_string(), error.to_string())
+                })?
+                .len();
+            Ok(Source {
+                name: ObjectName::parse(&full)?,
+                path: file.path,
+                size,
+            })
+        })
+        .collect()
 }
 
 // the name `basename` gives: the last segment once trailing slashes go
@@ -105,26 +208,6 @@ fn basename(path: &OsStr) -> String {
     String::from_utf8_lossy(segment).into_owned()
 }
 
-async fn hash_file(
-    file: &Path,
-    size: u64,
-    part_bytes: u64,
-    shown: &str,
-) -> Result<FileHashes, StageError> {
-    let path = file.to_owned();
-    let hashed = tokio::task::spawn_blocking(move || hash::file_parts(&path, size, part_bytes))
-        .await
-        .map_err(|error| StageError::Read(shown.to_owned(), error.into()))?;
-    hashed.map_err(|error| StageError::Read(shown.to_owned(), error))
-}
-
-/// The shape a name is being staged in
-#[derive(Debug, Clone, Copy)]
-enum Shape {
-    Whole,
-    Split(PartCount),
-}
-
 /// Removes what a name was staged as before: its whole object when it is now split, and
 /// every part past what it now has (all of them when it is now whole)
 ///
@@ -135,7 +218,7 @@ async fn remove_stale(
     bucket: &Bucket,
     name: &ObjectName,
     shape: Shape,
-) -> Result<(), StageError> {
+) -> Result<(), S3Error> {
     let whole_key = stage.root.key(name.as_str());
     let prefix = format!("{whole_key}.part-");
     // listed before anything is deleted, so a listing S3 refuses leaves the old shape whole
@@ -161,31 +244,6 @@ async fn remove_stale(
             bucket.delete(&key).await?;
         }
     }
-    Ok(())
-}
-
-// uploads a range unless the object already holds the same bytes with the same metadata
-async fn upload(
-    stage: &StageEnv,
-    bucket: &Bucket,
-    file: &Path,
-    offset: u64,
-    length: u64,
-    key: &str,
-    meta: &ObjectMeta,
-) -> Result<(), StageError> {
-    if bucket
-        .head(key)
-        .await?
-        .is_some_and(|staged| meta.matches(&staged))
-    {
-        output::line(&format!("already staged: {key}"))?;
-        return Ok(());
-    }
-    bucket
-        .put_range(file, offset, length, key, meta.to_map(), stage.upload)
-        .await?;
-    output::line(&format!("staged: {key}"))?;
     Ok(())
 }
 

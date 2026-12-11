@@ -16,8 +16,8 @@ that wires them to the `Run` Durable Object.
 
 Every route but health takes `Authorization: Bearer <token>`. A client token belongs to one
 app and sees only that app's runs; a lease token is written into its machine's
-`/etc/cloudlease/lease.json` and works only on that lease. The operator token reads the spend
-report of every app and nothing else.
+`/etc/cloudlease/lease.json` and works only on that lease. The operator token only reads: the
+spend report, classes and runs of every app (see [Inspection](#inspection)).
 
 | Route | Credential | Answer |
 | --- | --- | --- |
@@ -29,7 +29,9 @@ report of every app and nothing else.
 | `POST /v1/leases/{lease_id}/release` | client, or the lease's token | `202` lease, `200` if it had already ended |
 | `POST /v1/leases/{lease_id}/renew` | the lease's token only | `200` with `heartbeat_deadline_at`, `hard_deadline_at` and `idle_hold_until`; `410` once ended |
 | `GET /v1/spend?since=<RFC 3339>` | operator | `200` spend report (see [Spend report](#spend-report)); a client token answers `403` |
-| `GET /v1/health` | none | `200` or `503` with one boolean per setting; `phoenixnap`, `latitude` and `aws` are `null` when the Worker has no settings for that provider and no class needs them, and `operator` when `OPERATOR_TOKEN_SHA256` is unset |
+| `GET /v1/classes` | operator or client | `200` caps and the classes the caller may see (see [Inspection](#inspection)) |
+| `GET /v1/runs?state=active\|all&since=<RFC 3339>` | operator or client | `200` the runs the caller may see, newest first (see [Inspection](#inspection)) |
+| `GET /v1/health` | none | `200` or `503` with the build `version` and one boolean per setting; `phoenixnap`, `latitude` and `aws` are `null` when the Worker has no settings for that provider and no class needs them, and `operator` when `OPERATOR_TOKEN_SHA256` is unset |
 
 Bodies:
 
@@ -192,11 +194,28 @@ bills; the config is refused otherwise. The requirements are:
   instance store of at least that many GB in all; HDD instance store never matches
 - `min_network_gbps`: the least baseline bandwidth of the default network card, which is
   all one network interface can use, optional
+- `allow_burstable`: `false` unless set, so burstable (T) types are left out. When set, the
+  T3, T3a and T4g types that meet the other requirements match, the families whose Linux
+  surplus credit rate the Worker knows ($0.05 per vCPU-hour for T3 and T3a, $0.04 for T4g)
+  and that `infra/aws-machines` grants; T2, T8i, T9g and any other T family never match.
+  Unlimited mode, the default for those families, bills a T type that runs above its
+  baseline after its earned credits run out, so the class's `price_per_hour_usd` must also
+  cover the most any matched type bills in surplus credits with every vCPU busy. AWS does
+  not bill those credits as they accrue: it charges them when the instance stops or ends or
+  leaves unlimited mode, or at the end of an hour once the surplus passes what the type can
+  earn in 24 hours (about six hours of full use on a new `t3.medium`), so one charge can
+  hold several hours of them; the run's spend still counts every hour. The launch template
+  sets no credit mode, so a T instance takes the account's default for its family in the
+  region. If that was changed to `standard`, a new T3, T3a or T4g starts with no credits
+  and runs at its baseline (20% of each vCPU on a `t3.medium`), which can miss the
+  heartbeat deadline on a busy boot; check with `aws ec2 get-default-credit-specification
+  --region us-east-1 --instance-family t3` (and `t3a`, `t4g`) before rolling out a
+  burstable class
 - `allow_bare_metal` and `allow_accelerators`: `false` unless set, so metal types and types
   with GPUs, FPGAs, Inferentia or Trainium are left out
 - `exclude_types`: patterns such as `c5*` or `*.metal*` (`*` is any run of characters)
 
-Burstable (T) and previous-generation types never match. The Worker expands the
+Previous-generation types never match. The Worker expands the
 requirements at config load against the committed catalog of its region,
 `crates/cloudlease-machines/catalog/aws-<region>.tsv`: every current-generation type with
 Spot that meets them, in every zone of the region's `aws_launch` entry that offers it, is
@@ -230,37 +249,43 @@ limit for an instant fleet and 300 for the other fleet types, so the Worker keep
 
 The committed config in `wrangler.jsonc` keeps its AWS classes in four class vars (see
 Configuration). `MACHINES_CLASSES_AWS` holds `aws-4c` through `aws-192c` (4, 8, 16, 32, 48,
-64 and 96 vCPUs, and 128 to 192), x86_64 or Graviton, with at least 2 GiB per vCPU, and SSD
-instance store or none. `MACHINES_CLASSES_AWS_NVME` holds
+64 and 96 vCPUs, and 128 to 192), x86_64 or Graviton, with at least 2 GiB per vCPU, SSD
+instance store or none, and a 50 GiB gp3 root. `MACHINES_CLASSES_AWS_NVME` holds
 `aws-8c-nvme` through `aws-192c-nvme` with at least 400, 800, 1,600, 2,400, 3,500 and 5,000
-GB of local NVMe SSD (the 64 vCPU class takes 48 to 64 vCPUs). Every committed AWS class has
-a 200 GiB gp3 root at its baseline, room for a Rust toolchain, the cargo registry and a
-target dir, for $0.03 an hour with the address, and may live 12 hours. A test keeps every
-root at 150 GiB or more, and checks that each x86 compute class of 16 to 96 vCPUs offers
-`c8a`, `c7a`, `c7i` and `m7a` pools, so one family short of Spot capacity never stalls it.
+GB of local NVMe SSD (the 64 vCPU class takes 48 to 64 vCPUs), and a 40 GiB root.
 `MACHINES_CLASSES_AWS_X86` and `MACHINES_CLASSES_AWS_X86_NVME` hold the same classes on
 x86_64 only, named with `-x86`, for jobs that run x86 binaries.
 `MACHINES_CLASSES_AWS_X86_NVME` also holds `aws-96c-nvme-100g-x86`, 96 vCPUs with at least
 30,000 GB of NVMe and 100 Gbps, which is `i3en.24xlarge` (`i7ie` is left out for its price)
 at a Spot max of $3.20. Each of the other classes meets 41 to 285 pools in us-east-1f, 1b
-and 1d; `cargo test -p cloudlease-machines --test wrangler_config -- --nocapture` prints
+and 1d. `MACHINES_CLASSES_AWS` also holds `aws-2c` for tiny and idle jobs: 2 vCPUs with 4
+to 8 GiB, which allows the burstable `t3`, `t3a` and `t4g` types beside the c and m
+larges and others such as `im4gn.large` (193 pools), at a Spot max of $0.06. Its $0.18 price counts both vCPUs at the surplus
+credit rate as well, so the Worker's spend overstates an idle machine's bill several times
+over. `cargo test -p cloudlease-machines --test wrangler_config -- --nocapture` prints
 each class's pools. Check the max prices with `aws ec2 describe-spot-price-history` before
 a run.
 
-The committed `HOURLY_SPEND_CAP_CENTS` (1200), `run_spend_cap_usd` ($120),
-`max_run_hours` (12) and `max_machines_per_run` (4) are the live limits, sized for overnight
-pools, and the deploy uses the committed file as is. `HOURLY_SPEND_CAP_CENTS` is a rate, in
-cents per hour, over every machine not yet confirmed gone across all runs, so at 1200 the
-Worker refuses a create that would take the machines held past $12.00 an hour with
-`spend_cap_reached`: one machine of any class fits, including the 192 vCPU classes at $8.03
-and $8.53, as do two `aws-96c` at $5.03. A class above either cap must set
-`needs_raised_cap`, and a run on one first commits higher caps, drops the mark from each class
-the new caps admit, and deploys that commit; a mark left on a class that fits fails the
-config, and health answers `503`. `run_spend_cap_usd` is a total, the most one run may spend,
-and is the run's cap when its create sends no `spend_cap_cents`; a client may ask for less but
-never more, and homebased's `--spend-cap` does. Ten hours of two `aws-64c` at $3.63 need
-$72.60 of it; a run whose total covers less ends with reason `spend_cap` when it runs out.
-AWS class prices are Spot maxima, so a run often accrues about twice what AWS bills.
+The committed `HOURLY_SPEND_CAP_CENTS` (600) and `run_spend_cap_usd` ($12) are the live
+limits, and the deploy uses the committed file as is. `HOURLY_SPEND_CAP_CENTS` is a rate, in
+cents per hour, over every machine not yet confirmed gone, so at 600 the Worker refuses
+every class above $6.00 an hour with `spend_cap_reached`. The four 192 vCPU classes
+(`aws-192c` and `aws-192c-x86` at $8.02, `aws-192c-nvme` and `aws-192c-nvme-x86` at $8.51)
+are above it and set `needs_raised_cap`. A run on one first commits a higher hourly cap,
+and `run_spend_cap_usd` too for more than an hour, drops the mark from each class the new
+caps admit, and deploys that commit; a mark left on a class that fits fails the config, and
+health answers `503`. `run_spend_cap_usd` is a total, the most one run may spend, and is the
+run's cap when its create sends no `spend_cap_cents`; a client may ask for less but never
+more. One `aws-96c` at $5.02 an
+hour needs an hourly cap of at least 502, and a two hour run of it needs a total of at least
+$10.04, from `run_spend_cap_usd` or the run's `spend_cap_cents`; a run whose total covers
+only one hour ends with reason `spend_cap` after about an hour.
+
+A raise to 1200 cents an hour, $120 a run, 12 hour runs and 4 machines a run is pending
+approval, together with the overnight classes (`do-c16`, `do-c32`, `pnap-s3-medium` and
+`pnap-d3-c3-large`, a 12 hour `max_hours` and a 200 GiB AWS root). Both were reverted from
+master before they were deployed; reverting those reverts (`git log --grep overnight`)
+and deleting this paragraph brings them back.
 
 A build refuses a config in another build's form, such as AWS classes that name their own
 zones and launch template or a `class_vars` var left unset: health answers `503`, and
@@ -409,8 +434,8 @@ started billing increment is billed in full:
   alarm and renew applies a saved end to any lease still live, so a shutdown cut short
   partway resumes and no lease of an ended run renews.
 - **Cap versus deadline**: a run is admitted whatever its cap and deadline, so a cap below
-  `price_per_hour` times the time to its deadline ends the run early: $4.50 at $1.96 an hour
-  lasts 137.7 minutes of a 165 minute run. A client that sends `min_runtime_secs` has each
+  `price_per_hour` times the time to its deadline ends the run early: $3.00 at $1.96 an hour
+  lasts 91.8 minutes of a 115 minute run. A client that sends `min_runtime_secs` has each
   create checked against the cap that is left, as above; one that does not learns only from
   the `spend_cap` release.
 - **What a cap covers**: each machine is counted until cleanup confirms it gone, which runs
@@ -436,8 +461,8 @@ client starts a new run.
 ## Spend report
 
 `GET /v1/spend?since=<RFC 3339>` reports what every run's machines accrued from `since` to
-now, as the caps count it, so it covers machines already gone and leads the providers' own
-billing by hours. It counts what the class price includes (the AWS root volume and IPv4
+now, as the caps count it (`cloudlease machines spend [--since <time>]` prints it), so it
+covers machines already gone and leads the providers' own billing by hours. It counts what the class price includes (the AWS root volume and IPv4
 address among it) and nothing else, such as egress. `since` may not be in the future.
 
 Run objects cannot be listed, so the `RunIndex` object records each run before it admits a
@@ -446,8 +471,11 @@ create failed to. A create the index does not take answers `500` and is retried 
 client. **Runs created before the index was deployed (2026-12-02) are not in it**; their
 spend is missing until they end, at most `max_run_hours` plus cleanup later.
 
-The route asks each indexed run that was not yet released at `since`, six at a time and
-each for at most 5 seconds. A run's spend within the window is the increments of each
+The route asks each indexed run that was not yet released at `since`, newest first, six at a
+time and each for at most 5 seconds, all within 20 seconds (plus at most 5 seconds to mark
+newly released runs in the index); a run not asked by then is listed as unanswered, so a
+partial report still arrives before a 30 second client timeout. A run's spend within the
+window is the increments of each
 machine's billing that started in it: a phoenixNAP server's hour that started before `since`
 is not counted, and a window that starts before the run's create gives the run's whole
 spend. The answer:
@@ -459,23 +487,163 @@ spend. The answer:
   "complete": true,
   "providers": [
     {"provider": "aws", "accrued_usd": "6.420000", "per_hour_usd": "3.210000",
+     "actual_accrued_usd": "2.871400", "actual_per_hour_usd": "1.402000",
      "runs": 3, "unanswered": 0, "complete": true}
   ],
   "runs": [
     {"run_id": "run_…", "app": "homebased", "name": "blob-beam", "class": "aws-96c-nvme",
      "provider": "aws", "state": "open", "created_at": "…", "ended_at": null,
-     "accrued_usd": "6.420000", "per_hour_usd": "3.210000"}
+     "accrued_usd": "6.420000", "per_hour_usd": "3.210000",
+     "actual_accrued_usd": "2.871400", "actual_per_hour_usd": "1.402000"}
   ],
   "unanswered": []
 }
 ```
 
 Amounts are exact dollar strings with six decimals. `per_hour_usd` is the class price of
-each machine not yet confirmed gone. `ended_at` is when a released run's last machine was
+each machine admitted by the window's end and not yet confirmed gone. `actual_accrued_usd` and `actual_per_hour_usd`, for AWS
+only, are what EC2 bills over the same window (see [Actual AWS cost](#actual-aws-cost)), and
+are absent whenever any machine counted lacks a known price. `ended_at` is when a released run's last machine was
 confirmed gone, or its end when that is later. A run that fails or does not answer in time
 is listed in `unanswered` with the error, its provider's `complete` and the report's are
 `false`, and nothing of it is in the totals. A report marks the runs it found released in
 the index, so later windows that start after their end skip them.
+
+## Actual AWS cost
+
+Every cap counts an AWS machine at its class's `price_per_hour_usd`, a ceiling the Spot max
+price guarantees. Beside that ceiling the Worker reports what EC2 actually bills for each
+Spot machine, for reports only: no cap, permit or admission ever reads it.
+
+The run object records the pool (instance type and zone) EC2 launched each machine in, reads
+that pool's Spot price on its next alarm pass (within about two minutes; the create never
+waits on it), and once the machine is confirmed gone reads the pool's price history over
+its whole life with `ec2:DescribeSpotPriceHistory` (Linux/UNIX).
+The bill follows AWS's Linux Spot billing: every started second with a 60 second minimum,
+each instance hour at the Spot price in effect when that hour started (EC2's price change at
+or before it, or its earliest change when none precedes it), summed and rounded up to the
+micro-dollar once, plus the class's root volume and public IPv4 address for the whole life
+by the started second. A machine EC2 interrupts in its first hour bills only that overhead,
+and one refused for stock bills nothing. Burstable surplus credits and data sent to the
+internet are not counted.
+
+The figure is close to EC2's bill rather than equal to it. A machine counts from its
+admission, before EC2 starts it, until cleanup confirms it gone, after EC2 stops billing it,
+so it runs over by the boot and cleanup time, seconds to minutes; the first instance hour
+is priced from the admission time. The overhead uses the class's conservative rate (a 28
+day month at us-east-1 prices), a little above what a longer month bills.
+
+A lease of an AWS run carries `spot` once its pool is known:
+
+```json
+"spot": {"instance_type": "c7g.4xlarge", "availability_zone": "us-east-1a",
+         "spot_price_per_hour_usd": "0.015000", "overhead_per_hour_usd": "0.007381",
+         "actual_cost_usd": "0.011190", "finalized": false}
+```
+
+`spot_price_per_hour_usd` is the price read after launch while the machine lives (it is not
+refreshed, so a pool price that moved since shows only once the machine is gone), then the
+price in effect when it was gone, and is absent when no price was read. `actual_cost_usd`
+and a report's `actual_per_hour_usd` are estimates at that launch price until the price
+history is read; then `finalized` turns `true`, and the prices are settled within the
+limits above.
+A run adds `accrued_usd`, its ceiling spend so far, and for AWS `actual_cost_usd` and
+`actual_cost_final` (whether every machine's prices are settled). The spend report's runs and
+providers, and the runs listing, add `actual_accrued_usd` and `actual_per_hour_usd` for AWS
+over the same window as `accrued_usd`.
+
+A failed read never holds up a launch, a release or a permit, and an alarm pass makes at
+most one price read: a single attempt that gives up after 20 seconds, across all its pages.
+Gone machines are read first, then machines never read, then failing ones in turn, oldest
+retry first. A failing launch price read retries 10 minutes later; a failing history read
+is tried at most six times, 10 minutes apart, then the launch price stays the estimate.
+A refused read (`UnauthorizedOperation`) stops every read of that machine: the Worker logs a
+warning naming `ec2:DescribeSpotPriceHistory`. A machine whose price was never read has no
+actual cost, and neither then does its run or provider: an actual figure is never a partial
+sum. A report window needs prices only for the machines that lived in it.
+Other providers, and AWS machines launched before this tracking, have none either.
+
+## Inspection
+
+`GET /v1/classes` and `GET /v1/runs` take the operator token or a client token. The
+operator sees every class and every run; a client token sees only the classes its app may
+use and its app's own runs, and its runs report never asks, or names, another app's run.
+Both answers, and `GET /v1/health`, carry the Worker's build `version`: the package version
+and the commit `build.rs` stamped at compile time, such as `0.1.0+8fb99fd95616`, with
+`-dirty` when tracked files differed from that commit, or the package version alone when
+built outside a git checkout.
+
+From a shell, `cloudlease machines classes` and `cloudlease machines runs [--all] [--since
+<time>]` read these routes with the token in `[machines]` of the CLI's config, and
+`cloudlease status` checks `GET /v1/health` and both reports at once
+(`crates/cloudlease-cli/README.md`).
+
+`GET /v1/classes` answers the configured caps and each class, by name:
+
+```json
+{
+  "version": "0.1.0+8fb99fd95616",
+  "api_base": "https://machines.example.com",
+  "scope": {"role": "client", "app": "homebased"},
+  "caps": {"hourly_spend_cap_cents": 2000, "run_spend_cap_usd": "25.000000",
+           "max_run_hours": 24, "max_machines_per_run": 64, "heartbeat_ttl_secs": 180},
+  "classes": [
+    {"name": "do-c16", "provider": "digitalocean",
+     "specs": {"region": "nyc3", "size": "c-16", "image": "ubuntu-24-04-x64"},
+     "price_per_hour_usd": "0.500000", "max_hours": 12, "needs_raised_cap": false,
+     "boot_grace_secs": 480, "apps": ["homebased"]}
+  ]
+}
+```
+
+`scope` is `{"role": "operator"}` for the operator token, whose classes list every app that
+may use each. `hourly_spend_cap_cents` is the configured `HOURLY_SPEND_CAP_CENTS` the classes
+were checked against; the gate's override may hold the live cap lower. `specs` follows
+`provider`: `region`, `size` and `image` for DigitalOcean; `server_type`, `locations` and
+`os` for phoenixNAP; `plan`, `sites` and `operating_system` for Latitude.sh; and for AWS the
+requirements (`architectures`, `vcpus` and `memory_gib` as `{min, max}`, `local_storage` as
+`{"mode": "any" | "excluded" | "required", "min_total_gb"?}`, `min_network_gbps`,
+`allow_burstable`, `allow_bare_metal`, `allow_accelerators`, `exclude_types`) with what they
+expand to (`instance_types`, `zones`, the `pools` count), `root_volume_gib` and
+`spot_max_price_usd`. `boot_grace_secs` is cut to the class's `max_hours`, as a lease's is.
+
+`GET /v1/runs` lists `state=active` runs by default: each the run index does not mark
+released, whose run object says it is `open` or `releasing`. `state=all` lists every run that
+may have had a machine since `since`, released or not; `since` defaults to a day ago, may not
+be in the future, and is refused with `state=active`. Any other `state` answers
+`400 invalid_request`. Each run object is asked as the spend report asks it, newest first,
+six at a time, each for at most 5 seconds and all within 20 seconds:
+
+```json
+{
+  "version": "0.1.0+8fb99fd95616",
+  "scope": {"role": "operator"},
+  "filter": {"state": "all", "since": "2026-12-06T16:00:00Z"},
+  "as_of": "2026-12-07T16:00:00.123Z",
+  "complete": true,
+  "runs": [
+    {"run_id": "run_…", "app": "homebased", "name": "blob-beam", "class": "aws-96c-nvme",
+     "provider": "aws", "state": "open", "created_at": "…", "ended_at": null,
+     "accrued_usd": "6.420000", "per_hour_usd": "3.210000", "actual_accrued_usd": "2.871400",
+     "actual_per_hour_usd": "1.402000", "deadline_at": "…",
+     "max_machines": 4, "live_machines": 2, "spend_cap_usd": "25.000000"}
+  ],
+  "unanswered": []
+}
+```
+
+Every run object counts `accrued_usd` up to the report's `as_of`, so no charge after it is
+in the report. `state` checks the run's deadline against `as_of` on the record the run object
+holds when it answers, a moment after `as_of`: an explicit release made meanwhile shows
+`released` with an `ended_at` just past `as_of` and drops out of the active list, while a run
+whose deadline passes right after `as_of` still shows `open`. A run whose answer shows it
+ended before `since` is left out, even while the index has yet to mark it released.
+`accrued_usd` is what the run's machines were billed from its creation until `as_of`.
+`live_machines` counts the machines that take one of the run's `max_machines`: pending
+creates and leases whose resources may still exist. A run that fails or does not answer in
+time is listed in `unanswered` whatever its state, and `complete` is `false`. Like the spend
+report, the listing marks the runs it found released in the index, and it misses runs created
+before the index was deployed.
 
 ## Alerts
 
@@ -487,11 +655,13 @@ the Worker log either way:
 - a provider create failure, once per run (priority 3)
 - a sweep deleting a resource whose lease no run had already ended, which means it leaked
   (priority 3)
-- a run object failing to answer the sweep (priority 3), a provider the sweep cannot list
-  (priority 4), a resource the sweep fails to delete or still finds after its delete, such
-  as one whose provider refuses the delete (priority 4), or the sweep failing outright for
-  another reason (priority 4), on the third
-  sweep in a row and then hourly (the `Monitor` object counts the streaks). A provider whose
+- a run object failing to answer the sweep (priority 3), a resource the sweep fails to
+  delete or still finds after its delete, such as one whose provider refuses the delete
+  (priority 4), or — while the `Gate` holds at least one permit (a machine may be running) —
+  a provider the sweep cannot list (priority 4) or the sweep failing outright for another
+  reason (priority 4), on the third sweep in a row and then hourly (the `Monitor` object
+  counts the streaks). When no permits are held (nothing is running), provider list failures
+  and sweep-level failures only log and send no ntfy notifications. A provider whose
   settings are broken, such as a missing DigitalOcean token or one AWS secret set without
   the other, counts as one the sweep cannot list, since it may still have machines; its
   classes are refused with `400 unknown_class`, and the sweep returns no permit while it
@@ -513,7 +683,7 @@ alarm for every priority 5 message.
 | `CLIENT_TOKENS` | secret | JSON `{app: sha256 hex of its client token}` |
 | `NTFY_URL` | secret | the alert topic URL |
 | `NTFY_TOKEN` | secret, optional | an ntfy access token |
-| `OPERATOR_TOKEN_SHA256` | secret, optional | the sha256 hex of the operator token, the bearer of `GET /v1/spend`; without it the route refuses every caller |
+| `OPERATOR_TOKEN_SHA256` | secret, optional | the sha256 hex of the operator token, the read-only bearer of `GET /v1/spend`, `GET /v1/classes` and `GET /v1/runs`; without it the spend report refuses every caller and the other two answer client tokens only |
 | `CLOUDLEASE_TAG_PREFIX` | var | the tag prefix; no other cloudlease app may share it |
 | `HOURLY_SPEND_CAP_CENTS` | var | the hourly cap, default 100 |
 | `MACHINES_CONFIG` | var, JSON | `api_base`, `max_run_hours`, `max_machines_per_run`, `run_spend_cap_usd`, `heartbeat_ttl_secs` (default 180, at least 60), `boot_grace_secs` (the boot grace of DigitalOcean classes, default 480, at least the heartbeat window), `aws_launch` (by region, see AWS), `class_vars`, `classes` and the classes each app may use |

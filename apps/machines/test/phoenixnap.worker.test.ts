@@ -354,6 +354,8 @@ describe("phoenixNAP machines in miniflare", () => {
   });
 
   it("still sweeps DigitalOcean while phoenixNAP fails to list, and alerts per provider", async () => {
+    const run = await createRun();
+    await createMachine(run, "hb-pnap-unlisted-active");
     const past = Math.floor(Date.now() / 1000) - 10;
     digitalocean.addDroplet(7101, doTags("run_000000000000000000000000", 1, "droplet", past, "clm"));
     pnap.failLists = true;

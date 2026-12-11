@@ -22,14 +22,15 @@ use cloudlease_provider::aws::{
     Architecture, AvailabilityZone, AwsRegion, InstanceType, LaunchImage, MAX_LAUNCH_POOLS,
     SpotPool,
 };
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::provider::AwsZone;
+use crate::{money::MicroUsd, provider::AwsZone};
 
 const US_EAST_1: &str = include_str!("../catalog/aws-us-east-1.tsv");
 
 /// An inclusive range of whole units with an optional top, such as vCPUs
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct Range {
     min: u32,
     max: Option<u32>,
@@ -62,9 +63,23 @@ impl Range {
     }
 }
 
+impl<'de> Deserialize<'de> for Range {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            min: u32,
+            max: Option<u32>,
+        }
+
+        let raw = Raw::deserialize(deserializer)?;
+        Self::new(raw.min, raw.max).map_err(serde::de::Error::custom)
+    }
+}
+
 /// The instance store a class needs; disks must be SSD wherever a class allows them, since
 /// the boot helper stripes them into build scratch
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
 pub enum LocalStorage {
     /// Only types without instance store
     Excluded,
@@ -134,8 +149,9 @@ fn glob(pattern: &[u8], name: &[u8]) -> bool {
 
 /// What a job needs from an AWS machine
 ///
-/// Burstable (T) types, previous generations and HDD instance store never match. Bare metal
-/// and accelerators (GPUs, FPGAs, Inferentia, Trainium) match only when a class allows them.
+/// Previous generations and HDD instance store never match. Burstable (T) types of a family
+/// with a known surplus credit rate (T3, T3a and T4g), bare metal and accelerators (GPUs,
+/// FPGAs, Inferentia, Trainium) match only when a class allows them.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Requirements {
     architectures: BTreeSet<Architecture>,
@@ -143,6 +159,7 @@ pub struct Requirements {
     memory_gib: Range,
     local_storage: LocalStorage,
     min_network_gbps: Option<NonZeroU32>,
+    burstable: bool,
     bare_metal: bool,
     accelerators: bool,
     excluded: Vec<TypePattern>,
@@ -180,6 +197,8 @@ pub struct RequirementsParts {
     pub local_storage: LocalStorage,
     /// The least baseline network bandwidth, in Gbps
     pub min_network_gbps: Option<NonZeroU32>,
+    /// Whether burstable (T) types of a family with a known surplus credit rate match
+    pub burstable: bool,
     /// Whether bare metal types match
     pub bare_metal: bool,
     /// Whether types with accelerators match
@@ -205,6 +224,7 @@ impl Requirements {
             memory_gib: parts.memory_gib,
             local_storage: parts.local_storage,
             min_network_gbps: parts.min_network_gbps,
+            burstable: parts.burstable,
             bare_metal: parts.bare_metal,
             accelerators: parts.accelerators,
             excluded: parts.excluded,
@@ -215,6 +235,54 @@ impl Requirements {
     #[must_use]
     pub const fn architectures(&self) -> &BTreeSet<Architecture> {
         &self.architectures
+    }
+
+    /// Returns the vCPUs
+    #[must_use]
+    pub const fn vcpus(&self) -> Range {
+        self.vcpus
+    }
+
+    /// Returns the memory, in GiB
+    #[must_use]
+    pub const fn memory_gib(&self) -> Range {
+        self.memory_gib
+    }
+
+    /// Returns the instance store
+    #[must_use]
+    pub const fn local_storage(&self) -> LocalStorage {
+        self.local_storage
+    }
+
+    /// Returns the least baseline network bandwidth, in Gbps
+    #[must_use]
+    pub const fn min_network_gbps(&self) -> Option<NonZeroU32> {
+        self.min_network_gbps
+    }
+
+    /// Reports whether burstable (T) types of a family with a known surplus credit rate match
+    #[must_use]
+    pub const fn burstable(&self) -> bool {
+        self.burstable
+    }
+
+    /// Reports whether bare metal types match
+    #[must_use]
+    pub const fn bare_metal(&self) -> bool {
+        self.bare_metal
+    }
+
+    /// Reports whether types with accelerators match
+    #[must_use]
+    pub const fn accelerators(&self) -> bool {
+        self.accelerators
+    }
+
+    /// Returns the types that never match: the class's own patterns, then its region's
+    #[must_use]
+    pub fn excluded(&self) -> &[TypePattern] {
+        &self.excluded
     }
 
     fn matches(&self, offered: &CatalogType) -> bool {
@@ -230,13 +298,19 @@ impl Requirements {
             offered.network_milli_gbps >= u64::from(min.get()).saturating_mul(1_000)
         });
         let name = offered.name.as_str();
+        let burstable = match offered.burstable {
+            Burstable::Fixed => true,
+            Burstable::Credits { .. } => self.burstable,
+            // a rate the Worker does not know cannot be counted in the class's price
+            Burstable::Unpriced => false,
+        };
 
         self.architectures.contains(&offered.architecture)
             && self.vcpus.contains(u64::from(offered.vcpus))
             && self.memory_fits(offered.memory_mib)
             && storage
             && network
-            && !offered.burstable
+            && burstable
             && (self.bare_metal || !offered.bare_metal)
             && (self.accelerators || !offered.accelerator)
             && !self.excluded.iter().any(|pattern| pattern.matches(name))
@@ -260,6 +334,47 @@ enum Storage {
     Other,
 }
 
+/// Whether a type bills surplus CPU credits beyond its Spot price
+///
+/// A burstable (T) type in unlimited mode, the default for T3, T3a and T4g, bills each vCPU
+/// that runs above its baseline after its earned credits run out, on top of the instance.
+/// Only the families whose Linux rate is listed here can match a class.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Burstable {
+    /// Not burstable: the instance price is all it bills
+    Fixed,
+    /// A burstable family and the most it bills per vCPU-hour in surplus credits
+    Credits { per_vcpu_hour: MicroUsd },
+    /// A burstable family with no rate here, such as T2, T8i or T9g
+    Unpriced,
+}
+
+impl Burstable {
+    // AWS's Linux surplus credit rates: $0.05 per vCPU-hour for T3 and T3a, $0.04 for T4g
+    fn of_family(name: &str) -> Self {
+        let family = name.split_once('.').map_or(name, |(family, _)| family);
+        match family {
+            "t3" | "t3a" => Self::Credits {
+                per_vcpu_hour: MicroUsd::new(50_000),
+            },
+            "t4g" => Self::Credits {
+                per_vcpu_hour: MicroUsd::new(40_000),
+            },
+            _ => Self::Unpriced,
+        }
+    }
+}
+
+/// The Spot pools a class's requirements meet, and what they may bill beyond the Spot price
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Expansion {
+    /// Every pool, types with the fewest vCPUs and least memory first, each in the zones' order
+    pub pools: Vec<SpotPool>,
+    /// The most any pool's type bills per hour in surplus credits, every vCPU running above
+    /// its baseline; zero when no burstable type matched
+    pub surplus_credits_per_hour: MicroUsd,
+}
+
 /// One instance type of a region, and the zones that offer it
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct CatalogType {
@@ -269,7 +384,7 @@ struct CatalogType {
     memory_mib: u64,
     storage: Storage,
     network_milli_gbps: u64,
-    burstable: bool,
+    burstable: Burstable,
     bare_metal: bool,
     accelerator: bool,
     // zone suffixes such as `a`, appended to the region's name
@@ -390,7 +505,7 @@ impl Catalog {
 
     /// Returns every pool that meets `requirements` in `zones`, each launching the image of
     /// its type's architecture: types with the fewest vCPUs and least memory first, each in
-    /// the zones' order
+    /// the zones' order; and the most a matched burstable type bills in surplus credits
     ///
     /// # Errors
     ///
@@ -401,7 +516,7 @@ impl Catalog {
         requirements: &Requirements,
         zones: &[AwsZone],
         images: &[LaunchImage],
-    ) -> Result<Vec<SpotPool>, CatalogError> {
+    ) -> Result<Expansion, CatalogError> {
         let image = |architecture| {
             images
                 .iter()
@@ -425,6 +540,7 @@ impl Catalog {
         });
         let mut pools = Vec::new();
         let mut types = 0;
+        let mut surplus_credits_per_hour = MicroUsd::ZERO;
         for offered in matching {
             let Some(image) = image(offered.architecture) else {
                 continue;
@@ -440,7 +556,13 @@ impl Catalog {
                     });
                 }
             }
-            types += usize::from(pools.len() > before);
+            if pools.len() > before {
+                types += 1;
+                if let Burstable::Credits { per_vcpu_hour } = offered.burstable {
+                    let surplus = MicroUsd::new(per_vcpu_hour.micros() * u64::from(offered.vcpus));
+                    surplus_credits_per_hour = surplus_credits_per_hour.max(surplus);
+                }
+            }
         }
 
         let zones = zones
@@ -459,7 +581,10 @@ impl Catalog {
                 types,
                 zones,
             }),
-            Some(_) => Ok(pools),
+            Some(_) => Ok(Expansion {
+                pools,
+                surplus_credits_per_hour,
+            }),
         }
     }
 }
@@ -470,6 +595,12 @@ impl CatalogType {
             .strip_prefix(region)
             .is_some_and(|suffix| self.zones.iter().any(|offered| offered == suffix))
     }
+}
+
+// T2, T3, T4g, T8i and the like: a `t` then a generation digit, which leaves out Trainium (trn)
+fn is_t_family(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next() == Some('t') && chars.next().is_some_and(|c| c.is_ascii_digit())
 }
 
 fn parse_line(line: &str) -> Result<CatalogType, &'static str> {
@@ -500,6 +631,13 @@ fn parse_line(line: &str) -> Result<CatalogType, &'static str> {
         None => return Err("storage is `none` or `<disks>:<GB>`"),
     };
 
+    // a T row without the flag would match as fixed and bill credits no class price counts
+    let burstable = match (flags.contains(&"burstable"), is_t_family(name)) {
+        (true, true) => Burstable::of_family(name),
+        (false, false) => Burstable::Fixed,
+        _ => return Err("T types, and only T types, are flagged burstable"),
+    };
+
     Ok(CatalogType {
         name: InstanceType::parse(name).map_err(|_| "bad instance type")?,
         architecture: Architecture::from_ec2(architecture).ok_or("bad architecture")?,
@@ -507,7 +645,7 @@ fn parse_line(line: &str) -> Result<CatalogType, &'static str> {
         memory_mib: memory_mib.parse().map_err(|_| "bad memory")?,
         storage,
         network_milli_gbps: milli(network).ok_or("bad network bandwidth")?,
-        burstable: flags.contains(&"burstable"),
+        burstable,
         bare_metal: flags.contains(&"metal"),
         accelerator: flags.contains(&"accelerator"),
         zones: zones.split(',').map(str::to_owned).collect(),
@@ -540,6 +678,7 @@ mod tests {
     use super::{
         Catalog, CatalogError, LocalStorage, Range, Requirements, RequirementsParts, TypePattern,
     };
+    use crate::money::MicroUsd;
     use crate::provider::AwsZone;
 
     const FIXTURE: &str = "\
@@ -552,7 +691,11 @@ d3en.12xlarge\tx86_64\t48\t196608\thdd:335520\t75\t-\ta,b,c,d
 i7ie.6xlarge\tx86_64\t24\t196608\tssd:15000\t25.0\t-\ta,b,c,d,f
 i4i.metal\tx86_64\t128\t1048576\tssd:30000\t75\tmetal\ta,b,c,d,f
 p5.4xlarge\tx86_64\t16\t262144\tssd:3800\t100.0\taccelerator\ta,b,c,d,e,f
+t2.2xlarge\tx86_64\t8\t32768\tnone\t1.0\tburstable\ta,b,c,d,e,f
 t3.2xlarge\tx86_64\t8\t32768\tnone\t0.512\tburstable\ta,b,c,d,f
+t3.medium\tx86_64\t2\t4096\tnone\t0.256\tburstable\ta,b,c,d,f
+t3.xlarge\tx86_64\t4\t16384\tnone\t0.512\tburstable\tc
+t4g.xlarge\tarm64\t4\t16384\tnone\t0.512\tburstable\tb,f
 z1d.12xlarge\tx86_64\t48\t393216\tssd:1800\t25.0\t-\ta,b,c
 ";
 
@@ -593,6 +736,7 @@ z1d.12xlarge\tx86_64\t48\t393216\tssd:1800\t25.0\t-\ta,b,c
             memory_gib: Range::new(0, None).unwrap(),
             local_storage: LocalStorage::Any,
             min_network_gbps: None,
+            burstable: false,
             bare_metal: false,
             accelerators: false,
             excluded: Vec::new(),
@@ -603,6 +747,7 @@ z1d.12xlarge\tx86_64\t48\t393216\tssd:1800\t25.0\t-\ta,b,c
         let requirements = Requirements::new(parts).unwrap();
         Ok(catalog()
             .pools(&requirements, &zones(), &images())?
+            .pools
             .iter()
             .map(|pool| {
                 format!(
@@ -705,6 +850,64 @@ z1d.12xlarge\tx86_64\t48\t393216\tssd:1800\t25.0\t-\ta,b,c
             }),
             ["i4i.metal"]
         );
+        // burstable types match only when allowed, and only a family with a known surplus
+        // credit rate: t3.2xlarge but never t2.2xlarge
+        let eight_vcpus = |burstable: bool| RequirementsParts {
+            vcpus: Range::new(8, Some(8)).unwrap(),
+            burstable,
+            ..parts()
+        };
+        assert_eq!(types(eight_vcpus(true)), ["t3.2xlarge"]);
+        assert!(matches!(
+            pools(eight_vcpus(false)),
+            Err(CatalogError::NoPools { .. })
+        ));
+        // and the expansion counts its 8 vCPUs at $0.05 of surplus credits each
+        let expansion = |burstable: bool| {
+            let requirements = Requirements::new(RequirementsParts {
+                vcpus: Range::new(8, Some(96)).unwrap(),
+                ..eight_vcpus(burstable)
+            })
+            .unwrap();
+            catalog()
+                .pools(&requirements, &zones(), &images())
+                .unwrap()
+                .surplus_credits_per_hour
+        };
+        assert_eq!(expansion(true), MicroUsd::new(400_000));
+        assert_eq!(expansion(false), MicroUsd::ZERO);
+
+        // the allowance is the dearest type with a pool: t4g.xlarge's 4 vCPUs at $0.04, not
+        // t3.xlarge's at $0.05, which no launch zone offers
+        let small = Requirements::new(RequirementsParts {
+            vcpus: Range::new(1, Some(4)).unwrap(),
+            burstable: true,
+            ..parts()
+        })
+        .unwrap();
+        let small = catalog().pools(&small, &zones(), &images()).unwrap();
+        let pools: Vec<String> = small
+            .pools
+            .iter()
+            .map(|pool| {
+                format!(
+                    "{}@{}",
+                    pool.instance_type.as_str(),
+                    pool.availability_zone.as_str()
+                )
+            })
+            .collect();
+        assert_eq!(
+            pools,
+            [
+                "t3.medium@us-east-1f",
+                "t3.medium@us-east-1b",
+                "t3.medium@us-east-1d",
+                "t4g.xlarge@us-east-1f",
+                "t4g.xlarge@us-east-1b",
+            ]
+        );
+        assert_eq!(small.surplus_credits_per_hour, MicroUsd::new(160_000));
     }
 
     #[test]
@@ -771,5 +974,12 @@ z1d.12xlarge\tx86_64\t48\t393216\tssd:1800\t25.0\t-\ta,b,c
         assert!(
             Catalog::parse("us-east-1", "# from x on 2026-12-01\nc7a.large\tx86_64\t2").is_err()
         );
+        // a T row must carry the burstable flag, and only a T row may
+        let row =
+            |line: &str| Catalog::parse("us-east-1", &format!("# from x on 2026-12-01\n{line}"));
+        assert!(row("t3.medium\tx86_64\t2\t4096\tnone\t0.256\tburstable\ta").is_ok());
+        assert!(row("trn1.2xlarge\tx86_64\t8\t32768\tssd:474\t12.5\taccelerator\ta").is_ok());
+        assert!(row("t3.medium\tx86_64\t2\t4096\tnone\t0.256\t-\ta").is_err());
+        assert!(row("c7a.large\tx86_64\t2\t4096\tnone\t0.781\tburstable\ta").is_err());
     }
 }

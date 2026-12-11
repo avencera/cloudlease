@@ -35,6 +35,8 @@ export class FakeVast {
   offers: number[] = [7001];
   // how each rent answers, in order; once used up every rent creates
   rents: RentMode[] = [];
+  // max rows per GET /api/v1/instances/ page
+  pageSize = 25;
   private nextId = 50_000;
 
   addInstance(id: number, label: string | null, status: string | null = "running"): void {
@@ -91,8 +93,51 @@ export class FakeVast {
     }
 
     if (method === "GET" && path === "/api/v0/instances/") {
-      const instances = [...this.instances.values()].map(instanceJson);
-      return Response.json({ instances, instances_found: instances.length });
+      return Response.json(
+        {
+          success: false,
+          error: "deprecated_endpoint",
+          msg: "/api/v0/instances/ is deprecated. Use /api/v1/instances/ instead.",
+        },
+        { status: 410 },
+      );
+    }
+
+    if (method === "GET" && path === "/api/v1/instances/") {
+      const filtersRaw = url.searchParams.get("select_filters");
+      const labelFilter =
+        filtersRaw !== null
+          ? ((JSON.parse(filtersRaw) as { label?: { eq?: string } }).label?.eq ?? null)
+          : null;
+      const requestedLimit = Number(url.searchParams.get("limit") ?? this.pageSize);
+      const limit = Math.max(1, Math.min(Number.isFinite(requestedLimit) ? requestedLimit : this.pageSize, this.pageSize));
+      const afterToken = url.searchParams.get("after_token");
+      let afterId: number | null = null;
+      if (afterToken !== null) {
+        const match = /^after-(\d+)$/.exec(afterToken);
+        if (match === null) {
+          return Response.json({ success: false, error: "invalid_token", msg: "invalid after_token" }, { status: 400 });
+        }
+        afterId = Number(match[1]);
+      }
+
+      const matching = [...this.instances.values()]
+        .sort((a, b) => a.id - b.id)
+        .filter((instance) => labelFilter === null || instance.label === labelFilter);
+      const remaining = afterId === null ? matching : matching.filter((instance) => instance.id > afterId);
+      const slice = remaining.slice(0, limit);
+      const hasMore = remaining.length > limit;
+      const last = slice.at(-1);
+      const nextToken = hasMore && last !== undefined ? `after-${last.id}` : null;
+      const instances = slice.map(instanceJson);
+      return Response.json({
+        success: true,
+        total_instances: matching.length,
+        instances_found: instances.length,
+        label_counts: {},
+        instances,
+        next_token: nextToken,
+      });
     }
 
     const one = /^\/api\/v0\/instances\/(\d+)\/$/.exec(path);

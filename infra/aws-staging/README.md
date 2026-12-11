@@ -64,11 +64,15 @@ instance's user data or its metadata service. So:
   stays EC2 only and nothing needs `infraops-admin`.
 
 Signed requests are needed anyway: S3 refuses anonymous multipart uploads, and every upload
-over 8 MB is multipart.
+over 8 MiB is multipart.
 
 Reads and listing are there so a replacement Spot machine can see what an interrupted one
-already staged and carry on, and deletes so a restaged file can drop parts it no longer has.
-The lifecycle rule removes everything else.
+already staged and carry on, listing an upload's parts so a rerun resumes a multipart upload
+instead of sending every part again, and deletes so a restaged file can drop parts it no
+longer has. Resuming a multipart upload needs the journal `put` keeps in `STAGE_STATE_DIR`,
+since the session cannot list a bucket's uploads to find it: a rerun on the same machine
+resumes, while a replacement machine without that journal starts the file's upload over.
+The lifecycle rule removes everything else, including a multipart upload nobody resumed.
 
 A machine of the run can still overwrite that run's objects, so nothing in the bucket is
 trusted on its own: `cloudlease stage seal` prints the BLAKE3 hash of the run's `BLAKE3SUMS`,
@@ -81,7 +85,7 @@ always.
 
 - **Object size.** CloudFront caches GET responses up to 50 GB. `cloudlease stage put`
   splits a file over 24 GiB into `<name>.part-0000`, `-0001`, … read straight from the file
-  (no extra disk), so no object comes near that and a failed pull resumes part by part;
+  (no extra disk), so no object comes near that;
   `cloudlease pull` joins and checks them. Staging shards as they finish keeps every object small anyway.
 - **Same region.** The bucket must be in the machines' region; a cross-region upload is paid
   transfer and would not pass through the gateway endpoint.
@@ -151,13 +155,17 @@ the run; the credentials expire on their own.
 
 ## Hashing with BLAKE3
 
-Every checksum is BLAKE3, computed inside `cloudlease`: object metadata, the `BLAKE3SUMS`
-manifest, `ASSEMBLE` and the hash `seal` prints. No hash ever maps a file; every one streams
-through a fixed buffer. On the machine, `stage put` hashes each 16 MiB buffer on every core,
-so a pack of hundreds of GB hashes at about disk speed rather than on the one core `sha256sum`
-uses. `pull` hashes on one core per object: it runs `STAGE_JOBS` hashes at once on a shared
-host, and mapping several 24 GiB parts together once pushed a 59 GiB host into swap. One
-core per hash still outruns the download.
+Every hash a run carries is BLAKE3, computed inside `cloudlease` by blob-beam: object
+metadata, the `BLAKE3SUMS` manifest, `ASSEMBLE` and the hash `seal` prints. No hash ever maps
+a file: blake3 is built without its `mmap` feature. On the machine, `stage put` hashes each
+object on several cores before sending it, running up to `--hash-ahead` bytes (4 GiB) ahead
+of the upload, so hashing overlaps the transfer. `pull` checks each file's hash before it
+moves into place.
+
+Every upload also carries a full-object CRC-64/NVME checksum, which S3 checks on arrival and
+keeps with the object. A rerun of `put` skips an object only when its size, CRC-64/NVME and
+metadata all match the local file; an object an older upload left without a CRC is sent
+again once.
 
 The formats, for any other client that stages or pulls a run (`spark-fetch pull-stage` reads
 the same ones):
@@ -197,12 +205,19 @@ for shard in $(shards_to_build); do cloudlease stage has "$shard"; done   # ever
 cloudlease stage seal                                  # prints the BLAKE3 hash to report
 ```
 
-- `put` uploads a finished file (multipart, 32 parts in parallel; `STAGE_CONCURRENCY` changes
-  it) with its BLAKE3 hash in the object's metadata, and skips one already staged unchanged, so a
-  replacement machine can rerun the same loop. A symlink stages its target. A file over 24 GiB
-  goes up as parts, each read from the file by exact byte range. A restaged file first drops the parts (or the whole
-  object) it no longer has, so a machine stopped partway never leaves a name that `has`
-  accepts and `seal` rejects.
+- `put` uploads a finished file with its BLAKE3 hash in the object's metadata, and skips one
+  already staged unchanged, so a replacement machine can rerun the same loop. Up to 8 MiB a
+  file goes up as one request; past it, as a multipart upload of 128 MiB parts
+  (`STAGE_CHUNK_BYTES`), with 32 requests in flight across every object of the command
+  (`STAGE_CONCURRENCY`) in at most 4 GiB of part buffers (`STAGE_UPLOAD_MEMORY`). A journal
+  under `~/.local/state/cloudlease/stage-uploads` (`STAGE_STATE_DIR`) records each part S3
+  acknowledges, so a rerun after a crash checks those parts with `ListParts` and sends only
+  the rest. A symlink stages its target. A directory stages every file under it as
+  `<name>/<relative path>`, or its relative path alone with no name, on one shared scheduler.
+  A file over 24 GiB goes up as parts, each read from the file by exact byte range. A
+  restaged file first drops the parts (or the whole object) it no longer has, so a machine
+  stopped partway never leaves a name that `has` accepts and `seal` rejects. `--force` uploads
+  even what matches.
 - `has` answers whether a name is staged in full: the object, or every part of one file.
 - `seal` lists the run, checks every split file's parts are all there and from one file,
   writes `BLAKE3SUMS` (and `ASSEMBLE` for split files) last, and prints the manifest's
@@ -214,10 +229,15 @@ cloudlease stage seal                                  # prints the BLAKE3 hash 
   replacement machine (`--job-retries`) only when its machine is lost, and takes a job that
   exits, even with an error, as finished. The replacement skips every shard already staged.
 
-Names are `/`-separated segments of letters, digits, `.`, `_` and `-`; `BLAKE3SUMS`, `ASSEMBLE`,
-names ending in `.part-NNNN` and names under `.pull` in any case (where `pull` keeps partial
-downloads) are reserved. `seal` refuses a run where a name is also another's directory or two
-names differ only in case, since `pull` could not land both. A run's objects live under
+Names are `/`-separated segments of letters, digits, `.`, `_` and `-`; `BLAKE3SUMS`,
+`ASSEMBLE`, names ending in `.part-NNNN`, `.cloudlease-pull.lock` (where `pull` holds its lock),
+names under `.pull` and names with a segment ending in a download working file's suffix
+(`.blob-beam.part`, `.blob-beam.state.json`, `.blob-beam.state.json.tmp` or
+`.blob-beam.partial`) are reserved, the last three in any case. Each segment is at most 255
+bytes and the last at most 220, so a split file's part and its working files still fit in a
+file name. `put` and `seal` refuse a run
+where a name is also another's directory or two names or directories differ only in case,
+since `pull` could not land both. A run's objects live under
 `staging/<run>/<name>`.
 
 ## Pulling to `code`
@@ -231,24 +251,40 @@ cloudlease pull "$RUN" /data/pmc-pack
 ```
 
 It signs one custom policy covering `https://<domain>/staging/<run>/*` for 6 hours
-(`STAGE_URL_HOURS`) with SHA-256 (CloudFront's signature algorithm), fetches `BLAKE3SUMS`, refuses names that would leave the
-output directory, nest inside one another or differ only in case, and caps each manifest at
-64 MiB and 500,000 lines. It downloads 8 objects at a time (`STAGE_JOBS`)
-into `<out-dir>/.pull`, resuming partial ones, moves each into place only once its BLAKE3
-hash matches, then joins split files and checks them whole. It follows no symlink inside the
-output directory. A rerun checks every file already in the output against the manifest and
-replaces any that does not match once its new copy checks out, so a failed or interrupted
-pull is finished by running it again. One pull at a time holds `<out-dir>/.pull/.lock`;
-another pull into the same directory fails at once.
+(`STAGE_URL_HOURS`) with SHA-256 (CloudFront's signature algorithm), fetches `BLAKE3SUMS`,
+refuses names that would leave the output directory, nest inside one another, differ only in
+case (directories too: `Data/a` and `data/b`), take a reserved name, or have a segment over
+255 bytes or a last segment over 230 (room for its working files), and
+caps each manifest at 64 MiB and 500,000 lines. Nothing is written before those checks pass.
+It fetches both manifests on every pull, checks `ASSEMBLE` against its line in `BLAKE3SUMS`
+before it lands, and writes both into the output directory, then downloads 8 large
+objects at a time (`STAGE_JOBS`) beside 64 small ones (4 MiB or less, `--small-streams`),
+each into `<name>.blob-beam.part` beside its destination, and moves each into place only once
+its BLAKE3 hash matches. A split file is written straight into place from its parts and
+checked whole; `--keep-parts` keeps the parts beside it. It follows no symlink inside the
+output directory. A rerun skips every file already in the output that matches the manifest
+and replaces any that does not, so a failed or interrupted pull is finished by running it
+again; `--force` downloads everything again. One pull at a time holds
+`<out-dir>/.cloudlease-pull.lock`; another pull into the same directory fails at once.
 
-CloudFront caps what one connection carries, so each object larger than one range downloads
-as `STAGE_RANGE_JOBS` (4) byte ranges of `STAGE_RANGE_BYTES` (67108864, 64 MiB) at once, each
-on its own connection and written at its offset; `STAGE_RANGE_BYTES` is at least 1024, and an
-object is cut into at most 65,536 ranges, wider ones if need be. A sidecar in `.pull` records
-the finished ranges with the run, name and hash they belong to, so a rerun fetches only the
-rest. `STAGE_RANGE_JOBS=1` downloads each object as one stream, starting over any object a
-ranged pull left half done. An object the origin stops serving in ranges, or serves at another
-size, starts over once from the beginning.
+CloudFront caps what one connection carries, so each object larger than 4 MiB downloads as
+`STAGE_RANGE_JOBS` (4) byte ranges of up to `STAGE_RANGE_BYTES` (67108864, 64 MiB) at once,
+each written at its offset; `STAGE_RANGE_BYTES` is at least 1024. `<name>.blob-beam.state.json`
+records the finished ranges, so a rerun fetches only the rest. `STAGE_RANGE_JOBS=1` fetches
+one range at a time. An origin that does not serve ranges gets each object whole. At
+most `STAGE_CONNECTIONS` requests are in flight at once (`STAGE_JOBS` × `STAGE_RANGE_JOBS` by
+default). `--no-verify` skips each file's hash, still checking `BLAKE3SUMS` against
+`STAGE_SUMS_BLAKE3` and `ASSEMBLE` against `BLAKE3SUMS`; a file already at its destination
+is then kept when its size matches the object's, and a joined file whenever it exists, so
+add `--force` to replace them. `--keep-parts` keeps the parts of each file the pull joins; a
+joined file already in place that checks out is not joined again, so its parts come back
+only with `--force` as well.
+
+To pull on a host without the private key, sign on a host that has it with
+`cloudlease pull sign "$RUN"`, copy the query it prints to the pull host, and pull with it in
+`STAGE_SIGNED_QUERY` or a file named by `--signed-query-file`; `STAGE_KEY_PAIR_ID` and
+`STAGE_PRIVATE_KEY` are then not needed. The query expires like any other, after
+`STAGE_URL_HOURS`.
 
 `cloudlease pull sign <run>` prints the signed query string alone, to append to
 `https://<domain>/staging/<run>/<name>?` for `curl` or a browser.
@@ -256,10 +292,14 @@ size, starts over once from the beginning.
 ## Tests
 
 `crates/cloudlease-cli/tests/staging.rs` (part of `just test`) mints a run's credentials
-against a fake STS and checks their session policy, stages the run into a fake S3, pulls it
-from a local HTTP server, and checks the round trip, the BLAKE3 metadata, manifest and
-`ASSEMBLE`, the split and join, restaging, ranged and resumed downloads, reruns over damaged
-files, refusal of tampered objects, a wrong manifest, a wrongly joined file, a symlinked file,
-colliding names and an unsealed run, and that the URL signature verifies with the public key.
+against a fake STS and checks their session policy, stages the run into a fake S3 that checks
+and keeps each object's CRC-64/NVME, pulls it from a local HTTP server that checks the
+signature, and checks the round trip of files and directories, the BLAKE3 metadata, manifest
+and `ASSEMBLE`, the split and join, restaging, skipping matching objects and resending legacy
+ones, a killed multipart upload resuming, ranged downloads through failures, reruns over
+damaged files, the pull flags, a signed query without a key, the pull lock, refusal of
+tampered objects, a wrong manifest, a wrongly joined file, a symlinked file, colliding names
+and an unsealed run, and that the URL signature verifies with the public key and matches a
+fixed fixture byte for byte.
 It touches no AWS account. What only a live apply can confirm is listed under the deploy
 runbook's staging test.

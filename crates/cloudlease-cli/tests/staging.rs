@@ -185,6 +185,7 @@ impl Harness {
                 ("STAGE_IMDS_URL", &self.fakes.imds),
                 // smaller parts only exercise the split in tests
                 ("STAGE_PART_BYTES", "1000000"),
+                ("STAGE_RETRY_DELAY_MS", "1"),
             ])
             .envs(extra.iter().copied())
             .arg("stage");
@@ -432,6 +433,7 @@ fn stage_uploads_whole_and_split_files_with_their_hashes() {
             .env("STAGE_RUN", run)
             .env("STAGE_S3_ENDPOINT", &h.fakes.s3)
             .env("STAGE_PART_BYTES", "1000000")
+            .env("STAGE_RETRY_DELAY_MS", "1")
             .envs(extra.iter().copied())
             .arg("stage")
             .args(args)
@@ -482,10 +484,12 @@ fn stage_uploads_whole_and_split_files_with_their_hashes() {
         &[],
         &[OsStr::new("put"), h.path("src/link.bin").as_os_str()],
     ));
-    let link = h.fakes.object("staging/run-8/link.bin").unwrap();
     let a_bytes = fs::read(&a).unwrap();
-    assert_eq!(link.body, a_bytes);
-    assert_eq!(link.meta, meta(&[("blake3", &b3(&a_bytes))]));
+    assert_eq!(h.fakes.body("staging/run-8/link.bin").unwrap(), a_bytes);
+    assert_eq!(
+        h.fakes.meta("staging/run-8/link.bin").unwrap(),
+        meta(&[("blake3", &b3(&a_bytes))])
+    );
     // T-S5
     assert_eq!(
         stdout(&ok(put(&a, None))),
@@ -540,11 +544,11 @@ fn stage_uploads_whole_and_split_files_with_their_hashes() {
 
     // T-S17, T-S18
     assert_eq!(
-        h.fakes.object(&staged("a.bin")).unwrap().meta,
+        h.fakes.meta(&staged("a.bin")).unwrap(),
         meta(&[("blake3", &b3(&a_bytes))])
     );
     assert_eq!(
-        h.fakes.object(&staged("big.bin.part-0001")).unwrap().meta,
+        h.fakes.meta(&staged("big.bin.part-0001")).unwrap(),
         meta(&[
             ("blake3", &b3(&big_bytes[1_000_000..])),
             ("whole-blake3", &b3(&big_bytes)),
@@ -556,13 +560,19 @@ fn stage_uploads_whole_and_split_files_with_their_hashes() {
     let output = ok(run(&[OsStr::new("seal")]));
     let sums = h.fakes.object(&staged("BLAKE3SUMS")).unwrap();
     assert_eq!(stdout(&output), format!("{}\n", b3(&sums.body)));
-    assert_eq!(sums.meta, meta(&[("blake3", &b3(&sums.body))]));
+    assert_eq!(
+        h.fakes.meta(&staged("BLAKE3SUMS")).unwrap(),
+        meta(&[("blake3", &b3(&sums.body))])
+    );
     let assemble = h.fakes.object(&staged("ASSEMBLE")).unwrap();
     assert_eq!(
         String::from_utf8(assemble.body.clone()).unwrap(),
         format!("{}  big.bin  2\n", b3(&big_bytes))
     );
-    assert_eq!(assemble.meta, meta(&[("blake3", &b3(&assemble.body))]));
+    assert_eq!(
+        h.fakes.meta(&staged("ASSEMBLE")).unwrap(),
+        meta(&[("blake3", &b3(&assemble.body))])
+    );
     let expected = [
         line_for("ASSEMBLE", &assemble.body),
         line_for("a.bin", &a_bytes),
@@ -622,8 +632,8 @@ fn an_interrupted_restage_leaves_the_old_shape_whole() {
     let fetched: Vec<String> = h.fakes.origin_log().into_iter().map(|r| r.key).collect();
     assert_eq!(
         fetched,
-        ["staging/run-4/BLAKE3SUMS"],
-        "a joined file that checks out needs no parts and no ASSEMBLE download"
+        ["staging/run-4/BLAKE3SUMS", "staging/run-4/ASSEMBLE"],
+        "a joined file that checks out needs only the manifests, not its parts"
     );
 }
 
@@ -695,25 +705,19 @@ fn staging_a_name_whole_keeps_the_parts_of_a_longer_name() {
 fn s3_failures_are_errors_not_absence() {
     let h = Harness::new();
     let a = h.write("src/a.bin", &bytes("a", 700));
-    let quick = [("AWS_MAX_ATTEMPTS", "1")];
+    let quick: [(&str, &str); 0] = [];
     let head_status = |key: &str, status: u16| {
         lock(&h.fakes.state.head_status).insert(key.to_owned(), status);
     };
-    // a 403 on a key the listing shows is a real denial
+    // a 403 on a key the listing shows is a real denial; put cannot tell the object is
+    // staged already, so it stages it again rather than skip it
     h.fakes.put("staging/run-1/a.bin", b"old", &[]);
     head_status("staging/run-1/a.bin", 403);
-    let output = fails(h.stage_with("run-1", &quick, &[OsStr::new("put"), a.as_os_str()]));
-    assert!(
-        stderr(&output)
-            .starts_with("cloudlease stage: cannot read s3://bucket/staging/run-1/a.bin: "),
-        "{}",
-        stderr(&output)
-    );
-    assert!(!h.fakes.s3_log().iter().any(|op| op.starts_with("PUT")));
-    assert!(
-        h.fakes
-            .s3_log()
-            .contains(&"LIST staging/run-1/a.bin".to_owned())
+    let output = ok(h.stage_with("run-1", &quick, &[OsStr::new("put"), a.as_os_str()]));
+    assert_eq!(stdout(&output), "staged: staging/run-1/a.bin\n");
+    assert_eq!(
+        h.fakes.body("staging/run-1/a.bin").unwrap(),
+        bytes("a", 700)
     );
 
     let output = fails(h.stage_with("run-1", &quick, &[OsStr::new("has"), OsStr::new("a.bin")]));
@@ -722,12 +726,14 @@ fn s3_failures_are_errors_not_absence() {
             .starts_with("cloudlease stage: cannot read s3://bucket/staging/run-1/a.bin: ")
     );
 
+    // a server error is retried, then fails
     head_status("staging/run-1/b.bin.part-0000", 500);
     let output = fails(h.stage_with("run-1", &quick, &[OsStr::new("has"), OsStr::new("b.bin")]));
+    let last = stderr(&output).lines().last().unwrap().to_owned();
     assert!(
-        stderr(&output).starts_with(
+        last.starts_with(
             "cloudlease stage: cannot read s3://bucket/staging/run-1/b.bin.part-0000: "
-        ),
+        ) && last.ends_with("(gave up after 9 attempts)"),
         "{}",
         stderr(&output)
     );
@@ -739,7 +745,12 @@ fn s3_failures_are_errors_not_absence() {
     let output = fails(h.stage_with("run-1", &quick, &[OsStr::new("seal")]));
     assert!(
         stderr(&output)
-            .starts_with("cloudlease stage: cannot read s3://bucket/staging/run-1/a.bin: ")
+            .lines()
+            .last()
+            .unwrap()
+            .starts_with("cloudlease stage: cannot read s3://bucket/staging/run-1/a.bin: "),
+        "{}",
+        stderr(&output)
     );
     assert!(!h.fakes.exists("staging/run-1/BLAKE3SUMS"));
 
@@ -762,7 +773,7 @@ fn a_403_on_a_missing_key_is_absence_when_the_listing_agrees() {
         .state
         .head_missing_forbidden
         .store(true, Ordering::SeqCst);
-    let quick = [("AWS_MAX_ATTEMPTS", "1")];
+    let quick: [(&str, &str); 0] = [];
     let a = h.write("src/a.bin", &bytes("a", 700));
     let big = h.write("src/big.bin", &bytes("big", 2_500_000));
 
@@ -822,25 +833,28 @@ fn a_403_on_a_missing_key_is_absence_when_the_listing_agrees() {
     assert!(!h.fakes.s3_log().iter().any(|op| op.starts_with("PUT")));
 }
 
-// N-S3: 8 MiB and up goes multipart, with STAGE_CONCURRENCY chunks in flight
+// N-S3: past 8 MiB goes multipart, with STAGE_CONCURRENCY chunks in flight
 #[test]
 fn large_objects_upload_in_concurrent_chunks() {
     let h = Harness::new();
     h.fakes.set_part_delay(Duration::from_millis(40));
-    let large = bytes("large", 9 * 1024 * 1024 + 5);
+    let large = bytes("large", 20 * 1024 * 1024 + 5);
     let file = h.write("src/large.bin", &large);
     let settings = [
         ("STAGE_PART_BYTES", "25769803776"),
         ("STAGE_CONCURRENCY", "3"),
-        ("STAGE_CHUNK_BYTES", "1048576"),
+        ("STAGE_CHUNK_BYTES", "5242880"),
     ];
     ok(h.stage_with("run-1", &settings, &[OsStr::new("put"), file.as_os_str()]));
     let object = h.fakes.object("staging/run-1/large.bin").unwrap();
     assert!(object.body == large, "the chunks should join to the file");
-    assert_eq!(object.meta, meta(&[("blake3", &b3(&large))]));
+    assert_eq!(
+        h.fakes.meta("staging/run-1/large.bin").unwrap(),
+        meta(&[("blake3", &b3(&large))])
+    );
     let log = h.fakes.s3_log();
     let parts = log.iter().filter(|op| op.starts_with("PART")).count();
-    assert_eq!(parts, 10);
+    assert_eq!(parts, 5);
     assert!(log.contains(&"CREATE staging/run-1/large.bin".to_owned()));
     assert!(log.contains(&"COMPLETE staging/run-1/large.bin".to_owned()));
     let max = h.fakes.state.max_parts_in_flight.load(Ordering::SeqCst);
@@ -849,10 +863,10 @@ fn large_objects_upload_in_concurrent_chunks() {
         "{max} chunks were in flight at once"
     );
 
-    // just under the threshold is one PutObject; at it, one multipart chunk of 128 MiB
+    // up to the threshold is one PutObject; past it, one multipart chunk of 128 MiB
     h.fakes.clear_logs();
-    let under = h.write("src/under.bin", &bytes("under", 8 * 1024 * 1024 - 1));
-    let at = h.write("src/at.bin", &bytes("at", 8 * 1024 * 1024));
+    let under = h.write("src/under.bin", &bytes("under", 8 * 1024 * 1024));
+    let at = h.write("src/at.bin", &bytes("at", 8 * 1024 * 1024 + 1));
     let settings = [("STAGE_PART_BYTES", "25769803776")];
     ok(h.stage_with("run-1", &settings, &[OsStr::new("put"), under.as_os_str()]));
     ok(h.stage_with("run-1", &settings, &[OsStr::new("put"), at.as_os_str()]));
@@ -1205,16 +1219,17 @@ fn stage_checks_its_environment_before_any_command() {
     assert_eq!(
         stderr(&output),
         format!(
-            "cloudlease stage: not a file: {}\n",
+            "cloudlease stage: not a file or a directory: {}\n",
             h.path("src/missing.bin").display()
         )
     );
-    let output = fails(h.put("run-1", &h.path("src"), Some("x")));
+    fs::create_dir_all(h.path("empty/inner")).unwrap();
+    let output = fails(h.put("run-1", &h.path("empty"), Some("x")));
     assert_eq!(
         stderr(&output),
         format!(
-            "cloudlease stage: not a file: {}\n",
-            h.path("src").display()
+            "cloudlease stage: no file to stage under {}\n",
+            h.path("empty").display()
         )
     );
 }
@@ -1235,14 +1250,10 @@ fn pull_checks_joins_and_repairs_a_run() {
         let output = ok(h.pull("run-1", &out, &env));
         sample.same(&out);
         let lines: BTreeSet<&str> = stdout(&output).leak().lines().collect();
+        // split files are written straight into place from their parts
         let expected: BTreeSet<&str> = [
             "pulled: a.bin",
             "pulled: sub/b.bin",
-            "pulled: big.bin.part-0000",
-            "pulled: big.bin.part-0001",
-            "pulled: big.bin.part-0002",
-            "pulled: c.bin.part-0000",
-            "pulled: c.bin.part-0001",
             "joined: big.bin",
             "joined: c.bin",
         ]
@@ -1257,15 +1268,22 @@ fn pull_checks_joins_and_repairs_a_run() {
             left.push(entry.unwrap().file_name().into_string().unwrap());
         }
         left.sort();
-        assert_eq!(left, [".pull", "a.bin", "big.bin", "c.bin", "sub"]);
-        let state: BTreeSet<String> = fs::read_dir(out.join(".pull"))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
         assert_eq!(
-            state,
-            BTreeSet::from([".lock".into(), "ASSEMBLE".into(), "BLAKE3SUMS".into()])
+            left,
+            [
+                ".cloudlease-pull.lock",
+                "ASSEMBLE",
+                "BLAKE3SUMS",
+                "a.bin",
+                "big.bin",
+                "c.bin",
+                "sub"
+            ]
         );
+        // the manifests are as readable as the files they list, under whatever umask
+        let mode = |name: &str| fs::metadata(out.join(name)).unwrap().permissions().mode();
+        assert_eq!(mode("ASSEMBLE"), mode("a.bin"));
+        assert_eq!(mode("BLAKE3SUMS"), mode("a.bin"));
 
         // T-P04, T-P05: a rerun repairs a damaged file and a damaged joined file
         for name in ["a.bin", "big.bin"] {
@@ -1276,13 +1294,7 @@ fn pull_checks_joins_and_repairs_a_run() {
         let output = ok(h.pull("run-1", &out, &env));
         sample.same(&out);
         assert!(!out.join("big.bin.part-0000").exists());
-        assert_eq!(
-            stderr(&output),
-            format!(
-                "cloudlease pull: {} does not match its blake3 hash; fetching it again\n",
-                out.join("a.bin").display()
-            )
-        );
+        assert!(stdout(&output).contains("pulled: a.bin\n"));
         assert!(stdout(&output).contains("joined: big.bin\n"));
         assert!(
             !stdout(&output).contains("c.bin"),
@@ -1308,26 +1320,28 @@ fn pull_never_touches_anything_outside_its_output() {
     let linked = h.path("linked");
     fs::create_dir_all(&linked).unwrap();
     symlink(h.path("outside"), linked.join("sub")).unwrap();
+    h.fakes.clear_logs();
     let output = fails(h.pull("run-1", &linked, &pinned));
-    assert!(stderr(&output).contains(&format!(
-        "cloudlease pull: {}/sub is a symlink; refusing to follow it out of {}\n",
-        linked.display(),
-        linked.display()
-    )));
     assert!(
-        stderr(&output).ends_with("cloudlease pull: some downloads failed; rerun to resume them\n")
+        stderr(&output).contains(&format!("{}/sub is a symlink;", linked.display())),
+        "{}",
+        stderr(&output)
     );
     assert_eq!(fs::read(&outside).unwrap(), b"keep");
+    // refused before any file is fetched
+    let fetched: Vec<String> = h.fakes.origin_log().into_iter().map(|r| r.key).collect();
+    assert_eq!(fetched, ["staging/run-1/BLAKE3SUMS"]);
 
     let target = h.write("outside/target", b"keep");
     let out = h.path("final-link");
     fs::create_dir_all(&out).unwrap();
     symlink(&target, out.join("a.bin")).unwrap();
     let output = fails(h.pull("run-1", &out, &pinned));
-    assert!(stderr(&output).contains(&format!(
-        "{}/a.bin is a symlink; refusing to follow it out of",
-        out.display()
-    )));
+    assert!(
+        stderr(&output).contains(&format!("{}/a.bin is a symlink;", out.display())),
+        "{}",
+        stderr(&output)
+    );
     assert_eq!(fs::read(&target).unwrap(), b"keep");
     assert!(
         fs::symlink_metadata(out.join("a.bin"))
@@ -1335,81 +1349,63 @@ fn pull_never_touches_anything_outside_its_output() {
             .is_symlink()
     );
 
-    // a symlinked .pull is refused before anything is downloaded
-    let out = h.path("linked-state");
+    // a symlinked lock is refused before anything is downloaded
+    let out = h.path("linked-lock");
     fs::create_dir_all(&out).unwrap();
-    symlink(h.path("outside"), out.join(".pull")).unwrap();
+    symlink(h.path("outside/b.bin"), out.join(".cloudlease-pull.lock")).unwrap();
     h.fakes.clear_logs();
     let output = fails(h.pull("run-1", &out, &pinned));
-    assert_eq!(
-        stderr(&output),
-        format!(
-            "cloudlease pull: {}/.pull is a symlink; refusing to follow it out of {}\n",
-            out.display(),
+    assert!(
+        stderr(&output).starts_with(&format!(
+            "cloudlease pull: cannot open {}/.cloudlease-pull.lock: ",
             out.display()
-        )
+        )),
+        "{}",
+        stderr(&output)
     );
     assert!(h.fakes.origin_log().is_empty());
+    assert_eq!(fs::read(&outside).unwrap(), b"keep");
 }
 
-// N-P5: no symlink in .pull is followed, whichever state file it stands in for
+// N-P5: no symlink standing in for a manifest or a download's working file is followed
 #[test]
 fn pull_never_follows_a_symlink_in_its_state() {
     let h = Harness::new();
     let sample = h.stage_sample("run-1");
-    let env = [
-        ("STAGE_SUMS_BLAKE3", sample.sums_b3.as_str()),
-        ("STAGE_RANGE_JOBS", "4"),
-        ("STAGE_RANGE_BYTES", "100000"),
-    ];
-    // line 1 of the run's BLAKE3SUMS is ASSEMBLE, so its partial and sidecar are 1.*; a
-    // dangling link must not create its target either
+    let env = [("STAGE_SUMS_BLAKE3", sample.sums_b3.as_str())];
+    // a dangling link must not create its target either
     let states = [
-        ("BLAKE3SUMS.partial", true),
-        ("1.partial", true),
-        ("1.partial", false),
-        ("1.ranges", true),
-        ("join.partial", true),
-        ("join.partial", false),
-        (".lock", true),
-        (".lock", false),
+        "BLAKE3SUMS",
+        "ASSEMBLE",
+        "a.bin.blob-beam.part",
+        "a.bin.blob-beam.state.json",
+        "big.bin.blob-beam.partial",
     ];
-    for (index, (state, target_exists)) in states.into_iter().enumerate() {
-        let target = h.path(&format!("outside/{index}"));
-        if target_exists {
-            h.write(&format!("outside/{index}"), b"keep");
+    for (index, state) in states.into_iter().enumerate() {
+        for target_exists in [true, false] {
+            let target = h.path(&format!("outside/{index}-{target_exists}"));
+            if target_exists {
+                fs::create_dir_all(target.parent().unwrap()).unwrap();
+                fs::write(&target, b"keep").unwrap();
+            }
+            let out = h.path(&format!("out-{index}-{target_exists}"));
+            fs::create_dir_all(&out).unwrap();
+            symlink(&target, out.join(state)).unwrap();
+            // whether the pull refuses the link or replaces it, nothing outside is touched
+            let _ = h.pull("run-1", &out, &env);
+            if target_exists {
+                assert_eq!(fs::read(&target).unwrap(), b"keep", "{state}");
+            } else {
+                assert!(!target.exists(), "{state}");
+            }
+            // and a rerun with the link gone lands the run
+            if fs::symlink_metadata(out.join(state)).is_ok_and(|meta| meta.is_symlink()) {
+                fs::remove_file(out.join(state)).unwrap();
+            }
+            ok(h.pull("run-1", &out, &env));
+            sample.same(&out);
         }
-        let out = h.path(&format!("out-{index}"));
-        fs::create_dir_all(out.join(".pull")).unwrap();
-        let link = out.join(".pull").join(state);
-        symlink(&target, &link).unwrap();
-        let output = fails(h.pull("run-1", &out, &env));
-        assert!(
-            stderr(&output).contains(&format!(
-                "cloudlease pull: {} is a symlink; refusing to follow it out of {}\n",
-                link.display(),
-                out.display()
-            )),
-            "{state}: {}",
-            stderr(&output)
-        );
-        if target_exists {
-            assert_eq!(fs::read(&target).unwrap(), b"keep", "{state}");
-        } else {
-            assert!(!target.exists(), "{state}");
-        }
-        assert!(fs::symlink_metadata(&link).unwrap().is_symlink(), "{state}");
     }
-
-    // a sidecar's temporary file has a fresh name, so a link at the old fixed name is never
-    // written through
-    let target = h.write("outside/new", b"keep");
-    let out = h.path("out-new");
-    fs::create_dir_all(out.join(".pull")).unwrap();
-    symlink(&target, out.join(".pull/1.ranges.new")).unwrap();
-    ok(h.pull("run-1", &out, &env));
-    sample.same(&out);
-    assert_eq!(fs::read(&target).unwrap(), b"keep");
 }
 
 // one pull at a time writes to a directory; another fails at once and touches nothing
@@ -1418,13 +1414,13 @@ fn a_second_pull_of_one_directory_fails_without_touching_it() {
     let h = Harness::new();
     let body = one_file_run(&h, "run-l");
     let out = h.path("out");
-    fs::create_dir_all(out.join(".pull")).unwrap();
-    fs::write(out.join(".pull/1.partial"), &body[..300_000]).unwrap();
+    fs::create_dir_all(&out).unwrap();
+    fs::write(out.join("big.bin"), b"older").unwrap();
     let held = fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
-        .open(out.join(".pull/.lock"))
+        .open(out.join(".cloudlease-pull.lock"))
         .unwrap();
     held.try_lock().unwrap();
     h.fakes.clear_logs();
@@ -1437,21 +1433,20 @@ fn a_second_pull_of_one_directory_fails_without_touching_it() {
         )
     );
     assert!(h.fakes.origin_log().is_empty());
-    assert!(fs::read(out.join(".pull/1.partial")).unwrap() == body[..300_000]);
-    let state: BTreeSet<String> = fs::read_dir(out.join(".pull"))
+    assert_eq!(fs::read(out.join("big.bin")).unwrap(), b"older");
+    let left: BTreeSet<String> = fs::read_dir(&out)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
-    assert_eq!(state, BTreeSet::from([".lock".into(), "1.partial".into()]));
-
-    // once the first pull lets go, the next resumes the partial
-    drop(held);
-    ok(h.pull("run-l", &out, &[("STAGE_RANGE_JOBS", "1")]));
-    assert!(fs::read(out.join("big.bin")).unwrap() == body);
     assert_eq!(
-        ranges_of(&h, "staging/run-l/big.bin"),
-        [Some("bytes=300000-".to_owned())]
+        left,
+        BTreeSet::from([".cloudlease-pull.lock".into(), "big.bin".into()])
     );
+
+    // once the first pull lets go, the next replaces the stale file
+    drop(held);
+    ok(h.pull("run-l", &out, &[]));
+    assert!(fs::read(out.join("big.bin")).unwrap() == body);
 }
 
 // an unpinned BLAKE3SUMS larger than any sealed run's is refused while it downloads
@@ -1465,13 +1460,47 @@ fn an_oversized_manifest_is_refused() {
     );
     let out = h.path("out");
     let output = fails(h.pull("huge", &out, &[]));
-    assert_eq!(
-        stderr(&output),
-        "cloudlease pull: BLAKE3SUMS is larger than the 67108864 bytes a manifest may hold\n"
+    assert!(
+        stderr(&output).starts_with("cloudlease pull: cannot fetch BLAKE3SUMS: ")
+            && stderr(&output).ends_with(" exceeds 67108864 bytes\n"),
+        "{}",
+        stderr(&output)
     );
-    assert!(!out.join(".pull/BLAKE3SUMS").exists());
+    assert!(!out.join("BLAKE3SUMS").exists());
     // it is not retried
     assert_eq!(h.fakes.origin_log().len(), 1);
+
+    // an ASSEMBLE over the cap is refused the same way, and never lands
+    let huge = vec![b'a'; 64 * 1024 * 1024 + 1];
+    h.publish(
+        "huge-assemble",
+        &[("ASSEMBLE", &huge)],
+        &line_for("ASSEMBLE", &huge),
+    );
+    let out = h.path("huge-assemble");
+    let output = fails(h.pull("huge-assemble", &out, &[]));
+    assert!(
+        stderr(&output).starts_with("cloudlease pull: cannot fetch ASSEMBLE: ")
+            && stderr(&output).ends_with(" exceeds 67108864 bytes\n"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!out.join("ASSEMBLE").exists());
+
+    // so is one that does not match its line in BLAKE3SUMS
+    let text = b"0000  big.bin  2\n";
+    h.publish(
+        "wrong-assemble",
+        &[("ASSEMBLE", text)],
+        &line_for("ASSEMBLE", b"another ASSEMBLE"),
+    );
+    let out = h.path("wrong-assemble");
+    let output = fails(h.pull("wrong-assemble", &out, &[]));
+    assert_eq!(
+        stderr(&output),
+        "cloudlease pull: ASSEMBLE does not match its hash in BLAKE3SUMS\n"
+    );
+    assert!(!out.join("ASSEMBLE").exists());
 }
 
 // T-P08: a destination that cannot be replaced fails the pull rather than going missing
@@ -1483,7 +1512,9 @@ fn pull_fails_when_a_file_cannot_land() {
     fs::create_dir_all(blocked.join("a.bin/inside")).unwrap();
     let output = fails(h.pull("run-1", &blocked, &[("STAGE_SUMS_BLAKE3", &sample.sums_b3)]));
     assert!(
-        stderr(&output).contains("cloudlease pull: cannot move a.bin into place at "),
+        stderr(&output).starts_with(
+            "cloudlease pull: 1 of 4 downloads failed; rerun to resume them:\n  a.bin: "
+        ) && stderr(&output).contains("into place: Is a directory"),
         "{}",
         stderr(&output)
     );
@@ -1508,13 +1539,13 @@ fn pull_refuses_runs_it_cannot_trust() {
     );
     assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
 
-    // T-P12: nine tries, as curl --retry 8 made, then the refusal
+    // T-P12: a missing BLAKE3SUMS is an answer, not a failure to retry
     h.fakes.clear_logs();
     let output = fails(h.pull("run-2", &h.path("unsealed"), &[]));
     assert!(stderr(&output).ends_with(
         "cloudlease pull: no BLAKE3SUMS for run run-2: it is not sealed yet, or the run name is wrong\n"
     ));
-    assert_eq!(h.fakes.origin_log().len(), 9);
+    assert_eq!(h.fakes.origin_log().len(), 1);
 
     // T-P13: an ASSEMBLE naming another whole hash, listed consistently in an unpinned
     // BLAKE3SUMS, still fails once the parts are joined
@@ -1533,8 +1564,14 @@ fn pull_refuses_runs_it_cannot_trust() {
     let rejoined = h.path("rejoined");
     let output = fails(h.pull("run-6", &rejoined, &[]));
     assert!(
+        stderr(&output).contains(&format!(
+            "\n  big.bin: {}/big.bin from ",
+            rejoined.display()
+        )) && stderr(&output).contains(&format!(
+            " does not match its blake3: expected blake3:{zeros}, got blake3:{big_whole}; "
+        )),
+        "{}",
         stderr(&output)
-            .contains("cloudlease pull: big.bin does not match its blake3 hash once joined\n")
     );
     assert!(!rejoined.join("big.bin").exists());
 
@@ -1561,21 +1598,20 @@ fn pull_refuses_runs_it_cannot_trust() {
     h.fakes.put("staging/run-9/sub/b.bin", &tampered_body, &[]);
     let tampered = h.path("tampered");
     let output = fails(h.pull("run-9", &tampered, &[]));
-    assert!(stderr(&output).contains(
-        "cloudlease pull: sub/b.bin does not match its blake3 hash; rerun to fetch it again\n"
-    ));
     assert!(
-        stderr(&output).ends_with("cloudlease pull: some downloads failed; rerun to resume them\n")
+        stderr(&output).starts_with(
+            "cloudlease pull: 1 of 4 downloads failed; rerun to resume them:\n  sub/b.bin: "
+        ) && stderr(&output).contains(&format!(
+            " does not match its blake3: expected blake3:{}, got blake3:{}; ",
+            b3(&fs::read(sample.src.join("sub/b.bin")).unwrap()),
+            b3(&tampered_body)
+        )),
+        "{}",
+        stderr(&output)
     );
     assert!(!tampered.join("sub/b.bin").exists());
     assert!(tampered.join("a.bin").is_file());
-    let line = String::from_utf8(h.fakes.body("staging/run-9/BLAKE3SUMS").unwrap())
-        .unwrap()
-        .lines()
-        .position(|line| line.ends_with("  sub/b.bin"))
-        .unwrap()
-        + 1;
-    assert!(!tampered.join(format!(".pull/{line}.partial")).exists());
+    assert!(!tampered.join("sub/b.bin.blob-beam.part").exists());
 }
 
 // N-P4: manifests are untrusted input
@@ -1631,6 +1667,18 @@ fn pull_parses_manifests_strictly() {
             vec![],
             line_for(".Pull/foo", a),
             "bad BLAKE3SUMS name: .Pull/foo".into(),
+        ),
+        (
+            "working",
+            vec![],
+            line_for("report.blob-beam.part", a),
+            "bad BLAKE3SUMS name: report.blob-beam.part".into(),
+        ),
+        (
+            "long",
+            vec![],
+            line_for(&"l".repeat(231), a),
+            format!("bad BLAKE3SUMS name: {}", "l".repeat(231)),
         ),
         (
             "case",
@@ -1691,10 +1739,20 @@ fn pull_parses_manifests_strictly() {
             format!("cloudlease pull: {message}\n"),
             "{run}"
         );
+        // the manifests too, even when the refusal comes only once ASSEMBLE is read
         assert!(
-            ["big.bin", "a", "Report.bin", "report.bin", "Dir", "dir"]
-                .iter()
-                .all(|name| !out.join(name).exists()),
+            [
+                "big.bin",
+                "a",
+                "Report.bin",
+                "report.bin",
+                "Dir",
+                "dir",
+                "BLAKE3SUMS",
+                "ASSEMBLE"
+            ]
+            .iter()
+            .all(|name| !out.join(name).exists()),
             "{run}"
         );
     }
@@ -1828,10 +1886,7 @@ fn pull_checks_its_output_and_run_arguments() {
 #[test]
 fn sign_prints_a_query_the_public_key_verifies() {
     use base64::Engine;
-    use rsa::pkcs1v15::{Signature, VerifyingKey};
-    use rsa::pkcs8::DecodePublicKey;
-    use rsa::sha2::Sha256;
-    use rsa::signature::Verifier;
+    use ring::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
 
     let h = Harness::new();
     let decode = |field: &str, query: &str| -> Vec<u8> {
@@ -1852,12 +1907,22 @@ fn sign_prints_a_query_the_public_key_verifies() {
             .decode(standard)
             .unwrap()
     };
-    let public = VerifyingKey::<Sha256>::new(
-        rsa::PublicKey::from_public_key_pem(
-            &fs::read_to_string(fixture("signer.pub.pem")).unwrap(),
-        )
-        .unwrap(),
+    // the PEM's SubjectPublicKeyInfo wraps the PKCS#1 key ring reads behind a fixed 24-byte
+    // header for a 2048-bit RSA key
+    let pem = fs::read_to_string(fixture("signer.pub.pem")).unwrap();
+    let body: String = pem
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect();
+    let spki = base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .unwrap();
+    let (header, pkcs1) = spki.split_at(24);
+    assert_eq!(
+        header,
+        b"\x30\x82\x01\x22\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00\x03\x82\x01\x0f\x00"
     );
+    let public = UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, pkcs1);
     for key in ["signer.pem", "signer-pkcs1.pem"] {
         let output = ok(h
             .pull_command(&[])
@@ -1868,8 +1933,7 @@ fn sign_prints_a_query_the_public_key_verifies() {
         let printed = stdout(&output);
         let query = printed.strip_suffix('\n').unwrap();
         let policy = decode("Policy", query);
-        let signature = Signature::try_from(decode("Signature", query).as_slice()).unwrap();
-        public.verify(&policy, &signature).unwrap();
+        public.verify(&policy, &decode("Signature", query)).unwrap();
         let policy = String::from_utf8(policy).unwrap();
         assert!(
             policy
@@ -1907,19 +1971,19 @@ fn sign_prints_a_query_the_public_key_verifies() {
             1_700_000_000,
         );
         assert_eq!(
-            format!("{query}\n"),
+            format!("{}\n", query.unwrap().expose()),
             fs::read_to_string(fixture("signed-query.txt")).unwrap()
         );
     }
 }
 
-/// A run of one 1 MB file staged whole, so its partial is `.pull/1.partial`
+/// A run of one 1 MB file staged whole
 fn one_file_run(h: &Harness, run: &str) -> Vec<u8> {
     let body = bytes(run, 1_000_000);
     let file = h.write(&format!("src-{run}/big.bin"), &body);
     ok(h.stage_with(
         run,
-        &[("STAGE_PART_BYTES", "25769803776")],
+        &[("STAGE_PART_BYTES", "2000000")],
         &[OsStr::new("put"), file.as_os_str()],
     ));
     h.seal(run);
@@ -1927,469 +1991,496 @@ fn one_file_run(h: &Harness, run: &str) -> Vec<u8> {
 }
 
 fn ranges_of(h: &Harness, key: &str) -> Vec<Option<String>> {
-    h.fakes
-        .origin_log()
+    let mut ranges: Vec<Option<String>> = h
+        .fakes
+        .origin_gets()
         .into_iter()
         .filter(|request| request.key == key)
         .map(|request| request.range)
-        .collect()
+        .collect();
+    ranges.sort();
+    ranges
 }
 
-fn done_ranges(sidecar: &Path) -> BTreeSet<u64> {
-    let text = fs::read_to_string(sidecar).unwrap_or_default();
-    let Some(done) = text.lines().find_map(|line| line.strip_prefix("done")) else {
-        return BTreeSet::new();
-    };
-    done.split_whitespace()
-        .flat_map(|span| match span.split_once('-') {
-            Some((a, b)) => a.parse::<u64>().unwrap()..=b.parse().unwrap(),
-            None => span.parse::<u64>().unwrap()..=span.parse().unwrap(),
-        })
-        .collect()
-}
-
-// N-P2: ranges download at once, and a rerun fetches only the ranges that never finished
+// N-P2: a large object comes in ranges at once, and a failed or cut range is fetched again
 #[test]
-fn ranged_pulls_resume_only_the_missing_ranges() {
+fn large_objects_pull_in_ranges_and_survive_failures() {
     let h = Harness::new();
-    let body = one_file_run(&h, "run-r");
-    let key = "staging/run-r/big.bin";
-    h.fakes.set_origin_delay(Duration::from_millis(20));
+    let body = bytes("ranged", 9 * 1024 * 1024 + 7);
+    h.publish("run-r", &[("big.bin", &body)], &line_for("big.bin", &body));
     h.fakes.fault(Fault {
-        key: key.into(),
-        offset: Some(300_000),
-        kind: FaultKind::Status(500),
-        times: None,
+        key: "staging/run-r/big.bin".into(),
+        offset: Some(0),
+        kind: FaultKind::Cut(1000),
+        times: Some(1),
+    });
+    h.fakes.fault(Fault {
+        key: "staging/run-r/big.bin".into(),
+        offset: Some(1024 * 1024),
+        kind: FaultKind::Status(503),
+        times: Some(1),
     });
     let out = h.path("out");
-    let ranged = [("STAGE_RANGE_JOBS", "4"), ("STAGE_RANGE_BYTES", "100000")];
-    let output = fails(h.pull("run-r", &out, &ranged));
-    assert!(stderr(&output).contains(
-        "cloudlease pull: cannot download big.bin: the origin answered 500 Internal Server Error\n"
-    ));
-    let max = h.fakes.state.max_origin_in_flight.load(Ordering::SeqCst);
-    assert!(
-        (2..=4).contains(&max),
-        "{max} requests were in flight at once"
-    );
-    let failing = ranges_of(&h, key)
-        .into_iter()
-        .filter(|range| range.as_deref() == Some("bytes=300000-399999"))
-        .count();
-    assert_eq!(failing, 9, "a range gets curl's nine tries");
-    let sidecar = out.join(".pull/1.ranges");
-    let done = done_ranges(&sidecar);
-    assert!(!done.contains(&3) && done.contains(&0), "{done:?}");
-    assert_eq!(
-        fs::metadata(out.join(".pull/1.partial")).unwrap().len(),
-        1_000_000
-    );
-    assert!(!out.join("big.bin").exists());
-
-    h.fakes.clear_faults();
-    h.fakes.clear_logs();
-    let output = ok(h.pull("run-r", &out, &ranged));
+    let env = [("STAGE_RANGE_JOBS", "4"), ("STAGE_RANGE_BYTES", "1048576")];
+    let output = ok(h.pull("run-r", &out, &env));
+    assert!(fs::read(out.join("big.bin")).unwrap() == body);
     assert_eq!(
         stdout(&output),
         format!("pulled: big.bin\nrun run-r pulled to {}\n", out.display())
     );
-    assert!(fs::read(out.join("big.bin")).unwrap() == body);
-    let expected: Vec<Option<String>> = (0..10)
-        .filter(|index| !done.contains(index))
-        .map(|index| {
-            Some(format!(
-                "bytes={}-{}",
-                index * 100_000,
-                index * 100_000 + 99_999
-            ))
-        })
-        .collect();
-    let mut requested = ranges_of(&h, key);
-    requested.sort();
-    assert_eq!(requested, expected);
-    assert!(!sidecar.exists() && !out.join(".pull/1.partial").exists());
-}
-
-// a pull killed mid-range resumes from its sidecar
-#[test]
-fn a_killed_ranged_pull_resumes_where_it_stopped() {
-    let h = Harness::new();
-    let body = one_file_run(&h, "run-k");
-    let key = "staging/run-k/big.bin";
-    h.fakes.fault(Fault {
-        key: key.into(),
-        offset: Some(500_000),
-        kind: FaultKind::Stall,
-        times: None,
-    });
-    let out = h.path("out");
-    let ranged = [("STAGE_RANGE_JOBS", "2"), ("STAGE_RANGE_BYTES", "100000")];
-    let mut child = h
-        .pull_command(&ranged)
-        .arg("run-k")
-        .arg(&out)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let sidecar = out.join(".pull/1.ranges");
-    let everything_else: BTreeSet<u64> = (0..10).filter(|index| *index != 5).collect();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while done_ranges(&sidecar) != everything_else {
-        assert!(Instant::now() < deadline, "the other ranges never finished");
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "the pull ended on its own"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    child.kill().unwrap();
-    child.wait().unwrap();
-
-    h.fakes.clear_faults();
-    h.fakes.clear_logs();
-    ok(h.pull("run-k", &out, &ranged));
-    assert!(fs::read(out.join("big.bin")).unwrap() == body);
-    assert_eq!(ranges_of(&h, key), [Some("bytes=500000-599999".to_owned())]);
-}
-
-// N-P1, N-P3, G15: a partial with no sidecar is a contiguous prefix, as an older pull left it;
-// an origin that ignores Range gets the object afresh
-#[test]
-fn single_streams_resume_prefixes_and_survive_origins_without_ranges() {
-    let h = Harness::new();
-    let body = one_file_run(&h, "run-s");
-    let key = "staging/run-s/big.bin";
-    let seed = |out: &Path| {
-        fs::create_dir_all(out.join(".pull")).unwrap();
-        fs::write(out.join(".pull/1.partial"), &body[..300_000]).unwrap();
-    };
-
-    // one stream resumes after the prefix
-    let out = h.path("single");
-    seed(&out);
-    ok(h.pull("run-s", &out, &[("STAGE_RANGE_JOBS", "1")]));
-    assert!(fs::read(out.join("big.bin")).unwrap() == body);
-    assert_eq!(ranges_of(&h, key), [Some("bytes=300000-".to_owned())]);
-
-    // ranges start after the prefix
-    h.fakes.clear_logs();
-    let out = h.path("ranged");
-    seed(&out);
-    ok(h.pull(
-        "run-s",
-        &out,
-        &[("STAGE_RANGE_JOBS", "4"), ("STAGE_RANGE_BYTES", "300000")],
-    ));
-    assert!(fs::read(out.join("big.bin")).unwrap() == body);
-    let mut requested = ranges_of(&h, key);
-    requested.sort();
-    assert_eq!(
-        requested,
-        [
-            Some("bytes=300000-599999".to_owned()),
-            Some("bytes=600000-899999".to_owned()),
-            Some("bytes=900000-999999".to_owned()),
-        ]
+    let ranges = ranges_of(&h, "staging/run-r/big.bin");
+    assert!(
+        ranges.len() > 2 && ranges.iter().all(|range| range.is_some()),
+        "{ranges:?}"
     );
-
-    // an origin that ignores Range sends it all, which replaces the prefix
-    h.fakes.set_origin_mode(OriginMode::IgnoreRange);
-    for (index, jobs) in ["1", "4"].into_iter().enumerate() {
-        h.fakes.clear_logs();
-        let out = h.path(&format!("ignored-{index}"));
-        seed(&out);
-        fs::write(out.join(".pull/1.partial"), b"garbage that is no prefix").unwrap();
-        ok(h.pull(
-            "run-s",
-            &out,
-            &[("STAGE_RANGE_JOBS", jobs), ("STAGE_RANGE_BYTES", "100000")],
-        ));
-        assert!(fs::read(out.join("big.bin")).unwrap() == body);
-        let statuses: Vec<u16> = h
-            .fakes
+    assert!(
+        h.fakes
             .origin_log()
-            .into_iter()
-            .filter(|request| request.key == key)
-            .map(|request| request.status)
-            .collect();
-        assert_eq!(statuses, [200]);
-    }
-
-    // a complete partial left by a failed move is done once the origin says nothing is left
-    h.fakes.set_origin_mode(OriginMode::Ranges);
-    h.fakes.clear_logs();
-    let out = h.path("complete");
-    fs::create_dir_all(out.join(".pull")).unwrap();
-    fs::write(out.join(".pull/1.partial"), &body).unwrap();
-    ok(h.pull("run-s", &out, &[("STAGE_RANGE_JOBS", "1")]));
-    assert!(fs::read(out.join("big.bin")).unwrap() == body);
-    let statuses: Vec<u16> = h
-        .fakes
-        .origin_log()
-        .into_iter()
-        .filter(|request| request.key == key)
-        .map(|request| request.status)
-        .collect();
-    assert_eq!(statuses, [416]);
-}
-
-/// A sidecar for `big.bin` of `run`, as a ranged pull writes it
-fn sidecar(run: &str, hash: &str, total: u64, done: &str) -> String {
-    format!(
-        "cloudlease-pull-ranges 2\nrun {run}\nname big.bin\nblake3 {hash}\ntotal {total}\nbase 0\nrange-bytes 100000\ndone {done}\n"
-    )
-}
-
-// a ranged partial that no longer fits what the origin serves starts over once, cleanly
-#[test]
-fn stale_ranged_partials_start_over() {
-    let h = Harness::new();
-    let body = one_file_run(&h, "run-o");
-    let key = "staging/run-o/big.bin";
-    let hash = b3(&body);
-    let ranged = [("STAGE_RANGE_JOBS", "4"), ("STAGE_RANGE_BYTES", "100000")];
-    let plant = |out: &Path, sidecar_text: &str, len: usize| {
-        fs::create_dir_all(out.join(".pull")).unwrap();
-        fs::write(out.join(".pull/1.partial"), vec![0; len]).unwrap();
-        fs::write(out.join(".pull/1.ranges"), sidecar_text).unwrap();
-    };
-
-    // (a) a sidecar for a larger object: its pending ranges answer 416
-    let out = h.path("unsatisfiable");
-    plant(&out, &sidecar("run-o", &hash, 2_000_000, "0-9"), 2_000_000);
-    h.fakes.clear_logs();
-    let output = ok(h.pull("run-o", &out, &ranged));
-    assert!(fs::read(out.join("big.bin")).unwrap() == body);
-    assert!(
-        stderr(&output).contains("cloudlease pull: big.bin: the origin has no such range"),
-        "{}",
-        stderr(&output)
+            .iter()
+            .any(|request| request.status == 503)
     );
-    let log = h.fakes.origin_log();
-    let statuses: Vec<u16> = log
-        .iter()
-        .filter(|r| r.key == key)
-        .map(|r| r.status)
+    // nothing but the run's files and the manifests is left behind
+    let left: BTreeSet<String> = fs::read_dir(&out)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
-    assert!(statuses.contains(&416), "{statuses:?}");
-    // after the 416s, all ten ranges of the real object come down afresh
-    let fresh: BTreeSet<String> = log
-        .iter()
-        .filter(|r| r.key == key && r.status == 206)
-        .filter_map(|r| r.range.clone())
-        .collect();
-    assert_eq!(fresh.len(), 10, "{fresh:?}");
-    assert!(!out.join(".pull/1.ranges").exists() && !out.join(".pull/1.partial").exists());
+    assert_eq!(
+        left,
+        BTreeSet::from([
+            ".cloudlease-pull.lock".into(),
+            "BLAKE3SUMS".into(),
+            "big.bin".into()
+        ])
+    );
 
-    // (d) a sidecar from another run, object or hash, or an older format, is reset rather than
-    // trusted: trusted, its "every range done" would hash a partial of zeros
-    let zeros = "0".repeat(64);
-    let cases = [
-        sidecar("run-other", &hash, 1_000_000, "0-9"),
-        sidecar("run-o", &hash, 1_000_000, "0-9").replace("name big.bin", "name other.bin"),
-        sidecar("run-o", &zeros, 1_000_000, "0-9"),
-        "cloudlease-pull-ranges 1\ntotal 1000000\nbase 0\nrange-bytes 100000\ndone 0-9\n"
-            .to_owned(),
-    ];
-    for (index, text) in cases.iter().enumerate() {
-        let out = h.path(&format!("foreign-{index}"));
-        plant(&out, text, 1_000_000);
-        h.fakes.clear_logs();
-        ok(h.pull("run-o", &out, &ranged));
-        assert!(fs::read(out.join("big.bin")).unwrap() == body, "{text}");
-        assert_eq!(ranges_of(&h, key).len(), 10, "{text}");
-    }
-    // the same sidecar with the right run, name and hash is trusted: nothing is fetched,
-    // and the zeros fail the hash
-    let out = h.path("trusted");
-    plant(&out, &sidecar("run-o", &hash, 1_000_000, "0-9"), 1_000_000);
-    h.fakes.clear_logs();
-    let output = fails(h.pull("run-o", &out, &ranged));
-    assert!(stderr(&output).contains("big.bin does not match its blake3 hash"));
-    assert!(ranges_of(&h, key).is_empty());
+    // an origin that ignores Range still serves the object whole
+    h.fakes.set_origin_mode(OriginMode::IgnoreRange);
+    let single = h.path("single");
+    ok(h.pull("run-r", &single, &env));
+    assert!(fs::read(single.join("big.bin")).unwrap() == body);
 }
 
-// a ranged partial resumes only through its sidecar: an origin that stops serving ranges, or
-// STAGE_RANGE_JOBS=1, starts the object over as one stream
+// T-P16: the flags: --keep-parts, --force, --no-verify, and a signed query in place of a key
 #[test]
-fn ranged_partials_start_over_as_one_stream() {
+fn pull_flags_keep_parts_force_and_skip_checks() {
     let h = Harness::new();
-    let body = one_file_run(&h, "run-d");
-    let key = "staging/run-d/big.bin";
-    let ranged = [("STAGE_RANGE_JOBS", "4"), ("STAGE_RANGE_BYTES", "100000")];
-    // a pull whose range at 300000 never comes leaves a sparse partial and its sidecar
-    let interrupted = |out: &Path| {
-        h.fakes.fault(Fault {
-            key: key.into(),
-            offset: Some(300_000),
-            kind: FaultKind::Status(500),
-            times: None,
-        });
-        fails(h.pull("run-d", out, &ranged));
-        h.fakes.clear_faults();
-        let done = done_ranges(&out.join(".pull/1.ranges"));
-        assert!(!done.is_empty() && !done.contains(&3), "{done:?}");
-        h.fakes.clear_logs();
-    };
+    let sample = h.stage_sample("run-1");
+    let pinned = [("STAGE_SUMS_BLAKE3", sample.sums_b3.as_str())];
 
-    // (c) one stream never reads the holes as data
-    let out = h.path("single");
-    interrupted(&out);
-    ok(h.pull("run-d", &out, &[("STAGE_RANGE_JOBS", "1")]));
-    assert!(fs::read(out.join("big.bin")).unwrap() == body);
-    assert_eq!(ranges_of(&h, key), [None]);
-    assert!(!out.join(".pull/1.ranges").exists());
+    // --keep-parts leaves each part beside its joined file
+    let out = h.path("kept");
+    let output = ok(h
+        .pull_command(&pinned)
+        .args([
+            OsStr::new("--keep-parts"),
+            OsStr::new("run-1"),
+            out.as_os_str(),
+        ])
+        .output()
+        .unwrap());
+    sample.same(&out);
+    assert!(stdout(&output).contains("joined: big.bin\n"));
+    for part in ["big.bin.part-0000", "big.bin.part-0002", "c.bin.part-0001"] {
+        assert!(out.join(part).is_file(), "{part}");
+    }
 
-    // (b) an origin that now ignores Range answers the ranges 200, and the object comes whole
-    let out = h.path("dropped");
-    interrupted(&out);
-    h.fakes.set_origin_mode(OriginMode::IgnoreRange);
-    let output = ok(h.pull("run-d", &out, &ranged));
-    assert!(fs::read(out.join("big.bin")).unwrap() == body);
+    // a rerun fetches only the manifests; --force fetches everything again
+    let out = h.path("forced");
+    ok(h.pull("run-1", &out, &pinned));
+    h.fakes.clear_logs();
+    let output = ok(h.pull("run-1", &out, &pinned));
+    assert_eq!(
+        stdout(&output),
+        format!("run run-1 pulled to {}\n", out.display())
+    );
+    let fetched: BTreeSet<String> = h.fakes.origin_gets().into_iter().map(|r| r.key).collect();
+    assert_eq!(
+        fetched,
+        BTreeSet::from([
+            "staging/run-1/ASSEMBLE".into(),
+            "staging/run-1/BLAKE3SUMS".into()
+        ])
+    );
+    h.fakes.clear_logs();
+    let output = ok(h
+        .pull_command(&pinned)
+        .args([OsStr::new("--force"), OsStr::new("run-1"), out.as_os_str()])
+        .output()
+        .unwrap());
+    sample.same(&out);
+    assert!(stdout(&output).contains("pulled: a.bin\n"));
+    assert!(stdout(&output).contains("joined: big.bin\n"));
+    let fetched: BTreeSet<String> = h.fakes.origin_gets().into_iter().map(|r| r.key).collect();
+    for key in ["a.bin", "sub/b.bin", "big.bin.part-0001", "c.bin.part-0000"] {
+        assert!(fetched.contains(&format!("staging/run-1/{key}")), "{key}");
+    }
+
+    // --no-verify lands bytes that no longer match their hash; a checked pull refuses them
+    h.fakes.copy_prefix("staging/run-1/", "staging/run-9/");
+    let mut tampered = h.fakes.body("staging/run-9/a.bin").unwrap();
+    tampered[0] ^= 1;
+    h.fakes.put("staging/run-9/a.bin", &tampered, &[]);
+    fails(h.pull("run-9", &h.path("checked"), &[]));
+    let out = h.path("unchecked");
+    ok(h.pull_command(&[])
+        .args([
+            OsStr::new("--no-verify"),
+            OsStr::new("run-9"),
+            out.as_os_str(),
+        ])
+        .output()
+        .unwrap());
+    assert_eq!(fs::read(out.join("a.bin")).unwrap(), tampered);
+    // BLAKE3SUMS is still checked against its pin
+    let zeros = "0".repeat(64);
+    let output = fails(
+        h.pull_command(&[("STAGE_SUMS_BLAKE3", &zeros)])
+            .args([
+                OsStr::new("--no-verify"),
+                OsStr::new("run-9"),
+                h.path("pinned").as_os_str(),
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        stderr(&output),
+        "cloudlease pull: BLAKE3SUMS does not match STAGE_SUMS_BLAKE3\n"
+    );
+
+    // a query signed elsewhere opens the run with no private key on the pull host
+    let signed = stdout(&ok(h
+        .pull_command(&[])
+        .args(["sign", "run-1"])
+        .output()
+        .unwrap()));
+    let query_file = h.write("query.txt", signed.as_bytes());
+    let out = h.path("by-file");
+    ok(h.pull_command(&pinned)
+        .env_remove("STAGE_PRIVATE_KEY")
+        .env_remove("STAGE_KEY_PAIR_ID")
+        .arg("--signed-query-file")
+        .arg(&query_file)
+        .arg("run-1")
+        .arg(&out)
+        .output()
+        .unwrap());
+    sample.same(&out);
+    let out = h.path("by-env");
+    ok(h.pull_command(&pinned)
+        .env_remove("STAGE_PRIVATE_KEY")
+        .env_remove("STAGE_KEY_PAIR_ID")
+        .env("STAGE_SIGNED_QUERY", signed.trim_end())
+        .arg("run-1")
+        .arg(&out)
+        .output()
+        .unwrap());
+    sample.same(&out);
+    // a query for another run opens nothing of this one
+    let other = stdout(&ok(h
+        .pull_command(&[])
+        .args(["sign", "run-9"])
+        .output()
+        .unwrap()));
+    let output = fails(
+        h.pull_command(&[])
+            .env_remove("STAGE_PRIVATE_KEY")
+            .env("STAGE_SIGNED_QUERY", other.trim_end())
+            .arg("run-1")
+            .arg(h.path("wrong-query"))
+            .output()
+            .unwrap(),
+    );
     assert!(
-        stderr(&output).contains(
-            "cloudlease pull: big.bin: the origin stopped serving byte ranges; starting it again\n"
+        stderr(&output).ends_with(
+            "cloudlease pull: no BLAKE3SUMS for run run-1: it is not sealed yet, or the run name is wrong\n"
         ),
         "{}",
         stderr(&output)
     );
-    let statuses: Vec<u16> = h
-        .fakes
-        .origin_log()
-        .into_iter()
-        .filter(|request| request.key == key)
-        .map(|request| request.status)
-        .collect();
-    assert!(statuses.iter().all(|status| *status == 200), "{statuses:?}");
-    assert!(!out.join(".pull/1.ranges").exists() && !out.join(".pull/1.partial").exists());
-}
-
-// the smallest STAGE_RANGE_BYTES still cuts an object into ranges of that size
-#[test]
-fn the_smallest_range_size_pulls_in_small_ranges() {
-    let h = Harness::new();
-    let body = bytes("small", 20_000);
-    h.publish(
-        "run-t",
-        &[("small.bin", &body)],
-        &line_for("small.bin", &body),
+    // and without a query, the key is required
+    let output = fails(
+        h.pull_command(&[])
+            .env_remove("STAGE_PRIVATE_KEY")
+            .arg("run-1")
+            .arg(h.path("no-key"))
+            .output()
+            .unwrap(),
     );
-    let out = h.path("out");
-    ok(h.pull(
-        "run-t",
-        &out,
-        &[("STAGE_RANGE_JOBS", "8"), ("STAGE_RANGE_BYTES", "1024")],
-    ));
-    assert!(fs::read(out.join("small.bin")).unwrap() == body);
-    let mut requested = ranges_of(&h, "staging/run-t/small.bin");
-    requested.sort();
-    let mut expected: Vec<Option<String>> = (0..20_u64)
-        .map(|index| {
-            let start = index * 1024;
-            Some(format!("bytes={start}-{}", (start + 1023).min(19_999)))
-        })
-        .collect();
-    expected.sort();
-    assert_eq!(requested, expected);
+    assert_eq!(
+        stderr(&output),
+        "cloudlease pull: STAGE_PRIVATE_KEY is required\n"
+    );
 }
 
-// a stream cut mid-body resumes after what arrived; failures are retried
+// a directory stages each of its files under `<name>/<relative path>`, or its relative path
+// alone, split ones as parts, and pulls back byte for byte
 #[test]
-fn single_streams_retry_and_resume_after_a_cut() {
+fn a_directory_stages_whole_and_pulls_back() {
     let h = Harness::new();
-    let body = one_file_run(&h, "run-c");
-    let key = "staging/run-c/big.bin";
-    for kind in [
-        FaultKind::Status(500),
-        FaultKind::Status(503),
-        FaultKind::Cut(250_000),
-    ] {
-        h.fakes.fault(Fault {
-            key: key.into(),
-            offset: None,
-            kind,
-            times: Some(1),
-        });
+    let files = [
+        ("a.bin", 700),
+        ("sub/b.bin", 300),
+        ("sub/deep/big.bin", 2_500_000),
+    ];
+    for (name, len) in files {
+        h.write(&format!("tree/{name}"), &bytes(name, len));
     }
-    let out = h.path("out");
-    ok(h.pull("run-c", &out, &[("STAGE_RANGE_JOBS", "1")]));
-    assert!(fs::read(out.join("big.bin")).unwrap() == body);
-    let requests: Vec<(Option<String>, u16)> = h
-        .fakes
-        .origin_log()
-        .into_iter()
-        .filter(|request| request.key == key)
-        .map(|request| (request.range, request.status))
-        .collect();
+    let tree = h.path("tree");
+    let output = ok(h.stage(
+        "run-1",
+        &[OsStr::new("put"), tree.as_os_str(), OsStr::new("data")],
+    ));
+    let lines: BTreeSet<&str> = stdout(&output).leak().lines().collect();
     assert_eq!(
-        requests,
+        lines,
+        BTreeSet::from([
+            "staged: staging/run-1/data/a.bin",
+            "staged: staging/run-1/data/sub/b.bin",
+            "staged: staging/run-1/data/sub/deep/big.bin.part-0000",
+            "staged: staging/run-1/data/sub/deep/big.bin.part-0001",
+            "staged: staging/run-1/data/sub/deep/big.bin.part-0002",
+        ])
+    );
+    for name in ["data/a.bin", "data/sub/b.bin", "data/sub/deep/big.bin"] {
+        ok(h.stage("run-1", &[OsStr::new("has"), OsStr::new(name)]));
+    }
+    // a rerun skips every object
+    let output = ok(h.stage(
+        "run-1",
+        &[OsStr::new("put"), tree.as_os_str(), OsStr::new("data")],
+    ));
+    assert!(
+        stdout(&output)
+            .lines()
+            .all(|line| line.starts_with("already staged: ")),
+        "{}",
+        stdout(&output)
+    );
+    let sums_b3 = h.seal("run-1");
+    let out = h.path("out");
+    let output = ok(h.pull("run-1", &out, &[("STAGE_SUMS_BLAKE3", &sums_b3)]));
+    assert!(stdout(&output).contains("joined: data/sub/deep/big.bin\n"));
+    for (name, len) in files {
+        assert!(
+            fs::read(out.join("data").join(name)).unwrap() == bytes(name, len),
+            "{name}"
+        );
+    }
+
+    // with no name, the files keep their relative paths
+    ok(h.stage("run-2", &[OsStr::new("put"), tree.as_os_str()]));
+    assert_eq!(
+        h.fakes.keys("staging/run-2/"),
         [
-            (None, 500),
-            (None, 503),
-            (None, 200),
-            (Some("bytes=250000-".to_owned()), 206),
+            "staging/run-2/a.bin",
+            "staging/run-2/sub/b.bin",
+            "staging/run-2/sub/deep/big.bin.part-0000",
+            "staging/run-2/sub/deep/big.bin.part-0001",
+            "staging/run-2/sub/deep/big.bin.part-0002",
         ]
     );
 
-    // in ranges, a cut range resumes inside itself
-    h.fakes.clear_logs();
-    h.fakes.fault(Fault {
-        key: key.into(),
-        offset: Some(200_000),
-        kind: FaultKind::Cut(30_000),
-        times: Some(1),
-    });
-    let out = h.path("ranged");
-    ok(h.pull(
-        "run-c",
-        &out,
-        &[("STAGE_RANGE_JOBS", "3"), ("STAGE_RANGE_BYTES", "100000")],
-    ));
-    assert!(fs::read(out.join("big.bin")).unwrap() == body);
-    let ranges = ranges_of(&h, key);
-    assert!(
-        ranges.contains(&Some("bytes=230000-299999".to_owned())),
-        "{ranges:?}"
+    // a tree whose names differ only in case is refused before anything is sent; a
+    // case-insensitive volume keeps one spelling, so there is no such tree to refuse
+    // (check_tree's own tests cover the rule on every host)
+    h.write("cased/Data/a", b"a");
+    h.write("cased/data/b", b"b");
+    if fs::read_dir(h.path("cased")).unwrap().count() == 2 {
+        let output = fails(h.stage("run-3", &[OsStr::new("put"), h.path("cased").as_os_str()]));
+        assert_eq!(
+            stderr(&output),
+            "cloudlease stage: Data and data differ only in case; stage one of them under another name\n"
+        );
+        assert!(h.fakes.keys("staging/run-3/").is_empty());
+    }
+
+    // so are names seal would refuse once it adds its own: a directory where BLAKE3SUMS goes,
+    // and one where a split file's part goes
+    h.write("sealed/BLAKE3SUMS/child", b"child");
+    let output = fails(h.stage("run-6", &[OsStr::new("put"), h.path("sealed").as_os_str()]));
+    assert_eq!(
+        stderr(&output),
+        "cloudlease stage: BLAKE3SUMS is both a file and a directory; stage one of them under another name\n"
     );
-    assert_eq!(ranges.len(), 11);
+    assert!(h.fakes.keys("staging/run-6/").is_empty());
+    h.write("parted/data", &bytes("data", 2_500_000));
+    h.write("parted/data.part-0000/child", b"child");
+    let output = fails(h.stage("run-7", &[OsStr::new("put"), h.path("parted").as_os_str()]));
+    assert_eq!(
+        stderr(&output),
+        "cloudlease stage: data.part-0000 is both a file and a directory; stage one of them under another name\n"
+    );
+    assert!(h.fakes.keys("staging/run-7/").is_empty());
+
+    // so is a file named like a split part's working file, which a pull would write over
+    h.write("working/data", &bytes("data", 2_500_000));
+    h.write("working/data.part-0000.blob-beam.part", b"mine");
+    let output = fails(h.stage("run-4", &[OsStr::new("put"), h.path("working").as_os_str()]));
+    assert_eq!(
+        stderr(&output),
+        "cloudlease stage: names ending in .blob-beam.part, .blob-beam.state.json, .blob-beam.state.json.tmp or .blob-beam.partial are reserved for pull's working files: data.part-0000.blob-beam.part\n"
+    );
+    assert!(h.fakes.keys("staging/run-4/").is_empty());
+
+    // and a name too long to land with its working files beside it
+    let long = "l".repeat(221);
+    h.write(&format!("long/{long}"), b"long");
+    let output = fails(h.stage("run-5", &[OsStr::new("put"), h.path("long").as_os_str()]));
+    assert_eq!(
+        stderr(&output),
+        format!(
+            "cloudlease stage: name segments must be at most 255 bytes, the last at most 220: {long}\n"
+        )
+    );
+    assert!(h.fakes.keys("staging/run-5/").is_empty());
 }
 
-// a reader that goes away mid-pull stops it starting more downloads, rather than letting the
-// rest of a large run transfer before it exits
+// put skips an object whose size, CRC-64/NVME and metadata match, uploads again one an older
+// upload left without a CRC, and --force uploads regardless
 #[test]
-fn a_closed_stdout_stops_a_pull_starting_downloads() {
+fn put_skips_matching_objects_and_restages_the_rest() {
     let h = Harness::new();
-    let names = ["a.bin", "b.bin", "c.bin", "d.bin"];
-    for name in names {
-        let file = h.write(&format!("src/{name}"), &bytes(name, 100));
-        ok(h.put("run-1", &file, None));
-    }
-    let sums = h.seal("run-1");
-    h.fakes.clear_logs();
-    let (reader, writer) = std::io::pipe().unwrap();
-    drop(reader);
-    let output = h
-        .pull_command(&[("STAGE_SUMS_BLAKE3", sums.as_str()), ("STAGE_JOBS", "1")])
-        .arg("run-1")
-        .arg(h.path("closed"))
-        .stdout(writer)
-        .stderr(Stdio::piped())
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(stderr(&output), "");
-    let fetched: Vec<String> = h
-        .fakes
-        .origin_log()
-        .into_iter()
-        .map(|request| request.key)
-        .filter(|key| key.ends_with(".bin"))
-        .collect();
+    let body = bytes("a", 700);
+    let a = h.write("src/a.bin", &body);
+    let put_count = |h: &Harness| {
+        h.fakes
+            .s3_log()
+            .iter()
+            .filter(|op| op.starts_with("PUT ") || op.starts_with("CREATE "))
+            .count()
+    };
     assert_eq!(
-        fetched,
-        ["staging/run-1/a.bin"],
-        "only the first download, whose line failed"
+        stdout(&ok(h.put("run-1", &a, None))),
+        "staged: staging/run-1/a.bin\n"
+    );
+    assert_eq!(
+        h.fakes.object("staging/run-1/a.bin").unwrap().crc,
+        Some(blob_beam::checksum::Crc64Nvme::of(&body))
+    );
+    h.fakes.clear_logs();
+    assert_eq!(
+        stdout(&ok(h.put("run-1", &a, None))),
+        "already staged: staging/run-1/a.bin\n"
+    );
+    assert_eq!(put_count(&h), 0);
+
+    // an object with the same bytes and hash but no CRC, as the AWS SDK left it, goes again
+    // once, then is skipped
+    h.fakes
+        .put("staging/run-1/a.bin", &body, &[("blake3", &b3(&body))]);
+    h.fakes.clear_logs();
+    assert_eq!(
+        stdout(&ok(h.put("run-1", &a, None))),
+        "staged: staging/run-1/a.bin\n"
+    );
+    assert_eq!(put_count(&h), 1);
+    h.fakes.clear_logs();
+    assert_eq!(
+        stdout(&ok(h.put("run-1", &a, None))),
+        "already staged: staging/run-1/a.bin\n"
+    );
+    assert_eq!(put_count(&h), 0);
+
+    // the same bytes and CRC under other metadata go again
+    assert!(h.fakes.object("staging/run-1/a.bin").unwrap().crc.is_some());
+    h.fakes.set_meta("staging/run-1/a.bin", "blake3", "other");
+    assert_eq!(
+        stdout(&ok(h.put("run-1", &a, None))),
+        "staged: staging/run-1/a.bin\n"
+    );
+
+    // --force uploads what matches
+    h.fakes.clear_logs();
+    let output = ok(h.stage(
+        "run-1",
+        &[OsStr::new("put"), OsStr::new("--force"), a.as_os_str()],
+    ));
+    assert_eq!(stdout(&output), "staged: staging/run-1/a.bin\n");
+    assert_eq!(put_count(&h), 1);
+
+    // a split file skips each part that matches
+    let big = h.write("src/big.bin", &bytes("big", 2_500_000));
+    ok(h.put("run-1", &big, None));
+    let output = ok(h.put("run-1", &big, None));
+    assert_eq!(
+        stdout(&output),
+        "already staged: staging/run-1/big.bin.part-0000\nalready staged: staging/run-1/big.bin.part-0001\nalready staged: staging/run-1/big.bin.part-0002\n"
+    );
+}
+
+/// The most parts any upload journal under `dir` records
+fn journaled_parts(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .map(|entry| entry.unwrap().path())
+        .map(|path| {
+            if path.is_dir() {
+                journaled_parts(&path)
+            } else if path.extension() == Some(OsStr::new("json")) {
+                fs::read_to_string(&path).map_or(0, |text| text.matches("\"etag\"").count())
+            } else {
+                0
+            }
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+// a multipart upload killed partway resumes from its journal: the parts S3 holds are not sent
+// again
+#[test]
+fn an_interrupted_multipart_upload_resumes() {
+    let h = Harness::new();
+    let large = bytes("resume", 20 * 1024 * 1024 + 3);
+    let file = h.write("src/large.bin", &large);
+    let settings = [
+        ("STAGE_PART_BYTES", "25769803776"),
+        ("STAGE_CHUNK_BYTES", "5242880"),
+    ];
+    // two parts land, the rest never get an answer, and the upload is killed
+    h.fakes.state.stall_parts_after.store(2, Ordering::SeqCst);
+    let mut put = h
+        .stage_command("run-1", &settings)
+        .args([OsStr::new("put"), file.as_os_str()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // the journal, under $HOME/.local/state, records both acknowledgments within a second
+    let journals = h.path("home/.local/state/cloudlease/stage-uploads");
+    let started = Instant::now();
+    while journaled_parts(&journals) < 2 {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the journal never held two parts"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    put.kill().unwrap();
+    put.wait().unwrap();
+    assert!(!h.fakes.exists("staging/run-1/large.bin"));
+    assert_eq!(h.fakes.open_uploads(), 1);
+
+    h.fakes.state.stall_parts_after.store(0, Ordering::SeqCst);
+    h.fakes.clear_logs();
+    let output = ok(h.stage_with("run-1", &settings, &[OsStr::new("put"), file.as_os_str()]));
+    assert_eq!(stdout(&output), "staged: staging/run-1/large.bin\n");
+    let log = h.fakes.s3_log();
+    assert!(
+        log.contains(&"LISTPARTS staging/run-1/large.bin".to_owned()),
+        "{log:?}"
+    );
+    assert!(!log.iter().any(|op| op.starts_with("CREATE ")), "{log:?}");
+    let sent = log.iter().filter(|op| op.starts_with("PART")).count();
+    assert_eq!(sent, 3, "{log:?}");
+    assert!(h.fakes.body("staging/run-1/large.bin").unwrap() == large);
+    assert_eq!(h.fakes.open_uploads(), 0);
+    assert_eq!(
+        h.fakes.object("staging/run-1/large.bin").unwrap().crc,
+        Some(blob_beam::checksum::Crc64Nvme::of(&large))
     );
 }
 

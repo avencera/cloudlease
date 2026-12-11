@@ -20,7 +20,7 @@
 //! EC2 every pool of the class at once, and EC2's `price-capacity-optimized` allocation picks
 //! the pool least likely to be interrupted.
 
-use std::fmt;
+use std::{fmt, future::Future};
 
 use cloudlease_core::{
     ids::{Generation, OwnerId, ResourceId},
@@ -28,7 +28,10 @@ use cloudlease_core::{
     tags::{ManagedTags, OwnerTags, ResourceKind},
 };
 use cloudlease_provider::{
-    aws::{AvailabilityZone, AwsKind, RegionalSpec, SubnetId},
+    aws::{
+        AvailabilityZone, AwsInstance, AwsKind, AwsRegion, AwsSpotProvider, LaunchedInstance,
+        RegionalSpec, SpotPricePoint, SpotPriceQuery, SubnetId,
+    },
     digitalocean::{DoKind, DoSpec},
     error::{ProviderError, ProviderErrorCode, ProviderResult},
     latitude::{self, LatKind, LatSpec},
@@ -498,6 +501,66 @@ where
                 out_of_stock.join(", ")
             ),
         ))
+    }
+}
+
+/// The AWS calls a run object makes to learn what a Spot machine costs, beyond
+/// [`CloudProvider`]
+///
+/// Each fails like any other AWS call when AWS is not configured.
+pub trait SpotCalls {
+    /// Launches an AWS machine as [`CloudProvider::create`] does, returning the pool EC2
+    /// chose with the instance
+    fn launch_aws(
+        &self,
+        owner: &OwnerTags,
+        spec: &RegionalSpec,
+    ) -> impl Future<Output = ProviderResult<LaunchedInstance>>;
+
+    /// Reads one pool's Linux Spot price history in `region`, oldest first
+    fn spot_price_history(
+        &self,
+        region: &AwsRegion,
+        query: SpotPriceQuery,
+    ) -> impl Future<Output = ProviderResult<Vec<SpotPricePoint>>>;
+
+    /// Describes one AWS instance in `region`
+    fn describe_aws_instance(
+        &self,
+        region: &AwsRegion,
+        id: &ResourceId,
+    ) -> impl Future<Output = ProviderResult<AwsInstance>>;
+}
+
+impl<D, P, L, A> SpotCalls for Providers<D, P, L, A>
+where
+    D: CloudProvider<Trust = Trusted, Kind = DoKind, Spec = DoSpec>,
+    P: CloudProvider<Trust = Trusted, Kind = PnapKind, Spec = PnapSpec>,
+    L: CloudProvider<Trust = Trusted, Kind = LatKind, Spec = LatSpec>,
+    A: AwsSpotProvider,
+{
+    async fn launch_aws(
+        &self,
+        owner: &OwnerTags,
+        spec: &RegionalSpec,
+    ) -> ProviderResult<LaunchedInstance> {
+        self.aws()?.launch(owner, spec).await
+    }
+
+    async fn spot_price_history(
+        &self,
+        region: &AwsRegion,
+        query: SpotPriceQuery,
+    ) -> ProviderResult<Vec<SpotPricePoint>> {
+        self.aws()?.describe_spot_price_history(region, query).await
+    }
+
+    async fn describe_aws_instance(
+        &self,
+        region: &AwsRegion,
+        id: &ResourceId,
+    ) -> ProviderResult<AwsInstance> {
+        self.aws()?.describe_instance(region, id).await
     }
 }
 

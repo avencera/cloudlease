@@ -9,8 +9,9 @@ use cloudlease_core::{
 };
 use cloudlease_provider::{
     aws::{
-        Aws, AwsCredentials, AwsKind, AwsRegion, AwsRegions, Ec2Client, Ec2ClientOptions,
-        RegionalSpec,
+        Aws, AwsCredentials, AwsInstance, AwsKind, AwsRegion, AwsRegions, AwsSpotProvider,
+        Ec2Client, Ec2ClientOptions, LaunchedInstance, RegionalSpec, SpotPricePoint,
+        SpotPriceQuery,
     },
     error::ProviderResult,
     provider::{CloudProvider, Presence},
@@ -96,6 +97,34 @@ impl CloudProvider for WorkersAws {
 
     async fn inventory(&self) -> ProviderResult<Inventory<AwsKind>> {
         self.regions()?.inventory().await
+    }
+}
+
+impl AwsSpotProvider for WorkersAws {
+    async fn launch(
+        &self,
+        owner: &OwnerTags,
+        spec: &RegionalSpec,
+    ) -> ProviderResult<LaunchedInstance> {
+        self.regions()?.launch(owner, spec).await
+    }
+
+    async fn describe_spot_price_history(
+        &self,
+        region: &AwsRegion,
+        query: SpotPriceQuery,
+    ) -> ProviderResult<Vec<SpotPricePoint>> {
+        self.regions()?
+            .describe_spot_price_history(region, query)
+            .await
+    }
+
+    async fn describe_instance(
+        &self,
+        region: &AwsRegion,
+        id: &ResourceId,
+    ) -> ProviderResult<AwsInstance> {
+        self.regions()?.describe_instance(region, id).await
     }
 }
 

@@ -6,16 +6,20 @@
 use std::{
     collections::HashSet,
     num::{NonZeroU16, NonZeroU32},
+    time::Duration,
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+use chrono::{DateTime, SecondsFormat, Utc};
+use cloudlease_core::time::UnixMillis;
 
 use super::{
     LaunchPools,
     client::{AwsRequestSafety, Ec2Client},
     xml::{
         parse_create_fleet, parse_image, parse_instance_page, parse_instance_type,
-        parse_security_group_page, parse_spot_instance_requests, parse_subnet,
+        parse_security_group_page, parse_spot_instance_requests, parse_spot_price_page,
+        parse_subnet,
     },
 };
 use crate::{
@@ -26,6 +30,16 @@ use crate::{
 };
 
 const MAX_INVENTORY_PAGES: usize = 100;
+/// The most price points EC2 returns on one `DescribeSpotPriceHistory` page
+const SPOT_PRICE_PAGE_SIZE: &str = "1000";
+/// The only product a launch runs: Linux on the default VPC
+const SPOT_PRODUCT: &str = "Linux/UNIX";
+/// The longest one Spot price history read may take, across all its pages
+///
+/// A price read is optional and its caller retries later, so it gets one attempt a page
+/// and never the full retry policy, which keeps a stalled endpoint from holding up the
+/// caller for minutes
+pub const SPOT_PRICE_READ_BUDGET: Duration = Duration::from_secs(20);
 /// The largest user data EC2 accepts, before base64 encoding
 pub const MAX_USER_DATA_BYTES: usize = 16 * 1024;
 
@@ -206,6 +220,8 @@ pub struct AwsInstance {
     lifecycle: Lifecycle,
     tags: Vec<AwsTag>,
     spot_instance_request_id: Option<String>,
+    // the type and zone EC2 still reports for a retiring instance
+    retired_pool: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -238,6 +254,7 @@ impl AwsInstance {
             lifecycle: Lifecycle::Present { state, details },
             tags,
             spot_instance_request_id: None,
+            retired_pool: None,
         })
     }
 
@@ -258,6 +275,7 @@ impl AwsInstance {
             lifecycle: Lifecycle::Retiring { state },
             tags,
             spot_instance_request_id: None,
+            retired_pool: None,
         })
     }
 
@@ -266,6 +284,31 @@ impl AwsInstance {
     pub fn with_spot_instance_request_id(mut self, id: String) -> Self {
         self.spot_instance_request_id = Some(id);
         self
+    }
+
+    /// Records the instance type and Availability Zone EC2 reported for a retiring instance
+    #[must_use]
+    pub fn with_retired_pool(mut self, instance_type: String, availability_zone: String) -> Self {
+        if matches!(self.lifecycle, Lifecycle::Retiring { .. }) {
+            self.retired_pool = Some((instance_type, availability_zone));
+        }
+        self
+    }
+
+    /// Returns the instance type and Availability Zone, which EC2 keeps reporting for about
+    /// an hour after the instance terminated
+    #[must_use]
+    pub fn pool(&self) -> Option<(&str, &str)> {
+        match &self.lifecycle {
+            Lifecycle::Present { details, .. } => Some((
+                details.instance_type.as_str(),
+                details.availability_zone.as_str(),
+            )),
+            Lifecycle::Retiring { .. } => self
+                .retired_pool
+                .as_ref()
+                .map(|(instance_type, zone)| (instance_type.as_str(), zone.as_str())),
+        }
     }
 
     /// Returns the instance ID
@@ -880,6 +923,35 @@ pub enum InstanceFilter {
     Tag(AwsTag),
 }
 
+/// The Spot price history of one pool over a time range
+///
+/// EC2 returns the price in effect at `start` as well as every change up to `end`, so a range
+/// of one instant still answers that instant's price.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SpotPriceQuery {
+    /// The instance type
+    pub instance_type: InstanceType,
+    /// The Availability Zone
+    pub availability_zone: AvailabilityZone,
+    /// The start of the range
+    pub start: UnixMillis,
+    /// The end of the range, no earlier than `start`
+    pub end: UnixMillis,
+}
+
+/// One Spot price change EC2 reported: the hourly Linux price of a pool from `timestamp` on
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SpotPricePoint {
+    /// When the price took effect
+    pub timestamp: UnixMillis,
+    /// The hourly price in US dollars as EC2 wrote it, such as `1.269600`
+    pub spot_price: String,
+    /// The instance type
+    pub instance_type: String,
+    /// The Availability Zone
+    pub availability_zone: String,
+}
+
 /// The EC2 actions the adapter uses, one method per action
 ///
 /// A launch is never replayed after an ambiguous failure; the caller reads state instead.
@@ -967,6 +1039,13 @@ pub trait Ec2 {
 
     /// Terminates one instance
     fn terminate_instance(&self, instance_id: String) -> LocalFuture<'_, ProviderResult<()>>;
+
+    /// Reads one pool's Linux Spot price history over a range, across all pages, oldest
+    /// first
+    fn describe_spot_price_history(
+        &self,
+        query: SpotPriceQuery,
+    ) -> LocalFuture<'_, ProviderResult<Vec<SpotPricePoint>>>;
 }
 
 /// Reports whether a failed write may still have happened
@@ -1249,6 +1328,54 @@ impl<T: HttpTransport, R: Runtime> Ec2 for Ec2Client<T, R> {
     fn terminate_instance(&self, instance_id: String) -> LocalFuture<'_, ProviderResult<()>> {
         Box::pin(self.instance_action("TerminateInstances", instance_id))
     }
+
+    fn describe_spot_price_history(
+        &self,
+        query: SpotPriceQuery,
+    ) -> LocalFuture<'_, ProviderResult<Vec<SpotPricePoint>>> {
+        Box::pin(async move {
+            if query.end < query.start {
+                return Err(ProviderError::validation(
+                    "a Spot price range must not end before it starts",
+                ));
+            }
+            let mut points = Vec::new();
+            let mut next_token = None;
+            let mut seen_tokens = HashSet::new();
+            let budget = u64::try_from(SPOT_PRICE_READ_BUDGET.as_millis()).unwrap_or(u64::MAX);
+            let deadline = self.now_millis().saturating_add(budget);
+            for _ in 0..MAX_INVENTORY_PAGES {
+                let response = self
+                    .read_once_before(
+                        "DescribeSpotPriceHistory",
+                        spot_price_parameters(&query, next_token.as_deref()),
+                        deadline,
+                    )
+                    .await?;
+                let page = parse_spot_price_page(&response.body)?;
+                points.extend(page.items.into_iter().filter(|point: &SpotPricePoint| {
+                    // a filter EC2 ignored must not price the wrong pool
+                    point.instance_type == query.instance_type.as_str()
+                        && point.availability_zone == query.availability_zone.as_str()
+                }));
+                let Some(token) = page.next_token else {
+                    // EC2 lists the newest change first
+                    points.sort_by_key(|point| point.timestamp);
+                    return Ok(points);
+                };
+                if !seen_tokens.insert(token.clone()) {
+                    return Err(ProviderError::invalid_response(
+                        "AWS Spot price history pagination repeated a token",
+                    ));
+                }
+                next_token = Some(token);
+            }
+
+            Err(ProviderError::invalid_response(
+                "AWS Spot price history exceeded its page limit",
+            ))
+        })
+    }
 }
 
 impl<T: HttpTransport, R: Runtime> Ec2Client<T, R> {
@@ -1332,6 +1459,40 @@ fn paginated_filter(filter: &InstanceFilter, next_token: Option<&str>) -> Vec<(S
     }
 
     parameters
+}
+
+fn spot_price_parameters(
+    range: &SpotPriceQuery,
+    next_token: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut parameters = vec![
+        query("InstanceType.1", range.instance_type.as_str()),
+        query("AvailabilityZone", range.availability_zone.as_str()),
+        query("ProductDescription.1", SPOT_PRODUCT),
+        query("StartTime", &rfc3339(range.start)),
+        query("EndTime", &rfc3339(range.end)),
+        query("MaxResults", SPOT_PRICE_PAGE_SIZE),
+    ];
+    if let Some(next_token) = next_token {
+        parameters.push(query("NextToken", next_token));
+    }
+
+    parameters
+}
+
+/// Writes a time as EC2's Query API takes it, such as `2026-12-11T05:00:00.000Z`
+fn rfc3339(at: UnixMillis) -> String {
+    i64::try_from(at.as_millis())
+        .ok()
+        .and_then(DateTime::<Utc>::from_timestamp_millis)
+        .unwrap_or_default()
+        .to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+/// Reads a time EC2 wrote, such as `2026-12-11T05:00:00.000Z`
+pub(crate) fn parse_ec2_time(value: &str) -> Option<UnixMillis> {
+    let parsed = DateTime::parse_from_rfc3339(value.trim()).ok()?;
+    UnixMillis::new(u64::try_from(parsed.timestamp_millis()).ok()?)
 }
 
 fn create_fleet_parameters(request: &CreateFleetRequest) -> Vec<(String, String)> {
@@ -1446,8 +1607,11 @@ mod tests {
         AmiId, Architecture, AvailabilityZone, AwsSpotInstanceRequestType, AwsTag,
         CreateFleetRequest, CreateFleetResponse, Ec2, Gp3Error, Gp3Performance, Gp3RootVolume,
         InstanceFilter, InstanceType, LaunchImage, LaunchPools, LaunchTemplate, LaunchTemplateId,
-        SpotMaxPrice, SpotPool, SubnetId, TcpIngress, UserData,
+        SPOT_PRICE_READ_BUDGET, SpotMaxPrice, SpotPool, SpotPriceQuery, SubnetId, TcpIngress,
+        UserData,
     };
+    use cloudlease_core::time::UnixMillis;
+
     use crate::{
         aws::client::tests::{FakeTransport, block_on, client, ok, status},
         error::ProviderErrorCode,
@@ -1484,6 +1648,121 @@ mod tests {
                 .unwrap_err();
 
         assert_eq!(error.code, ProviderErrorCode::InvalidResponse);
+    }
+
+    fn spot_query() -> SpotPriceQuery {
+        SpotPriceQuery {
+            instance_type: InstanceType::parse("c7a.8xlarge").unwrap(),
+            availability_zone: AvailabilityZone::parse("us-east-1f").unwrap(),
+            // 2026-12-11T01:00:00Z to 2026-12-11T06:00:00.250Z
+            start: UnixMillis::new(1_796_950_800_000).unwrap(),
+            end: UnixMillis::new(1_796_968_800_250).unwrap(),
+        }
+    }
+
+    fn spot_item(price: &str, timestamp: &str) -> String {
+        format!(
+            "<item><instanceType>c7a.8xlarge</instanceType>\
+             <productDescription>Linux/UNIX</productDescription><spotPrice>{price}</spotPrice>\
+             <timestamp>{timestamp}</timestamp><availabilityZone>us-east-1f</availabilityZone>\
+             </item>"
+        )
+    }
+
+    #[test]
+    fn spot_price_history_reads_every_page_and_returns_the_oldest_change_first() {
+        let first = format!(
+            "<DescribeSpotPriceHistoryResponse><requestId>r-1</requestId><spotPriceHistorySet>\
+             {}{}</spotPriceHistorySet><nextToken>page-2</nextToken>\
+             </DescribeSpotPriceHistoryResponse>",
+            spot_item("1.269600", "2026-12-11T05:00:00.000Z"),
+            spot_item("1.104300", "2026-12-11T03:00:00.000Z"),
+        );
+        // the last page ends with an empty token, as EC2 sends it
+        let last = format!(
+            "<DescribeSpotPriceHistoryResponse><requestId>r-2</requestId><spotPriceHistorySet>\
+             {}</spotPriceHistorySet><nextToken></nextToken></DescribeSpotPriceHistoryResponse>",
+            spot_item("1.000100", "2026-12-10T22:10:00.000Z"),
+        );
+        let transport = FakeTransport::with([ok(first.as_bytes()), ok(last.as_bytes())]);
+        let client = client(transport.clone());
+
+        let points = block_on(client.describe_spot_price_history(spot_query())).unwrap();
+
+        let prices: Vec<_> = points
+            .iter()
+            .map(|point| point.spot_price.as_str())
+            .collect();
+        assert_eq!(prices, ["1.000100", "1.104300", "1.269600"]);
+        let bodies = transport.bodies();
+        assert_eq!(bodies.len(), 2);
+        for expected in [
+            "Action=DescribeSpotPriceHistory",
+            "AvailabilityZone=us-east-1f",
+            "EndTime=2026-12-11T06%3A00%3A00.250Z",
+            "InstanceType.1=c7a.8xlarge",
+            "MaxResults=1000",
+            "ProductDescription.1=Linux%2FUNIX",
+            "StartTime=2026-12-11T01%3A00%3A00.000Z",
+            "Version=2016-11-15",
+        ] {
+            assert!(bodies[0].contains(expected), "{expected} in {}", bodies[0]);
+        }
+        assert!(!bodies[0].contains("NextToken"));
+        assert!(bodies[1].contains("NextToken=page-2"));
+    }
+
+    #[test]
+    fn spot_price_history_refuses_a_repeated_token_a_backward_range_and_other_pools() {
+        let page = br"<DescribeSpotPriceHistoryResponse><spotPriceHistorySet/><nextToken>again</nextToken></DescribeSpotPriceHistoryResponse>";
+        let transport = FakeTransport::with([ok(page), ok(page)]);
+        let error =
+            block_on(client(transport).describe_spot_price_history(spot_query())).unwrap_err();
+        assert_eq!(error.code, ProviderErrorCode::InvalidResponse);
+
+        let backward = SpotPriceQuery {
+            end: UnixMillis::new(1).unwrap(),
+            ..spot_query()
+        };
+        let transport = FakeTransport::with([]);
+        let error =
+            block_on(client(transport.clone()).describe_spot_price_history(backward)).unwrap_err();
+        assert_eq!(error.code, ProviderErrorCode::Validation);
+        assert!(transport.bodies().is_empty());
+
+        // a point of another pool is never read as this one's price
+        let other = format!(
+            "<DescribeSpotPriceHistoryResponse><spotPriceHistorySet>{}{}\
+             </spotPriceHistorySet></DescribeSpotPriceHistoryResponse>",
+            spot_item("1.269600", "2026-12-11T05:00:00.000Z"),
+            spot_item("9.999999", "2026-12-11T04:00:00.000Z").replace("us-east-1f", "us-east-1a"),
+        );
+        let transport = FakeTransport::with([ok(other.as_bytes())]);
+        let points = block_on(client(transport).describe_spot_price_history(spot_query())).unwrap();
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].spot_price, "1.269600");
+
+        // EC2 refusing the permission keeps its class, so a caller can stop asking
+        let denied = br"<Response><Errors><Error><Code>UnauthorizedOperation</Code><Message>You are not authorized to perform this operation.</Message></Error></Errors><RequestID>r-3</RequestID></Response>";
+        let transport = FakeTransport::with([status(403, denied)]);
+        let error =
+            block_on(client(transport).describe_spot_price_history(spot_query())).unwrap_err();
+        assert_eq!(error.code, ProviderErrorCode::PermissionDenied);
+    }
+
+    #[test]
+    fn a_failing_spot_price_read_is_sent_once_within_its_budget() {
+        // the caller retries a price read later, so a failure costs one bounded attempt
+        let unavailable = br"<Response><Errors><Error><Code>Unavailable</Code><Message>slow down</Message></Error></Errors></Response>";
+        let transport = FakeTransport::with([status(503, unavailable), status(503, unavailable)]);
+
+        let error = block_on(client(transport.clone()).describe_spot_price_history(spot_query()))
+            .unwrap_err();
+
+        assert!(error.retryable);
+        let requests = transport.requests.borrow();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].timeout, SPOT_PRICE_READ_BUDGET);
     }
 
     fn fleet_request() -> CreateFleetRequest {
