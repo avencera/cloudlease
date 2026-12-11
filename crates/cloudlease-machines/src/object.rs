@@ -1616,13 +1616,13 @@ where
                 continue;
             }
 
-            self.put_admitted(
-                &record,
-                Admitted {
-                    permit_returned: true,
-                    ..admitted
-                },
-            )?;
+            // read afresh: an alarm pass may have settled the machine's Spot price while the
+            // gate answered, and the copy taken before the await would undo that
+            self.update_admitted(record.generation, |admitted| {
+                let changed = !admitted.permit_returned;
+                admitted.permit_returned = true;
+                changed
+            })?;
         }
 
         Ok(())

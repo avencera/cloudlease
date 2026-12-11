@@ -195,9 +195,10 @@ pub fn run_spend_within(
             window.until,
         ))
     });
+    // a machine admitted after the window ends costs nothing per hour as of its end
     let per_hour = lives
         .iter()
-        .filter(|life| life.gone_at.is_none())
+        .filter(|life| life.gone_at.is_none() && life.from <= window.until)
         .fold(MicroUsd::ZERO, |total, _| {
             total.saturating_add(run.price_per_hour)
         });

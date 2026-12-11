@@ -862,8 +862,9 @@ mod tests {
         boot::{BootPayload, Prepare},
         config::Heartbeat,
         ids::{AppName, ClassName, Hostname, MachineId, RequestId, RunId, RunName},
-        money::{Billing, MicroUsd},
+        money::{Billing, Dollars, MicroUsd},
         provider::{MachineKind, ProviderName},
+        spend::{SpendWindow, run_spend_within},
         spot::{AwsSpot, SpotPlacement, SpotPrice, SpotPricing, run_cost_within},
         token::TokenHash,
         wire::{CreateMachineRequest, ErrorCode, LeaseState, ReleaseReason, ReleasedBy, RunState},
@@ -1527,5 +1528,12 @@ mod tests {
             run_cost_within(&run, &entries(&machines), at(0), at(90 * MINUTE)),
             None
         );
+        // a window between the two lives costs nothing per hour at its end, ceiling or actual,
+        // though the new machine is live by the time the report is made
+        let between = SpendWindow::new(at(30 * MINUTE), at(45 * MINUTE)).unwrap();
+        let spend = run_spend_within(&run, &entries(&machines), between);
+        assert_eq!(spend.per_hour_usd, Dollars(MicroUsd::ZERO));
+        assert_eq!(spend.actual_per_hour_usd, Some(Dollars(MicroUsd::ZERO)));
+        assert_eq!(spend.actual_accrued_usd, Some(Dollars(MicroUsd::ZERO)));
     }
 }

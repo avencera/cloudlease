@@ -500,7 +500,7 @@ spend. The answer:
 ```
 
 Amounts are exact dollar strings with six decimals. `per_hour_usd` is the class price of
-each machine not yet confirmed gone. `actual_accrued_usd` and `actual_per_hour_usd`, for AWS
+each machine admitted by the window's end and not yet confirmed gone. `actual_accrued_usd` and `actual_per_hour_usd`, for AWS
 only, are what EC2 bills over the same window (see [Actual AWS cost](#actual-aws-cost)), and
 are absent whenever any machine counted lacks a known price. `ended_at` is when a released run's last machine was
 confirmed gone, or its end when that is later. A run that fails or does not answer in time
