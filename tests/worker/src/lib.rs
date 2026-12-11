@@ -3,7 +3,8 @@
 //! It wires the library the way an app would: an `Owner` Durable Object per owner ID that
 //! keeps holdings and answers the sweep, a `Capacity` gate object, and a scheduled sweep.
 //! The `/test/sweep` route and the owner's `holdings` routes let the vitest suite run the
-//! sweep on demand and seed any holding state; a real app would not expose them.
+//! sweep on demand and seed any holding state, and `/test/abandon` lets it check that a
+//! provider request given up on is aborted; a real app would not expose them.
 
 #[cfg(target_arch = "wasm32")]
 mod app;

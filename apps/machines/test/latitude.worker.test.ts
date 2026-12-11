@@ -6,8 +6,10 @@ import { FakeLatitude, LATITUDE_PROJECT, recordDescription, type Server } from "
 import { FakeNtfy } from "./fake-ntfy";
 import { FakePhoenixNap } from "./fake-phoenixnap";
 import {
+  backdateRelease,
   call,
   CLIENT,
+  CREATE_BUDGET,
   createMachine,
   createRun,
   editHolding,
@@ -21,6 +23,7 @@ import {
   runStub,
   scheduled,
   settle,
+  TAG_SEARCH_SETTLE,
 } from "./support";
 
 let latitude: FakeLatitude;
@@ -65,11 +68,12 @@ async function hostnameOf(owner: string, generation: number, prefix = "clm"): Pr
   return `${prefix}-${hex}`;
 }
 
-// moves a releasing lease past the two minute tag search, and its retry with it
+// moves a releasing lease past the two minute tag search after its create's deadline, and its
+// retry with it
 async function pastTagSearch(lease: LeaseView): Promise<void> {
+  await backdateRelease(lease, CREATE_BUDGET + TAG_SEARCH_SETTLE);
   await editHolding(lease, (holding) => {
-    const state = holding.state as unknown as { since: number; retry?: { at: number } };
-    state.since -= 2 * MINUTE;
+    const state = holding.state as unknown as { retry?: { at: number } };
     if (state.retry !== undefined) {
       state.retry.at = Date.now();
     }

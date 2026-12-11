@@ -59,8 +59,11 @@ receive.
   to `released`. It leaves `releasing` only after the provider reports every resource
   absent, deleting in rank order (a Latitude.sh server before the user data record it
   boots from). A resource whose create
-  response was lost is found by its tags. An empty tag search counts as absence only
-  when it was sent two minutes or more after the lease ended, so a create still in
+  response was lost is found by its tags. A create, including any lookups its adapter
+  makes before the create request, gives up 90 seconds (`CREATE_BUDGET`) after it was
+  requested: it sends nothing from then on, and in a Worker the request in flight is
+  aborted. An empty tag search counts as absence only when it was sent two minutes or
+  more after the later of the lease's end and that give-up time, so a create still in
   flight is not missed.
 - Leases end when released, when a heartbeat is missed, at the hard deadline, or when
   the owner revokes them.
@@ -312,13 +315,6 @@ fixing it.
 
 ## Not covered yet
 
-- A create that outlasts cleanup's settle. An adapter's calls before its create request, such
-  as phoenixNAP's token and tag lookups, each wait up to their 30 second timeout and retry, so
-  a create can send its request more than `TAG_SEARCH_SETTLE` (120 seconds) after its lease
-  ended. Cleanup has by then found no server by tag and released the holding and permit, and
-  the server runs untracked until the tag sweep deletes it. Seed 2782 of `just dst` shows
-  it; bounding a create's total time and waiting out the settle from that bound would close
-  it
 - Some live paths. Each provider has run a live machine through the machines Worker, but
   heartbeat-lapse and hard-deadline deletes ran live only on DigitalOcean, and out-of-stock
   fall-through only on Latitude.sh. How long EC2 keeps a `ClientToken` is unconfirmed

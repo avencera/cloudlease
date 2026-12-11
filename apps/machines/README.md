@@ -450,7 +450,8 @@ started billing increment is billed in full:
   `spend_cap_reached`, and alerts. A permit is returned once its machine is confirmed gone,
   or at once when phoenixNAP, Latitude.sh or EC2 refused the create for stock in every
   location, site or pool, since nothing billed was created. A create that failed any other way keeps its permit until cleanup confirms
-  the machine gone, which takes at least the two minute tag search.
+  the machine gone, which takes at least the two minute tag search, counted from the create's
+  90 second deadline when that is later than the lease's end.
 
 A run counts every machine at the class price and billing stored when the run was
 created. If the class is repriced, rebilled, moved to another provider or removed from the
