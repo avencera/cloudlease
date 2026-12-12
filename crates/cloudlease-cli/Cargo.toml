@@ -17,9 +17,9 @@ path = "src/main.rs"
 aws-config = { version = "1.13", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest", "credentials-process", "sso"] }
 aws-sdk-sts = { version = "1.128", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest"] }
 # blake3 for the stage and pull formats, and the S3 uploads and CloudFront pulls under them;
-# no cli (clap and color-eyre), http2 (every pull range rides its own HTTP/1.1 connection) or
+# no cli (clap and color-eyre), gcs-grpc (tonic and prost), http2 (one HTTP/1.1 connection per range) or
 # mmap (no hash ever maps a file) feature
-blob-beam = { version = "0.5", default-features = false }
+blob-beam = { version = "0.6", default-features = false }
 # in-memory hashes only (the seal's manifests); the mmap feature stays off
 blake3 = { version = "1.8", default-features = false, features = ["std"] }
 clap.workspace = true

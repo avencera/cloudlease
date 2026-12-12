@@ -71,9 +71,8 @@ pub(super) async fn put(
         if source.size <= part_bytes {
             plan.jobs.push(UploadJob {
                 source: UploadSource::deferred(&source.path).map_err(read)?,
-                target: bucket.object(&key)?,
+                target: bucket.upload_target(&key, overwrite.clone())?,
                 metadata: ObjectMetadata::new(),
-                overwrite: overwrite.clone(),
                 digest: blake3_digest()?,
             });
             keys.push(key);
@@ -98,9 +97,8 @@ pub(super) async fn put(
             group.push(plan.jobs.len());
             plan.jobs.push(UploadJob {
                 source: UploadSource::deferred_range(&source.path, range).map_err(read)?,
-                target: bucket.object(&part_key)?,
+                target: bucket.upload_target(&part_key, overwrite.clone())?,
                 metadata: metadata.clone(),
-                overwrite: overwrite.clone(),
                 digest: blake3_digest()?,
             });
             keys.push(part_key);
@@ -143,6 +141,12 @@ pub(super) async fn put(
         match &object.outcome {
             UploadOutcome::Uploaded { .. } => output::line(&format!("staged: {key}"))?,
             UploadOutcome::Skipped { .. } => output::line(&format!("already staged: {key}"))?,
+            UploadOutcome::GcsUploaded { .. } | UploadOutcome::GcsSkipped { .. } => {
+                return Err(StageError::Unsettled(
+                    key.clone(),
+                    "expected an S3 result, received a GCS result".into(),
+                ));
+            }
             UploadOutcome::Conflict => {
                 return Err(StageError::Unsettled(
                     key.clone(),
