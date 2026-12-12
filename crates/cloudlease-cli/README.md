@@ -274,5 +274,10 @@ and search order, macOS's included), `tests/cli_api.rs` (`status`, `machines`,
 (mint, stage and pull against a fake STS, a fake S3 that checks CRC-64/NVME and lists
 multipart parts, and a fake CloudFront origin that checks the signature), `tests/deploy.rs` (the
 deploy guard against a fake Wrangler) and `tests/scratch.rs` (the disk choice, and the mount
-against fake `lsblk`, `mdadm` and `mkfs.ext4`). None touches an AWS or Cloudflare account or
-needs root.
+against fake `lsblk`, `mdadm` and `mkfs.ext4`).
+
+`tests/gcs.rs` checks the blob-beam library against local Google Cloud Storage and token
+servers. It tests conditional writes, checksum verification, and downloads by generation,
+prefix and manifest. The CLI still stages through S3 and pulls through CloudFront.
+
+All CLI tests run without cloud accounts or root access.
