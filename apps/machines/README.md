@@ -633,8 +633,11 @@ were checked against; the gate's override may hold the live cap lower. `specs` f
 requirements (`architectures`, `vcpus` and `memory_gib` as `{min, max}`, `local_storage` as
 `{"mode": "any" | "excluded" | "required", "min_total_gb"?}`, `min_network_gbps`,
 `allow_burstable`, `allow_bare_metal`, `allow_accelerators`, `exclude_types`) with what they
-expand to (`instance_types`, `zones`, the `pools` count), `root_volume_gib` and
-`spot_max_price_usd`. `boot_grace_secs` is cut to the class's `max_hours`, as a lease's is.
+expand to (`instance_types`, `zones`, the `pools` count), `root_volume_gib`,
+`root_volume_performance` and `spot_max_price_usd`. The performance object gives
+the effective gp3 `iops` and `throughput_mibps`. The baseline is 3,000 IOPS and
+125 MiB/s. Older Workers omit this object.
+`boot_grace_secs` is cut to the class's `max_hours`, as a lease's is.
 
 `GET /v1/runs` lists `state=active` runs by default: each the run index does not mark
 released, whose run object says it is `open` or `releasing`. `state=all` lists every run that

@@ -1342,6 +1342,7 @@ fn aws_class(name: &str, price: &str, cpus: u32, memory: u32) -> Value {
     "memory_gib":{"min":memory},"local_storage":{"mode":"excluded"},"min_network_gbps":null,
     "allow_burstable":false,"allow_bare_metal":false,"allow_accelerators":false,"exclude_types":[],
     "instance_types":["c6a.2xlarge"],"zones":["us-east-1a"],"pools":1,"root_volume_gib":200,
+    "root_volume_performance":{"iops":6000,"throughput_mibps":500},
     "spot_max_price_usd":price}})
 }
 
@@ -1358,6 +1359,11 @@ fn sizing_only_names_a_cheaper_eligible_aws_class_with_proven_capacity() {
         ("/apps", json!(["other"])),
         ("/needs_raised_cap", json!(true)),
         ("/specs/root_volume_gib", json!(50)),
+        ("/specs/root_volume_performance/iops", json!(3000)),
+        (
+            "/specs/root_volume_performance/throughput_mibps",
+            json!(125),
+        ),
         ("/specs/architectures", json!(["arm64"])),
         ("/specs/allow_accelerators", json!(true)),
         ("/specs/local_storage", json!({"mode":"any"})),
@@ -1383,6 +1389,19 @@ fn sizing_only_names_a_cheaper_eligible_aws_class_with_proven_capacity() {
         report["leases"][0]["sizing"].clone()
     };
     assert_eq!(check(&choices)["candidate_class"], "aws-8c");
+    let mut pair = choices[..2].to_vec();
+    pair[1]["specs"]["root_volume_performance"] = json!({"iops":8000,"throughput_mibps":750});
+    assert_eq!(check(&pair)["candidate_class"], "aws-8c");
+    for index in 0..2 {
+        let mut legacy = pair.clone();
+        legacy[index]["specs"]
+            .as_object_mut()
+            .unwrap()
+            .remove("root_volume_performance");
+        let trial = check(&legacy);
+        assert_eq!(trial["candidate_cpus"], 5);
+        assert_eq!(trial["candidate_class"], Value::Null);
+    }
     choices[1]["price_per_hour_usd"] = json!("0.930000");
     let trial = check(&choices);
     assert_eq!(trial["candidate_class"], Value::Null);

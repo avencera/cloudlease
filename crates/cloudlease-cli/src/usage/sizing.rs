@@ -171,6 +171,12 @@ fn candidate(
 }
 
 fn compatible(source: &AwsSpecs, target: &AwsSpecs) -> bool {
+    let (Some(current), Some(candidate)) = (
+        source.root_volume_performance,
+        target.root_volume_performance,
+    ) else {
+        return false;
+    };
     let (Ok(old), Ok(new)) = (
         MicroUsd::parse_dollars(&source.spot_max_price_usd),
         MicroUsd::parse_dollars(&target.spot_max_price_usd),
@@ -185,6 +191,8 @@ fn compatible(source: &AwsSpecs, target: &AwsSpecs) -> bool {
         && source.architectures == target.architectures
         && source.local_storage == target.local_storage
         && target.root_volume_gib >= source.root_volume_gib
+        && candidate.iops() >= current.iops()
+        && candidate.throughput_mibps() >= current.throughput_mibps()
         && target.min_network_gbps >= source.min_network_gbps
         && !source.allow_accelerators
         && !target.allow_accelerators

@@ -11,7 +11,10 @@
 use std::time::Duration;
 
 use cloudlease_core::time::UnixMillis;
-use cloudlease_provider::{aws::Architecture, gcp::GcpProvisioningModel};
+use cloudlease_provider::{
+    aws::{Architecture, Gp3Performance},
+    gcp::GcpProvisioningModel,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -134,6 +137,9 @@ pub struct AwsSpecs {
     pub pools: usize,
     /// The root volume's size
     pub root_volume_gib: u16,
+    /// Effective gp3 performance, unknown for catalogs from older Workers
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_volume_performance: Option<Gp3Performance>,
     /// The most EC2 may charge for the instance per hour, as configured
     pub spot_max_price_usd: String,
 }
@@ -276,6 +282,7 @@ impl ClassSpecs {
                     zones,
                     pools: pools.len(),
                     root_volume_gib: class.root_volume.size_gib().get(),
+                    root_volume_performance: Some(class.root_volume.effective_performance()),
                     spot_max_price_usd: class.spot_max_price.as_str().to_owned(),
                 })
             }
@@ -743,6 +750,10 @@ mod tests {
         assert_eq!(spot.region, "us-east-1");
         assert_eq!((spot.vcpus.min(), spot.vcpus.max()), (16, Some(16)));
         assert_eq!(spot.root_volume_gib, 150);
+        assert_eq!(
+            json["classes"][0]["specs"]["root_volume_performance"],
+            json!({"iops":3000,"throughput_mibps":125})
+        );
         assert_eq!(spot.spot_max_price_usd, "0.45");
         assert_eq!(spot.zones, ["us-east-1a", "us-east-1b"]);
         assert!(spot.pools >= spot.instance_types.len() && !spot.instance_types.is_empty());
@@ -754,6 +765,22 @@ mod tests {
         // the report reads back as the same typed value
         let parsed: ClassesReport = serde_json::from_value(json).unwrap();
         assert_eq!(parsed, report);
+    }
+
+    #[test]
+    fn catalog_reports_provisioned_gp3_performance() {
+        let mut raw = sample();
+        let class = &mut raw["classes"]["aws-c8a"];
+        class["root_volume_iops"] = json!(16000);
+        class["root_volume_throughput_mibps"] = json!(1000);
+        class["price_per_hour_usd"] = json!("0.63");
+        let config = MachinesConfig::parse(&raw.to_string(), hourly_cap()).unwrap();
+        let report = ClassesReport::build(&config, AccessScope::Operator, "0.1.0".into());
+        let catalog = serde_json::to_value(report).unwrap();
+        assert_eq!(
+            catalog["classes"][0]["specs"]["root_volume_performance"],
+            json!({"iops":16000,"throughput_mibps":1000})
+        );
     }
 
     #[test]

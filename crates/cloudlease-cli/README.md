@@ -185,7 +185,10 @@ Sizing adds `leases[].sizing`. Read the action and reason for each lease.
 Only AWS Spot currently supplies CPU and RAM bounds in the class catalog.
 The CLI can name a lower-priced class for the same app when its bounds
 fit and its region, architecture, storage, network, lifetime and launch
-requirements are compatible. A class can have more CPUs than the trial
+requirements are compatible. The gp3 root disk must match or exceed the
+current size, IOPS and throughput. If either class lacks performance data
+in an older catalog, the CLI gives only numeric targets for that comparison.
+A class can have more CPUs than the trial
 minimum. Prices are current catalog rates. For GCP and other cases without
 a verified match, check the numeric targets against provider specs and
 job requirements, including disk, accelerators and provisioning.
