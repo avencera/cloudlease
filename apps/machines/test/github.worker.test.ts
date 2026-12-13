@@ -771,3 +771,16 @@ it("recovers a lost busy runner after one early queued delivery", async () => {
   expect(github.runners.get(12)).toBe(runnerName(id, 2));
   expect(github.paths.slice(-5)).toEqual([jobPath(id), RUN, PR, jobPath(id), REGISTER]);
 });
+
+it("recovers a lost busy runner when GitHub still reports in_progress until a later queued delivery", async () => {
+  const id = ++seq;
+  await expectJob(id, "provisioned");
+  expect((await send(payload(id, "in_progress", runnerName(id)))).status).toBe(200);
+  github.responses.set(jobPath(id), { status: 200, body: { id, status: "in_progress", runner_name: runnerName(id) } });
+  await releaseVm();
+  await alarm();
+  expect(await phase(id)).toBe("lost_executor");
+  github.responses.delete(jobPath(id));
+  await expectJob(id, "provisioned");
+  expect(github.runners.get(12)).toBe(runnerName(id, 2));
+});

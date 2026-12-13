@@ -72,7 +72,7 @@ chown -R runner:runner .
 guard=cloudlease-job-guard.sh
 {
   echo '#!/bin/sh'
-  printf "/usr/bin/python3 -I - '%s' <<'PY'\n" "$4"
+  printf "if ! /usr/bin/python3 -I - '%s' <<'PY'\n" "$4"
   cat <<'HOOK'
 import base64,fnmatch,json,os,sys
 repos,actors,label,events,refs=json.loads(base64.b64decode(sys.argv[1]))
@@ -92,10 +92,9 @@ if event=='pull_request':
     require(not label or any(x['name'].lower()==label.lower() for x in pr['labels']))
 open('/tmp/cloudlease-job-started','w').close()
 PY
-status=$?
-if [ "$status" -ne 0 ]; then
+then
   /usr/bin/pkill -KILL -u runner -x 'Runner.Listener|Runner.Worker' || :
-  exit "$status"
+  exit 1
 fi
 HOOK
 } >"$guard"

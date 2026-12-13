@@ -386,11 +386,12 @@ impl Pipeline<'_> {
                 .await;
                 match live {
                     Ok(LiveJob::Queued) => outcome = LeaseOutcome::Queued(job_id),
+                    Ok(LiveJob::Running(_)) => outcome = LeaseOutcome::StillRunning,
                     Ok(LiveJob::Other) | Err(_) => {
                         worker::console_warn!("Cannot verify ended GitHub job {job_id}");
                         outcome = LeaseOutcome::Unverified;
                     }
-                    Ok(LiveJob::Running(_) | LiveJob::Completed(_)) => {}
+                    Ok(LiveJob::Completed(_)) => {}
                 }
             }
             self.jobs

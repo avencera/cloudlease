@@ -25,6 +25,8 @@ use std::{
 pub enum LeaseOutcome {
     /// The same job still needs a runner
     Queued(WorkflowJobId),
+    /// GitHub still reports the job in progress after its executor ended
+    StillRunning,
     /// Live status could not be read before the next alarm
     Unverified,
     /// No queued execution remains
@@ -129,6 +131,11 @@ pub enum JobRecord {
         runner: Option<RunnerKey>,
         /// Retention limit if the completion is lost
         expires_at: UnixMillis,
+    },
+    /// Executor lease ended while GitHub still reported the job in progress
+    LostExecutor {
+        /// Original signed delivery and queue deadline
+        pending: PendingJob,
     },
     /// Replay tombstone
     Completed {
@@ -448,11 +455,14 @@ impl<'a> GithubJobs<'a> {
     pub fn enqueue(&mut self, job: &MatchedJob, now: UnixMillis) -> Admission {
         let id = job.job_id;
         // a new queue delivery after lease loss still needs the live GitHub check
-        if let Some(JobRecord::Running {
-            pending: Some(pending),
-            runner: None,
-            ..
-        }) = self.get(id)
+        if let Some(
+            JobRecord::Running {
+                pending: Some(pending),
+                runner: None,
+                ..
+            }
+            | JobRecord::LostExecutor { pending },
+        ) = self.get(id)
             && pending.repo == job.repo
             && pending.expires_at > now
         {
@@ -719,7 +729,7 @@ impl<'a> GithubJobs<'a> {
         }
         let runner = self.assign(id, repo, assignment);
         let (pending, runner, expires_at) = match self.jobs.remove(&id) {
-            Some(JobRecord::Waiting { pending, .. }) => {
+            Some(JobRecord::Waiting { pending, .. } | JobRecord::LostExecutor { pending }) => {
                 (Some(pending), runner, now.saturating_add(TOMBSTONE_TTL))
             }
             Some(JobRecord::Running {
@@ -907,6 +917,9 @@ impl<'a> GithubJobs<'a> {
                                 next_retry_at: now,
                             }
                         }
+                        Some(p) if outcome == LeaseOutcome::StillRunning && now < p.expires_at => {
+                            JobRecord::LostExecutor { pending: p.clone() }
+                        }
                         _ => JobRecord::Completed {
                             completed_at: now,
                             reason: JobCompletionReason::LeaseEnded,
@@ -978,11 +991,13 @@ impl<'a> GithubJobs<'a> {
     /// Recovers interrupted claims, expires demand and checks overdue idle machines
     pub fn expire_stale(&mut self, now: UnixMillis) -> ExpiredJobs {
         let mut expired = ExpiredJobs::default();
+        let mut lost = Vec::new();
         for (id, job) in self.iter() {
             match job {
                 JobRecord::Waiting { pending, .. } if pending.expires_at <= now => {
                     expired.deferred.push((id, pending.repo.clone()))
                 }
+                JobRecord::LostExecutor { pending } if pending.expires_at <= now => lost.push(id),
                 JobRecord::Running {
                     expires_at,
                     runner: None,
@@ -1002,6 +1017,15 @@ impl<'a> GithubJobs<'a> {
                 JobRecord::Completed {
                     completed_at: now,
                     reason: JobCompletionReason::QueueExpired,
+                },
+            );
+        }
+        for id in lost {
+            self.jobs.insert(
+                id,
+                JobRecord::Completed {
+                    completed_at: now,
+                    reason: JobCompletionReason::LeaseEnded,
                 },
             );
         }
@@ -1049,6 +1073,7 @@ impl<'a> GithubJobs<'a> {
                     Some(pending.expires_at.min(*next_retry_at))
                 }
                 JobRecord::Waiting { pending, .. } => Some(pending.expires_at),
+                JobRecord::LostExecutor { pending } => Some(pending.expires_at),
                 JobRecord::Running {
                     runner: None,
                     expires_at,

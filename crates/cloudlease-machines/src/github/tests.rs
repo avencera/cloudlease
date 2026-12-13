@@ -795,7 +795,9 @@ fn guard_checks_the_job_github_actually_assigned() {
     let run = |event: &str, repo: &str, label: &str, actor: &str, trigger: &str, author: &str| {
         let path = dir.join("event.json");
         fs::write(&path,json!({"pull_request":{"head":{"repo":{"full_name":repo}},"user":{"login":author},"labels":[{"name":label}]}}).to_string()).unwrap();
-        Command::new(dir.join("cloudlease-job-guard.sh"))
+        Command::new("bash")
+            .args(["--noprofile", "--norc", "-e", "-o", "pipefail"])
+            .arg(dir.join("cloudlease-job-guard.sh"))
             .current_dir(&dir)
             .env_clear()
             .env("GITHUB_REF", label)
@@ -1134,4 +1136,44 @@ fn unavailable_live_status_cannot_hold_a_dead_executor_past_expiry() {
             ..
         })
     ));
+}
+
+#[test]
+fn lost_executor_while_still_in_progress_accepts_later_queued_delivery_and_expires() {
+    let c = config();
+    let j = matched(&c);
+    let id = j.job_id;
+    let mut jobs = GithubJobs::new(&c);
+    let run = first_claim(&mut jobs, &j, NOW);
+    let deadline = at(1800);
+    assert!(jobs.mark_provisioned((id, 1), lease(run)));
+    assert!(jobs.in_progress(id, &j.repo, &Assignment::Managed(id, 1, None), at(1)));
+    jobs.reconcile_ended((id, 1), LeaseOutcome::StillRunning, at(10));
+    assert_eq!(jobs.active_count(), 0);
+    assert!(matches!(jobs.get(id), Some(JobRecord::LostExecutor { .. })));
+    assert_eq!(jobs.next_alarm(at(10)), Some(deadline));
+
+    // a later queued webhook before the original queue deadline re-enqueues with the same deadline and attempt count
+    assert_eq!(jobs.enqueue(&j, at(20)), Admission::Enqueued);
+    let retry = jobs.claim(at(20)).unwrap();
+    assert_eq!(retry.job_id, id);
+    assert_eq!(retry.pending.attempts, 2);
+    assert_eq!(retry.pending.expires_at, deadline);
+
+    // without a later queued delivery, LostExecutor transitions to Completed at the original deadline
+    assert!(jobs.register(&j, 2, id.0));
+    assert!(jobs.mark_provisioned((id, 2), lease(retry.run_id)));
+    assert!(jobs.in_progress(id, &j.repo, &Assignment::Managed(id, 2, None), at(25)));
+    jobs.reconcile_ended((id, 2), LeaseOutcome::StillRunning, at(30));
+    assert!(matches!(jobs.get(id), Some(JobRecord::LostExecutor { .. })));
+    let expired = jobs.expire_stale(deadline);
+    assert!(expired.deferred.is_empty());
+    assert!(matches!(
+        jobs.get(id),
+        Some(JobRecord::Completed {
+            reason: JobCompletionReason::LeaseEnded,
+            ..
+        })
+    ));
+    assert_eq!(jobs.enqueue(&j, at(1801)), Admission::AlreadyCompleted);
 }
