@@ -134,6 +134,13 @@ Health alone cannot verify GitHub permissions or Spot availability.
 
 ## Size the jobs
 
+After [installing the verified CLI](../../crates/cloudlease-cli/README.md#check-cpu-use-during-a-job),
+run `sudo -n /usr/local/bin/cloudlease report usage --seconds 30` alongside
+a busy build phase. Repeat in a separate busy phase on the same runner.
+Use `cloudlease report history --since 7d` and `cloudlease report sizing --since 7d`
+with machines read access. Compare the CPU and RAM targets with both the
+primary and fallback VM specs before trying a smaller runner label.
+
 The shared rate limit is `HOURLY_SPEND_CAP_CENTS=1600` ($16/hour). Each VM
 reserves its class ceiling until deletion is confirmed. All routes are **GCP
 Spot only** (no AWS fallbacks), preferring `c3d-highcpu` across 6 zones as

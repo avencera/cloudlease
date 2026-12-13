@@ -2,7 +2,7 @@
 //!
 //! It has three families of subcommands behind one binary:
 //!
-//! - `cpu` samples the local Linux host, `status` diagnoses the CLI and both Workers, and
+//! - `report` measures and sizes the local Linux host, `status` diagnoses the CLI and both Workers, and
 //!   `machines` reads the machines Worker's classes, runs and spend
 //! - the queue operator commands (`cleanup`, `queue`, `worker` and `unit`), which talk to the
 //!   queue Worker and exit with an [`ExitClass`]. The binary keeps transport and command policy
@@ -33,6 +33,7 @@ mod provider_cleanup;
 mod report;
 mod settings;
 mod status;
+mod usage;
 
 pub use build_info::VERSION;
 use config::{
@@ -129,7 +130,9 @@ impl ExitClass {
 const AFTER_HELP: &str = "\
 Start here:
   cloudlease status            diagnose this binary, its config and both Workers (exits 0)
-  cloudlease cpu               sample CPU use on this Linux host during a job
+  cloudlease report usage      sample CPU and RAM during a Linux job
+  cloudlease report history    list saved checks from the last week
+  cloudlease report sizing     review CPU and RAM trials by lease
 
 Temporary cloud machines (the machines Worker, apps/machines):
   cloudlease machines classes  classes a token may rent, with prices, caps and specs
@@ -176,13 +179,11 @@ pub struct CliArgs {
     pub command: Command,
 }
 
-/// Top-level command groups.
+/// Host measurements and saved reports
 #[derive(Clone, Debug, Subcommand)]
-pub enum Command {
-    /// Diagnose this binary, its config and both Workers; exits 0 once diagnosed
-    Status,
+pub enum ReportCommand {
     /// Measure Linux host CPU use and save the summary automatically on Cloudlease
-    Cpu {
+    Usage {
         /// Number of one-second samples
         #[arg(long, default_value = "10")]
         seconds: NonZeroU16,
@@ -193,6 +194,28 @@ pub enum Command {
         #[arg(long)]
         no_save: bool,
     },
+    /// List saved checks, including released runs
+    History(ReportWindow),
+    /// Suggest CPU and RAM trials for each lease
+    Sizing(ReportWindow),
+}
+
+/// Receipt time range for saved measurements
+#[derive(Clone, Debug, clap::Args)]
+pub struct ReportWindow {
+    /// Start time as RFC 3339 or a duration ago such as 90m or 7d
+    #[arg(long, default_value="7d", value_parser=machines::parse_since)]
+    since: machines::Since,
+}
+
+/// Top-level command groups.
+#[derive(Clone, Debug, Subcommand)]
+pub enum Command {
+    /// Diagnose this binary, its config and both Workers; exits 0 once diagnosed
+    Status,
+    /// Measure usage, list saved checks and size machines
+    #[command(subcommand)]
+    Report(ReportCommand),
     /// Inspect the machines Worker: machine classes, runs and spend (rent with `homebased
     /// pool`)
     Machines {
@@ -626,17 +649,19 @@ pub fn run(args: CliArgs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> Exi
     if let Command::Cleanup(cleanup) = &command {
         return run_cleanup_command(cleanup, stdout, stderr, json_output);
     }
-    if let Command::Cpu {
+    if let Command::Report(ReportCommand::Usage {
         seconds,
         save,
         no_save,
-    } = command
+    }) = command
     {
         if config.is_some() || context.is_some() {
             return fail(
                 stderr,
                 json_output,
-                &CliError::usage("cpu measures this host and does not take --config or --context"),
+                &CliError::usage(
+                    "report usage measures this host and does not take --config or --context",
+                ),
                 None,
             );
         }
@@ -663,8 +688,20 @@ pub fn run(args: CliArgs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> Exi
     };
     match command {
         Command::Status => run_status(request, stdout, stderr, json_output),
+        Command::Report(ReportCommand::History(window)) => {
+            run_machines(request, stdout, stderr, json_output, |access, now| {
+                usage::read(access, window.since.resolve(now), usage::View::History)
+            })
+        }
+        Command::Report(ReportCommand::Sizing(window)) => {
+            run_machines(request, stdout, stderr, json_output, |access, now| {
+                usage::read(access, window.since.resolve(now), usage::View::Sizing)
+            })
+        }
         Command::Machines { command } => {
-            run_machines(&command, request, stdout, stderr, json_output)
+            run_machines(request, stdout, stderr, json_output, |access, now| {
+                machines::run(&command, access, now)
+            })
         }
         command => run_queue_family(&command, request, stdout, stderr, json_output),
     }
@@ -701,11 +738,14 @@ fn run_status(
 }
 
 fn run_machines(
-    command: &MachinesCommand,
     request: ConfigRequest<'_>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
     json_output: bool,
+    read: impl FnOnce(
+        &config::MachinesAccess,
+        cloudlease_core::time::UnixMillis,
+    ) -> Result<MachinesOutput, CliError>,
 ) -> ExitClass {
     let access = match config::load(request)
         .map_err(|failure| CliError::usage(failure.error))
@@ -715,11 +755,12 @@ fn run_machines(
         Err(error) => return fail(stderr, json_output, &error, None),
     };
     let secrets: Vec<&str> = access.tokens.all().into_iter().map(Token::expose).collect();
-    let outcome = machines::now().and_then(|now| machines::run(command, &access, now));
+    let outcome = machines::now().and_then(|now| read(&access, now));
     let written = match outcome {
         Ok(MachinesOutput::Classes(output)) => write_report(stdout, json_output, &output, &secrets),
         Ok(MachinesOutput::Runs(output)) => write_report(stdout, json_output, &output, &secrets),
         Ok(MachinesOutput::Spend(output)) => write_report(stdout, json_output, &output, &secrets),
+        Ok(MachinesOutput::Saved(output)) => write_report(stdout, json_output, &output, &secrets),
         Err(error) => {
             let error = error.map_message(|message| sanitize_all(message, &secrets));
             return fail(stderr, json_output, &error, None);
@@ -955,7 +996,7 @@ fn dispatch(
 ) -> Result<Outcome, CliError> {
     match command {
         Command::Status
-        | Command::Cpu { .. }
+        | Command::Report(_)
         | Command::Machines { .. }
         | Command::Cleanup(_)
         | Command::Ops(_) => Err(CliError::internal("command is not a queue Worker command")),

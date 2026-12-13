@@ -2,7 +2,8 @@
 
 The `cloudlease` binary has three families of commands:
 
-- `cpu` measures the local Linux host during a job. `status` diagnoses the binary,
+- `report` measures local Linux usage, lists saved checks and suggests trial sizes.
+  `status` diagnoses the binary,
   its config and both Workers, and `machines` reads the
   machines Worker (`apps/machines`): the classes a token may rent, its runs and, for the
   operator, accrued spend. Renting machines goes through `homebased pool`; cloudlease only
@@ -41,7 +42,7 @@ file name:
 
 ```sh
 set -eu
-tag=cli-v0.3.1
+tag=cli-v0.4.0
 target=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl
 sha256='<64-hex-sha256>'
 dir=$(mktemp -d)
@@ -62,8 +63,8 @@ with its own embedded helper before this binary is installed (`infra/aws-machine
 
 ## Check CPU use during a job
 
-Run `cloudlease cpu` on the Linux machine doing the work. It takes ten one-second
-samples by default. Use `cloudlease cpu --seconds 30 --json` for a longer check.
+Run `cloudlease report usage` on the Linux machine doing the work. It takes ten one-second
+samples by default. Use `cloudlease report usage --seconds 30 --json` for a longer check.
 Sampling starts only when you run the command. It saves one summary to the
 current run if it can read the machine's private Cloudlease lease. Without
 a lease file, the check stays local. The command needs no Worker configuration
@@ -74,7 +75,7 @@ and run the check in the same shell as a representative phase. For example,
 use this block for a build that usually takes more than 30 seconds.
 
 ```sh
-cloudlease cpu --seconds 30 >&2 &
+cloudlease report usage --seconds 30 >&2 &
 sampler=$!
 status=0
 cargo build --release || status=$?
@@ -128,15 +129,15 @@ only the check access to the lease. The CLI never invokes sudo or changes
 file permissions.
 
 ```sh
-sudo -n /usr/local/bin/cloudlease cpu --seconds 30
+sudo -n /usr/local/bin/cloudlease report usage --seconds 30
 ```
 
 To require a save and then look up the result, use these commands.
 
 ```sh
-cloudlease cpu --seconds 30 --save
+cloudlease report usage --seconds 30 --save
 # later, on a host with machines read access
-cloudlease machines runs --all --since 7d
+cloudlease report history --since 7d
 ```
 
 Cloudflare keeps the latest 200 checks per run, across all its machines.
@@ -145,6 +146,53 @@ average, p90, peak and sampled peak RAM. In `machines runs --json`, see
 `runs[].cpu_checks`. The saved CPU counts use thousandths of a CPU and RAM
 uses MiB. Runs without saved checks omit this field. A check never renews
 the lease, changes the machine size or sends an alert.
+
+### Review history and size a job
+
+On a host with machines read access, run either command with or without
+`--json`. Both include released runs and default to the last seven days.
+Use the same `--since` values as `machines runs --all`, such as `90m`, `24h`,
+`7d`, `2w` or an RFC 3339 timestamp.
+
+```sh
+cloudlease report history --since 7d
+cloudlease report sizing --since 7d --json
+```
+
+History groups checks by run and lease. The Worker receipt time
+(`recorded_at`) must be between `since` and `as_of`, including both ends.
+Both reports show how many runs answered and how many had checks. In JSON,
+read `complete`, `unanswered` and `possibly_truncated_runs` before using
+`leases[].checks`. A run at the 200-check limit can lack earlier checks.
+Missing checks give no evidence about idle time.
+
+Sizing adds `leases[].sizing`. Read the action and reason for each lease.
+
+- `collect_more` means the evidence is insufficient. Save at least two
+  separate checks of 30 seconds or longer on the same lease during busy
+  phases. Every check must show CPU activity, a stable logical CPU count
+  and a RAM peak. The CLI also holds back advice for incomplete lists,
+  capped runs and checks that appear to overlap based on receipt times.
+  Upload delays can affect that estimate.
+- `retain` means peak CPU use plus 25% leaves no smaller whole CPU count.
+  A brief spike can cause this result even with a low average.
+- `try_smaller` gives a CPU count and minimum RAM in MiB. Each is the
+  highest observed peak plus 25%, rounded up. For example, peaks of 4.1
+  busy CPUs and 6,144 MiB on 16 CPUs give a trial of 6 CPUs and at least
+  7,680 MiB. The highest window average and highest window p90 are
+  separate evidence. Neither is a percentile for the whole job.
+
+Only AWS Spot currently supplies CPU and RAM bounds in the class catalog.
+The CLI can name a lower-priced class for the same app when its bounds
+fit and its region, architecture, storage, network, lifetime and launch
+requirements are compatible. A class can have more CPUs than the trial
+minimum. Prices are current catalog rates. For GCP and other cases without
+a verified match, check the numeric targets against provider specs and
+job requirements, including disk, accelerators and provisioning.
+
+Confirm that the checks cover the busiest phases. Host samples can miss
+short spikes and include other jobs. Compare time, cost and output on the
+same workload before changing a runner. No report resizes a machine.
 
 ## Status and machines
 
