@@ -20,7 +20,7 @@ use rsa::{
     traits::PublicKeyParts,
 };
 use serde::{Deserialize, Serialize};
-use std::{fmt, num::NonZeroU64};
+use std::{fmt, num::NonZeroU64, time::Duration};
 use thiserror::Error;
 
 /// Authentication failures contain no secret input
@@ -177,7 +177,7 @@ pub struct JitConfigRequest {
 }
 impl JitConfigRequest {
     /// Advertises the matched route and configured extra labels
-    pub fn new(config: &GithubActionsConfig, job: &MatchedJob) -> Self {
+    pub fn new(config: &GithubActionsConfig, job: &MatchedJob, attempt: u16) -> Self {
         let mut labels = vec![
             RunnerLabel::parse("self-hosted").unwrap(),
             RunnerLabel::parse("linux").unwrap(),
@@ -188,7 +188,7 @@ impl JitConfigRequest {
             }
         }
         Self {
-            name: runner_name(job.job_id),
+            name: runner_name(job.job_id, attempt),
             runner_group_id: config.runner_group_id,
             labels,
             work_folder: "_work",
@@ -228,10 +228,48 @@ pub struct JitConfigResponse {
 /// Latest job state for a deferred job
 #[derive(Debug, Deserialize)]
 pub struct WorkflowJobStatus {
-    /// Job checked
-    pub id: WorkflowJobId,
-    /// Current status
-    pub status: String,
-    /// Terminal result when available
-    pub conclusion: Option<String>,
+    id: WorkflowJobId,
+    status: JobStatus,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum JobStatus {
+    Queued,
+    #[serde(other)]
+    Other,
+}
+
+impl WorkflowJobStatus {
+    /// Requires an exact match on both the requested job and the queued status
+    pub fn is_queued(&self, id: WorkflowJobId) -> bool {
+        self.id == id && matches!(self.status, JobStatus::Queued)
+    }
+}
+
+/// Classifies retryable GitHub failures and bounds server-requested delays
+pub fn retry_delay(
+    status: u16,
+    retry_after: Option<&str>,
+    remaining: Option<&str>,
+    reset: Option<&str>,
+    now: UnixMillis,
+) -> Option<Duration> {
+    let limited =
+        status == 429 || (status == 403 && (retry_after.is_some() || remaining == Some("0")));
+    if !limited && !(500..=599).contains(&status) {
+        return None;
+    }
+    let seconds = retry_after
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| {
+            limited
+                .then_some(reset)
+                .flatten()?
+                .parse::<u64>()
+                .ok()
+                .map(|at| at.saturating_sub(now.as_millis() / 1000))
+        })
+        .unwrap_or(30);
+    Some(Duration::from_secs(seconds.clamp(5, 300)))
 }

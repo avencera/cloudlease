@@ -67,6 +67,31 @@ else
     mkdir -p _work
 fi
 chown -R runner:runner .
+guard=cloudlease-job-guard.sh
+{
+    echo '#!/bin/sh'
+    printf "exec /usr/bin/python3 -I - '%s' <<'PY'\n" "$4"
+    cat <<'HOOK'
+import base64,json,os,sys
+repos,actors,label=json.loads(base64.b64decode(sys.argv[1]))
+e=os.environ
+repo=e['GITHUB_REPOSITORY'].lower()
+event=e['GITHUB_EVENT_NAME']
+def require(ok):
+    if not ok: sys.exit('Cloudlease rejected job by runner policy')
+require(repo in repos and event and event!='pull_request_target')
+for key in ('GITHUB_ACTOR','GITHUB_TRIGGERING_ACTOR'):
+    require(e[key].lower() in actors)
+if event=='pull_request':
+    with open(e['GITHUB_EVENT_PATH']) as f: pr=json.load(f)['pull_request']
+    require(pr['head']['repo']['full_name'].lower()==repo)
+    require(pr['user']['login'].lower() in actors)
+    require(not label or any(x['name'].lower()==label.lower() for x in pr['labels']))
+PY
+HOOK
+} >"$guard"
+chmod 0755 "$guard"
+echo "ACTIONS_RUNNER_HOOK_JOB_STARTED=$PWD/$guard" >>.env
 runuser -u runner -- ./run.sh --jitconfig "$JIT_CONFIG" &
 runner_pid=$!
 wait "$runner_pid"

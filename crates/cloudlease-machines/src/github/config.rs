@@ -259,6 +259,13 @@ impl GithubActionsConfig {
             return Err(Invalid("job limits out of range"));
         }
         for route in r.labels.values() {
+            if route
+                .extra_labels
+                .iter()
+                .any(|label| r.labels.contains_key(label))
+            {
+                return Err(Invalid("extra label matches a route"));
+            }
             if route.fallback_classes.len() > 8 {
                 return Err(Invalid("too many fallback classes"));
             }

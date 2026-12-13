@@ -4,7 +4,7 @@ use super::types::{CommitSha, InstallationId, RepoSlug, WorkflowJobId, WorkflowR
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use sha2::Sha256;
-use std::fmt;
+use std::{fmt, num::NonZeroU64};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
@@ -51,6 +51,17 @@ pub fn verify_webhook_signature(
     } else {
         Err(WebhookAuthError)
     }
+}
+
+/// Loads deployment settings only for an authenticated delivery
+pub fn authenticated_settings<T>(
+    secret: &WebhookSecret,
+    signature: Option<&str>,
+    body: &[u8],
+    load: impl FnOnce() -> T,
+) -> Result<T, WebhookAuthError> {
+    verify_webhook_signature(secret, signature, body)?;
+    Ok(load())
 }
 
 /// Event dispatched by GitHub
@@ -132,6 +143,12 @@ pub struct WorkflowJobPayload {
 /// Job snapshot at delivery time
 #[derive(Clone, Debug, Deserialize)]
 pub struct WorkflowJobInfo {
+    /// GitHub registration that accepted the job
+    #[serde(default)]
+    pub runner_id: Option<NonZeroU64>,
+    /// Runner name from the assignment, if any
+    #[serde(default)]
+    pub runner_name: Option<String>,
     /// Job identifier
     pub id: WorkflowJobId,
     /// Parent workflow

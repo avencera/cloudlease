@@ -197,6 +197,14 @@ pub fn runner_hostname(job_id: WorkflowJobId) -> Hostname {
     Hostname::parse(format!("gha-{job_id}")).unwrap()
 }
 /// Registration name sent to GitHub
-pub fn runner_name(job_id: WorkflowJobId) -> String {
-    format!("cloudlease-gha-{job_id}")
+pub fn runner_name(job_id: WorkflowJobId, attempt: u16) -> String {
+    format!("cloudlease-gha-{job_id}-a{attempt}")
+}
+
+/// Accepts only canonical registration names from this coordinator
+pub fn parse_runner_name(name: &str) -> Option<(WorkflowJobId, u16)> {
+    let (id, attempt) = name.strip_prefix("cloudlease-gha-")?.split_once("-a")?;
+    let id = WorkflowJobId(id.parse().ok()?);
+    let attempt = attempt.parse().ok()?;
+    (attempt > 0 && runner_name(id, attempt) == name).then_some((id, attempt))
 }

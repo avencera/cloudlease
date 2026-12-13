@@ -6,7 +6,7 @@ use super::{
     boot::{build_machine_request, build_run_request},
     config::{GithubActionsConfig, GithubConfigError},
     jobs::{
-        CLAIM_TTL, ClaimResult, GithubJobs, JobCompletionReason, JobPhase, ProvisionResult,
+        Admission, Assignment, CLAIM_TTL, Cleanup, GithubJobs, JobCompletionReason, JobPhase,
         TOMBSTONE_TTL, TrackedJob,
     },
     policy::{
@@ -174,15 +174,16 @@ fn both_pem_formats_sign_verifiable_assertions() {
 #[test]
 fn scoped_auth_and_full_boot_fit_every_provider() {
     let m = machines();
-    let c = config();
+    let mut c = config();
+    c.required_pr_label = Some("cloudlease-ci".into());
     let j = matched(&c);
     assert_eq!(
         to_value(installation_token_request(&j.repo)).unwrap(),
         json!({"repositories":["example"],"permissions":{"administration":"write","actions":"read","pull_requests":"read"}})
     );
     assert_eq!(
-        to_value(JitConfigRequest::new(&c, &j)).unwrap(),
-        json!({"name":"cloudlease-gha-10","runner_group_id":1,"labels":["self-hosted","linux","CloudLease","build"],"work_folder":"_work"})
+        to_value(JitConfigRequest::new(&c, &j, 1)).unwrap(),
+        json!({"name":"cloudlease-gha-10-a1","runner_group_id":1,"labels":["self-hosted","linux","CloudLease","build"],"work_folder":"_work"})
     );
     let run = build_run_request(&c, &j, &j.route.class, 1, NOW);
     assert_eq!(run.deadline_at.0.as_millis(), 1800000);
@@ -196,7 +197,7 @@ fn scoped_auth_and_full_boot_fit_every_provider() {
             .unwrap()
             .provider;
         let response: JitConfigResponse = from_value(
-            json!({"runner":{"id":99,"name":"cloudlease-gha-10"},"encoded_jit_config":encoded}),
+            json!({"runner":{"id":99,"name":"cloudlease-gha-10-a1"},"encoded_jit_config":encoded}),
         )
         .unwrap();
         assert!(!format!("{response:?}").contains(&encoded));
@@ -226,9 +227,22 @@ fn scoped_auth_and_full_boot_fit_every_provider() {
         assert!(!rendered.as_str().contains(&encoded));
         provider.check_user_data(&worst).unwrap();
         if name == "aws-c8a" {
-            assert!(worst.as_str().len() <= 16384);
+            assert!(worst.as_str().len() <= 15 * 1024);
         }
     }
+}
+
+fn first_claim(jobs: &mut GithubJobs<'_>, job: &MatchedJob, now: UnixMillis) -> RunId {
+    assert_eq!(jobs.enqueue(job, now), Admission::Enqueued);
+    let JobPhase::Provisioning {
+        run_id, pending, ..
+    } = jobs.next_deferred_to_claim(now).unwrap().phase
+    else {
+        panic!()
+    };
+    assert_eq!(pending.attempts, 1);
+    assert!(jobs.register(job, &run_id, job.job_id.0));
+    run_id
 }
 
 fn lease(run: RunId) -> MachineId {
@@ -246,15 +260,8 @@ fn ordered_stockouts_retain_claim_and_release_correct_run_on_race() {
     let j = matched(&c);
     let id = j.job_id;
     let mut jobs = GithubJobs::new(&c);
-    let ClaimResult::Claimed {
-        run_id: first,
-        attempts,
-    } = jobs.claim_or_defer(&j, NOW)
-    else {
-        panic!()
-    };
-    assert_eq!(attempts, 1);
-    assert_eq!(jobs.claim_or_defer(&j, NOW), ClaimResult::Duplicate);
+    let first = first_claim(&mut jobs, &j, NOW);
+    assert_eq!(jobs.enqueue(&j, NOW), Admission::Duplicate);
     let (class, second) = jobs.next_candidate(id).unwrap();
     assert_eq!(class.as_str(), "aws-c8a");
     assert_ne!(first, second);
@@ -266,16 +273,13 @@ fn ordered_stockouts_retain_claim_and_release_correct_run_on_race() {
     );
     assert_eq!(second, RunId::derive(&c.app, key));
     assert_eq!(jobs.next_candidate(id), None);
-    assert_eq!(jobs.mark_completed(id, at(2)), Some(second.clone()));
-    assert_eq!(
-        jobs.mark_provisioned(id, lease(second.clone()), at(60), at(3)),
-        ProvisionResult::CompletedDuringProvisioning { run_id: second }
+    jobs.mark_completed(id, &j.repo, &Assignment::Unassigned, at(2));
+    assert!(!jobs.mark_provisioned(id, lease(second.clone())));
+    jobs.mark_completed(id, &j.repo, &Assignment::Unassigned, at(5));
+    assert!(
+        matches!(jobs.cleanup(),[Cleanup::Unregister(_),Cleanup::Release(run)] if *run==second)
     );
-    assert_eq!(jobs.mark_completed(id, at(5)), None);
-    assert_eq!(
-        jobs.claim_or_defer(&j, at(5)),
-        ClaimResult::AlreadyCompleted
-    );
+    assert_eq!(jobs.enqueue(&j, at(5)), Admission::AlreadyCompleted);
     assert_eq!(jobs.active_count(), 0);
 }
 #[test]
@@ -286,19 +290,14 @@ fn bounded_queue_drains_in_order_and_survives_storage_round_trip() {
     let mut j = matched(&c);
     let mut jobs = GithubJobs::new(&c);
     let first = j.job_id;
-    let ClaimResult::Claimed { run_id, .. } = jobs.claim_or_defer(&j, NOW) else {
-        panic!()
-    };
+    let run_id = first_claim(&mut jobs, &j, NOW);
     j.job_id = from_value(json!(20)).unwrap();
     let second = j.job_id;
-    assert_eq!(jobs.claim_or_defer(&j, at(1)), ClaimResult::Deferred);
+    assert_eq!(jobs.enqueue(&j, at(1)), Admission::Enqueued);
     j.job_id = from_value(json!(30)).unwrap();
-    assert_eq!(jobs.claim_or_defer(&j, at(2)), ClaimResult::QueueFull);
-    assert_eq!(
-        jobs.mark_provisioned(first, lease(run_id), at(500), at(2)),
-        ProvisionResult::Active
-    );
-    assert_eq!(jobs.next_alarm(at(3)), Some(at(500)));
+    assert_eq!(jobs.enqueue(&j, at(2)), Admission::QueueFull);
+    assert!(jobs.mark_provisioned(first, lease(run_id.clone())));
+    assert_eq!(jobs.next_alarm(at(3)), Some(at(33)));
     let rows: Vec<_> = jobs
         .iter()
         .map(|(job_id, p)| TrackedJob {
@@ -309,10 +308,11 @@ fn bounded_queue_drains_in_order_and_survives_storage_round_trip() {
     let mut jobs = GithubJobs::restore(
         &c,
         from_value::<Vec<TrackedJob>>(to_value(rows).unwrap()).unwrap(),
+        vec![],
     );
-    jobs.reconcile_active(first, false, at(4));
+    jobs.in_progress(&j.repo, &Assignment::Managed(first, 1, None));
     assert_eq!(jobs.next_deferred_to_claim(at(4)), None);
-    jobs.reconcile_active(first, true, at(5));
+    jobs.reconcile_ended(first, &run_id, false, at(5));
     assert_eq!(jobs.next_alarm(at(5)), Some(at(5)));
     assert_eq!(jobs.next_deferred_to_claim(at(5)).unwrap().job_id, second);
     jobs.mark_provision_deferred(second, Duration::from_secs(20), at(6));
@@ -336,26 +336,21 @@ fn stale_claims_queue_expiry_and_early_completions_leave_tombstones() {
     let mut j = matched(&c);
     let mut jobs = GithubJobs::new(&c);
     let id = j.job_id;
-    assert_eq!(jobs.mark_completed(id, NOW), None);
-    assert_eq!(
-        jobs.claim_or_defer(&j, at(1)),
-        ClaimResult::AlreadyCompleted
-    );
+    jobs.mark_completed(id, &j.repo, &Assignment::Unassigned, NOW);
+    assert_eq!(jobs.enqueue(&j, at(1)), Admission::AlreadyCompleted);
     let prune = NOW.saturating_add(TOMBSTONE_TTL);
     assert_eq!(jobs.next_alarm(NOW), Some(prune));
     assert_eq!(jobs.expire_stale(prune).pruned, vec![id]);
-    let ClaimResult::Claimed { run_id, .. } = jobs.claim_or_defer(&j, prune) else {
-        panic!()
-    };
+    let run_id = first_claim(&mut jobs, &j, prune);
     j.job_id = from_value(json!(20)).unwrap();
-    assert_eq!(jobs.claim_or_defer(&j, prune), ClaimResult::Deferred);
+    assert_eq!(jobs.enqueue(&j, prune), Admission::Enqueued);
     let stale = prune.saturating_add(CLAIM_TTL);
     assert_eq!(jobs.next_alarm(prune), Some(stale));
     assert_eq!(jobs.expire_stale(stale).provisioning, vec![(id, run_id)]);
     assert_eq!(
         jobs.expire_stale(prune.saturating_add(Duration::from_secs(1800)))
             .deferred,
-        vec![j.job_id]
+        vec![id, j.job_id]
     );
     assert_eq!(jobs.active_count(), 0);
 }
@@ -382,6 +377,20 @@ fn canonical_identifiers() {
     assert!(RunnerVersion::parse("2.339.0-beta").is_err());
     assert!(from_value::<WorkflowJobId>(json!(0)).is_err());
     let id = from_value(json!(u64::MAX)).unwrap();
+    use super::types::{parse_runner_name, runner_name};
+    assert_eq!(
+        parse_runner_name(&runner_name(id, u16::MAX)),
+        Some((id, u16::MAX))
+    );
+    for malformed in [
+        "cloudlease-gha-1",
+        "cloudlease-gha-1-a0",
+        "cloudlease-gha-01-a1",
+        "cloudlease-gha-1-a65536",
+        "cloudlease-gha-0-a1",
+    ] {
+        assert_eq!(parse_runner_name(malformed), None);
+    }
     assert_eq!(
         job_run_name(
             &RepoSlug::parse(format!("x/{}", "b".repeat(100))).unwrap(),
@@ -623,11 +632,12 @@ fn matrix_burst_drains_oldest_ready_jobs_with_retries() {
         .collect();
     for (index, &id) in ids.iter().enumerate() {
         j.job_id = id;
-        let result = jobs.claim_or_defer(&j, at(index as u64));
+        let result = jobs.enqueue(&j, at(index as u64));
         if index == 0 {
-            assert!(matches!(result, ClaimResult::Claimed { .. }));
+            assert_eq!(result, Admission::Enqueued);
+            assert_eq!(jobs.next_deferred_to_claim(NOW).unwrap().job_id, id);
         } else {
-            assert_eq!(result, ClaimResult::Deferred);
+            assert_eq!(result, Admission::Enqueued);
         }
     }
     jobs.mark_provision_deferred(ids[0], Duration::from_secs(60), at(20));
@@ -644,7 +654,9 @@ fn matrix_burst_drains_oldest_ready_jobs_with_retries() {
         assert_eq!(restored.job_id, id);
         assert_eq!(restored.head_sha, j.head_sha);
         assert_eq!(jobs.active_count(), 1);
-        assert_eq!(jobs.mark_completed(id, at(22)), Some(run_id));
+        jobs.mark_completed(id, &j.repo, &Assignment::Unassigned, at(22));
+        assert!(jobs.cleanup().contains(&Cleanup::Release(run_id.clone())));
+        jobs.confirm_release(&run_id);
     }
     assert_eq!(jobs.next_alarm(at(22)), Some(at(80)));
     assert_eq!(jobs.next_deferred_to_claim(at(80)).unwrap().job_id, ids[0]);
@@ -696,18 +708,13 @@ fn deferred_retry_resets_to_primary_class_with_fresh_attempt_run_id() {
     let j = matched(&c);
     let id = j.job_id;
     let mut jobs = GithubJobs::new(&c);
-    let ClaimResult::Claimed {
-        run_id: attempt1_primary,
-        attempts,
-    } = jobs.claim_or_defer(&j, NOW)
-    else {
-        panic!()
-    };
-    assert_eq!(attempts, 1);
+    let attempt1_primary = first_claim(&mut jobs, &j, NOW);
     let (fallback, attempt1_fallback) = jobs.next_candidate(id).unwrap();
     assert_eq!(fallback.as_str(), "aws-c8a");
     assert_eq!(jobs.next_candidate(id), None);
     jobs.mark_provision_deferred(id, Duration::from_secs(60), at(5));
+    assert_eq!(jobs.next_deferred_to_claim(at(65)), None);
+    jobs.confirm_release(&attempt1_fallback);
     let retried = jobs.next_deferred_to_claim(at(65)).unwrap();
     let JobPhase::Provisioning {
         pending,
@@ -730,4 +737,90 @@ fn deferred_retry_resets_to_primary_class_with_fresh_attempt_run_id() {
     );
     let (_, attempt2_fallback) = jobs.next_candidate(id).unwrap();
     assert_ne!(attempt2_fallback, attempt1_fallback);
+}
+
+#[test]
+fn guard_checks_the_job_github_actually_assigned() {
+    use std::{fs, process::Command};
+    let mut c = config();
+    c.required_pr_label = Some("cloudlease-ci".into());
+    let job = matched(&c);
+    let machines = machines();
+    let provider = &machines
+        .class_for(&c.app, &job.route.class)
+        .unwrap()
+        .provider;
+    let machine = build_machine_request(
+        &c,
+        &job,
+        "dGVzdA==".to_owned().try_into().unwrap(),
+        provider,
+    )
+    .unwrap();
+    let launcher = &machine.boot.files[1].content;
+    let guard = launcher
+        .split_once("chown -R runner:runner .\n")
+        .unwrap()
+        .1
+        .split_once("runuser ")
+        .unwrap()
+        .0;
+    let dir = std::env::temp_dir().join(format!("cloudlease-guard-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    assert!(
+        Command::new("sh")
+            .current_dir(&dir)
+            .args(["-ec", guard, "sh"])
+            .args(&machine.boot.run[0][1..])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join(".env")).unwrap(),
+        format!(
+            "ACTIONS_RUNNER_HOOK_JOB_STARTED={}/cloudlease-job-guard.sh\n",
+            dir.display()
+        )
+    );
+    let run = |event: &str, repo: &str, label: &str, actor: &str, trigger: &str, author: &str| {
+        let path = dir.join("event.json");
+        fs::write(&path,json!({"pull_request":{"head":{"repo":{"full_name":repo}},"user":{"login":author},"labels":[{"name":label}]}}).to_string()).unwrap();
+        Command::new(dir.join("cloudlease-job-guard.sh"))
+            .env_clear()
+            .env("GITHUB_EVENT_PATH", path)
+            .env("GITHUB_EVENT_NAME", event)
+            .env("GITHUB_REPOSITORY", REPO)
+            .env("GITHUB_ACTOR", actor)
+            .env("GITHUB_TRIGGERING_ACTOR", trigger)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let pr = "pull_request";
+    let label = "Cloudlease-CI";
+    assert!(run(pr, REPO, label, ACTOR, ACTOR, ACTOR));
+    assert!(!run(pr, "fork/example", label, ACTOR, ACTOR, ACTOR));
+    assert!(!run(pr, REPO, "other", ACTOR, ACTOR, ACTOR));
+    assert!(!run(
+        "pull_request_target",
+        REPO,
+        label,
+        ACTOR,
+        ACTOR,
+        ACTOR
+    ));
+    assert!(!run(pr, REPO, label, "other", ACTOR, ACTOR));
+    assert!(!run(pr, REPO, label, ACTOR, "other", ACTOR));
+    assert!(!run(pr, REPO, label, ACTOR, ACTOR, "other"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn extra_labels_cannot_advertise_another_route() {
+    let mut raw = settings();
+    raw["labels"]["Build"] = raw["labels"]["CloudLease"].clone();
+    raw["labels"]["Build"]["extra_labels"] = json!([]);
+    assert!(GithubActionsConfig::parse(&raw.to_string(), &machines()).is_err());
 }

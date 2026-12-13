@@ -10,20 +10,26 @@ A single-use registration does not reserve that runner for a specific job ID.
 
 1. GitHub sends a signed `workflow_job` delivery to `POST /v1/webhooks/github`.
    The Worker checks the signature, repository, sender and routing label.
-2. The `GithubJobs` Durable Object records the job ID. Duplicate deliveries do not
-   start more runners. Provisioning and active jobs use the same slots. When full,
-   it queues jobs by arrival time, then job ID.
-3. The Worker checks the workflow run and, for PRs, the live PR through GitHub's
-   REST API. It requests a single-use registration with
-   `POST /repos/praveenperera/warpspec/actions/runners/generate-jitconfig`.
+2. The `GithubJobs` Durable Object saves the job and schedules an alarm. The
+   webhook returns `202` for new work and `200` for a duplicate. Check the body
+   for `queue_full` or `ignored` if a `202` response did not queue the job.
+3. The alarm takes the oldest ready jobs up to the concurrency limit. It checks
+   the workflow run, the live PR when applicable, and the job's queued status.
+   It requests a single-use registration for each attempt.
 4. A `Run` object reserves hourly capacity and starts one Spot VM. The launcher
-   verifies the runner archive, starts the runner and renews the lease. The runner
-   accepts one job. On exit or SIGTERM the launcher requests immediate release.
-5. A completion delivery releases the run, even if provisioning finishes late.
-   A five-minute claim timeout frees abandoned slots. If a VM disappears without
-   sending a release, lease checks, heartbeat expiry and the hard deadline end
-   the lease. A five-minute tag sweep removes orphaned machines. The coordinator
-   reconciles ended leases and drains the queue.
+   verifies the archive and renews the lease. The job-start hook checks the
+   assigned repository and actors. It also checks the PR author, source
+   repository and label. The launcher requests release on exit or SIGTERM.
+5. GitHub can exchange runners between matrix shards. The Worker records the
+   runner name and registration from `in_progress` and `completed`. The alarm
+   releases the VM that ran the job. For cancellation without an assignment,
+   it first asks GitHub to delete the idle registration. A busy VM stays up.
+   The Worker saves release requests and retries them until the run confirms.
+6. The alarm checks active leases and recovers abandoned claims after five
+   minutes. If a VM fails before assignment, the Worker checks GitHub again.
+   A still-queued job can retry from the first Spot class until its original
+   queue deadline. Each retry gets a new runner name. Heartbeat expiry and
+   the hard deadline limit VM lifetime. A five-minute sweep removes orphans.
 
 ## Register the GitHub App
 
@@ -38,7 +44,7 @@ A single-use registration does not reserve that runner for a specific job ID.
 
    | Permission | Access | Use |
    | --- | --- | --- |
-   | Administration | Read and write | Generate JIT runner configurations |
+   | Administration | Read and write | Register runners and delete idle registrations |
    | Actions | Read-only | Check workflow runs and queued jobs |
    | Pull requests | Read-only | Check author, head revision, repository and label |
 
@@ -122,8 +128,9 @@ the full limit is free and the primary classes are available.
 The example allows 18 concurrent jobs. A lower `max_concurrent_jobs`, other runs,
 or costlier fallback classes can force jobs to wait. Set `max_pending_jobs` and
 `max_queue_wait_secs` for bursts (defaults 32 jobs and 1,800 seconds). Set each
-route's optional `spend_cap_cents` for a tighter per-run budget. The example's
-120-minute `max_job_minutes` includes boot time. Leave enough time for setup.
+route's optional `spend_cap_cents` for a tighter per-run budget. The example sets
+`max_job_minutes` to 140 on the 32-core and 64-core routes. This gives the
+120-minute soundness audit 20 minutes for boot and setup.
 
 A stockout returns the permit before trying the next class. If every class is
 out of stock, the job can retry from the primary while still eligible. Spot
@@ -140,7 +147,7 @@ lists go to the job outputs.
 
 ### CI and soundness audit
 
-In `ci.yml`, replace `on` with the following block. This keeps the existing
+In `ci.yml`, set `on` and `concurrency` as follows. This keeps the existing
 `run_soundness_audit` input. Label changes start a new run with the new selection.
 
 ```yaml
@@ -160,6 +167,10 @@ on:
         description: Use Linux Spot runners
         type: boolean
         default: false
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 ```
 
 In `soundness-audit.yml`, replace `on` with this block. It keeps the reusable

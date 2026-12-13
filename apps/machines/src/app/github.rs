@@ -7,19 +7,18 @@ mod jobs;
 use cloudlease_machines::{
     config::MachinesConfig,
     github::{
-        auth::{EncodedJitConfig, JitConfigRequest},
+        auth::{JitConfigRequest, JitConfigResponse},
         boot::{build_machine_request, build_run_request},
-        jobs::{JobPhase, TrackedJob},
+        jobs::{Admission, Assignment, Cleanup, Deletion, JobPhase, Registration, TrackedJob},
         policy::{
             CompletedWebhookDecision, MatchedJob, PrPolicyDecision, QueuedWebhookDecision,
             RunPolicyDecision, evaluate_completed_webhook, evaluate_pull_request,
             evaluate_queued_webhook, evaluate_workflow_run,
         },
         types::WorkflowJobId,
-        webhook::{GithubWebhookEvent, WorkflowJobAction, parse_webhook, verify_webhook_signature},
+        webhook::{GithubWebhookEvent, WorkflowJobAction, authenticated_settings, parse_webhook},
     },
     ids::{ClassName, MachineId, RunId},
-    time::Timestamp,
     wire::{
         ApiError, Caller, ErrorCode, LeaseState, ReleaseRunRequest, RunAction, RunCall,
         RunReleaseReason, RunState,
@@ -38,10 +37,7 @@ use super::{
 };
 use client::{GithubClient, GithubClientError};
 pub use jobs::GithubJobs;
-use jobs::{
-    Admission, Claim, Completed, Deferred, Drain, Failed, Jobs, ListActive, NextCandidate,
-    PolicyRejected, Provisioned, Reconcile, RetryResult,
-};
+use jobs::{Delivery, Enqueue};
 
 fn status(code: u16, value: &str) -> worker::Result<Response> {
     json_response(code, &json!({"status":value}))
@@ -51,10 +47,7 @@ pub(super) async fn webhook(request: &mut Request, env: &Env) -> Result<Response
     if !settings::github_configured(env) {
         return Err(ApiError::new(ErrorCode::NotFound, "no such route"));
     }
-    let Ok(machines) = settings::config(env) else {
-        return status(503, "unavailable").map_err(internal);
-    };
-    let Some(Ok(settings)) = settings::github_actions(env, &machines) else {
+    let Ok(secret) = settings::github_secret(env) else {
         return status(503, "unavailable").map_err(internal);
     };
     let invalid = || ApiError::new(ErrorCode::InvalidRequest, "invalid GitHub webhook");
@@ -69,12 +62,19 @@ pub(super) async fn webhook(request: &mut Request, env: &Env) -> Result<Response
         }
     }
     let header = |name| request.headers().get(name).map_err(|_| invalid());
-    verify_webhook_signature(
-        &settings.webhook_secret,
+    let settings = authenticated_settings(
+        &secret,
         header("X-Hub-Signature-256")?.as_deref(),
         &raw,
+        || {
+            let machines = settings::config(env).ok()?;
+            settings::github_actions(env, &machines)?.ok()
+        },
     )
     .map_err(|_| ApiError::new(ErrorCode::Unauthorized, "invalid GitHub signature"))?;
+    let Some(settings) = settings else {
+        return status(503, "unavailable").map_err(internal);
+    };
     let event = parse_webhook(
         header("X-GitHub-Event")?.as_deref(),
         header("X-GitHub-Delivery")?.as_deref(),
@@ -92,18 +92,31 @@ pub(super) async fn webhook(request: &mut Request, env: &Env) -> Result<Response
         }
         GithubWebhookEvent::WorkflowJob(payload) => payload,
     };
-    let pipeline = Pipeline {
-        env,
-        machines: &machines,
-        settings: &settings,
-        jobs: Jobs::remote(env).map_err(internal)?,
+    let delivery = Delivery {
+        id: payload.workflow_job.id,
+        repo: payload.repository.full_name.clone(),
+        assignment: Assignment::parse(
+            payload.workflow_job.runner_name.as_deref(),
+            payload.workflow_job.runner_id,
+        ),
     };
     match payload.action {
+        WorkflowJobAction::InProgress
+            if settings.config.allowed_repos.contains(&delivery.repo)
+                && matches!(delivery.assignment, Assignment::Managed(..)) =>
+        {
+            jobs::send::<()>(env, "in-progress", &delivery)
+                .await
+                .map_err(internal)?;
+            return status(200, "assigned").map_err(internal);
+        }
         WorkflowJobAction::Completed => {
-            if let CompletedWebhookDecision::TrackOrRelease { job_id, .. } =
+            if let CompletedWebhookDecision::TrackOrRelease { .. } =
                 evaluate_completed_webhook(&settings.config, &payload)
             {
-                pipeline.complete(job_id).await.map_err(internal)?;
+                jobs::send::<()>(env, "completed", &delivery)
+                    .await
+                    .map_err(internal)?;
                 return status(200, "completed").map_err(internal);
             }
         }
@@ -112,7 +125,15 @@ pub(super) async fn webhook(request: &mut Request, env: &Env) -> Result<Response
             if let QueuedWebhookDecision::VerifyRun(job) =
                 evaluate_queued_webhook(&settings.config, &payload, requires_installation)
             {
-                return pipeline.queue(job).await.map_err(internal);
+                return match jobs::send(env, "enqueue", &Enqueue::from(&job))
+                    .await
+                    .map_err(internal)?
+                {
+                    Admission::Duplicate | Admission::AlreadyCompleted => status(200, "duplicate"),
+                    Admission::Enqueued => status(202, "enqueued"),
+                    Admission::QueueFull => status(202, "queue_full"),
+                }
+                .map_err(internal);
             }
         }
         _ => {}
@@ -124,7 +145,7 @@ struct Pipeline<'a> {
     env: &'a Env,
     machines: &'a MachinesConfig,
     settings: &'a GithubActionsSettings,
-    jobs: Jobs<'a>,
+    jobs: &'a GithubJobs,
 }
 
 #[derive(Deserialize)]
@@ -136,7 +157,6 @@ struct Run {
 struct Lease {
     lease_id: MachineId,
     state: LeaseState,
-    hard_deadline_at: Timestamp,
     release: Option<Release>,
 }
 #[derive(Deserialize)]
@@ -156,13 +176,13 @@ enum Stop {
     Rejected,
     NoLongerQueued,
     Failed,
-    Retry,
+    Retry(Duration),
     Stockout,
 }
 impl From<GithubClientError> for Stop {
     fn from(error: GithubClientError) -> Self {
         match error {
-            GithubClientError::Transient => Self::Retry,
+            GithubClientError::Transient(delay) => Self::Retry(delay),
             GithubClientError::Permanent => Self::Failed,
         }
     }
@@ -211,91 +231,178 @@ impl Pipeline<'_> {
         }
     }
 
-    async fn reconcile(&self) -> worker::Result<()> {
-        let mut ended = Vec::new();
-        for (id, run) in self.jobs.send(ListActive).await? {
-            let done = match self.run::<Run>(&run, RunAction::Read).await {
-                Ok(view) => {
-                    view.state != RunState::Open
-                        || view.machines.iter().any(|lease| {
-                            matches!(lease.state, LeaseState::Released | LeaseState::Releasing)
-                        })
-                }
-                Err(code) => code == ErrorCode::RunNotFound,
-            };
-            if done {
-                ended.push(id)
+    async fn delete(&self, registration: &Registration) -> Result<Deletion, GithubClientError> {
+        let client = GithubClient(&self.settings.api_base);
+        let token = client
+            .resolve_token(
+                &self.settings.credentials,
+                &registration.repo,
+                registration.installation_id,
+                now(),
+            )
+            .await?;
+        client
+            .delete_runner(&token, &registration.repo, registration.id)
+            .await
+    }
+
+    async fn cleanup(&self, failed: &mut Vec<Cleanup>) -> worker::Result<()> {
+        let config = &self.settings.config;
+        loop {
+            let work = self
+                .jobs
+                .apply(config, false, |jobs, at| {
+                    jobs.cleanup()
+                        .iter()
+                        .filter(|item| item.retry_at() <= at && !failed.contains(item))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .await?;
+            if work.is_empty() {
+                break;
             }
-        }
-        for run in self.jobs.send(Reconcile(ended)).await? {
-            self.release(&run).await?;
+            for item in work {
+                match &item {
+                    Cleanup::Release(run) => {
+                        if self.release(run).await.is_err() {
+                            failed.push(item);
+                            continue;
+                        }
+                        self.jobs
+                            .apply(config, false, |jobs, _| jobs.confirm_release(run))
+                            .await?;
+                    }
+                    Cleanup::Unregister(reg) | Cleanup::CheckIdle(_, _, reg) => {
+                        let result = match self.delete(reg).await {
+                            Ok(result) => result,
+                            Err(GithubClientError::Transient(delay)) => {
+                                self.jobs
+                                    .apply(config, false, |jobs, at| {
+                                        jobs.defer_delete(reg, at.saturating_add(delay))
+                                    })
+                                    .await?;
+                                continue;
+                            }
+                            Err(GithubClientError::Permanent) => {
+                                failed.push(item);
+                                continue;
+                            }
+                        };
+                        self.jobs
+                            .apply(config, false, |jobs, _| jobs.confirm_delete(reg, result))
+                            .await?;
+                    }
+                }
+            }
         }
         Ok(())
     }
 
-    async fn drain(&self) -> worker::Result<()> {
+    async fn alarm(&self) -> worker::Result<()> {
+        let config = &self.settings.config;
+        let mut failed = Vec::new();
+        self.cleanup(&mut failed).await?;
+        let active = self
+            .jobs
+            .apply(config, false, |jobs, _| {
+                jobs.runners()
+                    .map(|(id, r)| {
+                        (
+                            id,
+                            r.clone(),
+                            matches!(jobs.get(id), Some(JobPhase::Active { .. })),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await?;
+        for (id, runner, waiting) in active {
+            if runner.recheck_at > now() {
+                continue;
+            }
+            let run = &runner.run_id;
+            let ended = match self.run::<Run>(run, RunAction::Read).await {
+                Ok(view) => {
+                    view.state != RunState::Open
+                        || view.machines.iter().any(|l| {
+                            matches!(l.state, LeaseState::Released | LeaseState::Releasing)
+                        })
+                }
+                Err(code) => matches!(code, ErrorCode::RunNotFound | ErrorCode::RunEnded),
+            };
+            if !ended {
+                continue;
+            }
+            let pending = &runner.pending;
+            let queued = if waiting && !runner.assigned && now() < pending.expires_at {
+                let client = GithubClient(&self.settings.api_base);
+                let current = async {
+                    let token = client
+                        .resolve_token(
+                            &self.settings.credentials,
+                            &pending.repo,
+                            pending.installation_id,
+                            now(),
+                        )
+                        .await?;
+                    client.get_workflow_job(&token, &pending.repo, id).await
+                }
+                .await;
+                match current {
+                    Ok(job) => job.is_queued(id),
+                    Err(GithubClientError::Transient(delay)) => {
+                        self.jobs
+                            .apply(config, false, |jobs, at| {
+                                jobs.defer_recheck(id, run, at.saturating_add(delay))
+                            })
+                            .await?;
+                        continue;
+                    }
+                    Err(GithubClientError::Permanent) => false,
+                }
+            } else {
+                false
+            };
+            self.jobs
+                .apply(config, false, |jobs, at| {
+                    jobs.reconcile_ended(id, run, queued, at)
+                })
+                .await?;
+        }
+        self.jobs
+            .apply(config, false, |jobs, at| jobs.expire_stale(at))
+            .await?;
+        self.cleanup(&mut failed).await?;
         while let Some(TrackedJob {
             job_id,
             phase: JobPhase::Provisioning {
                 pending, run_id, ..
             },
-        }) = self.jobs.send(Drain).await?
+        }) = self
+            .jobs
+            .apply(config, false, |jobs, at| jobs.next_deferred_to_claim(at))
+            .await?
         {
-            let Some(job) = pending.matched(job_id, &self.settings.config) else {
-                self.jobs.send(PolicyRejected(job_id)).await?;
-                continue;
-            };
-            self.provision(
-                job,
-                Candidate {
-                    class: pending.class,
-                    run: run_id,
-                    attempts: pending.attempts,
-                },
-                true,
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
-    async fn complete(&self, id: WorkflowJobId) -> worker::Result<()> {
-        if let Some(run) = self.jobs.send(Completed(id)).await? {
-            self.release(&run).await?;
-            self.reconcile().await?;
-            self.drain().await?;
-        }
-        Ok(())
-    }
-
-    async fn queue(&self, job: MatchedJob) -> worker::Result<Response> {
-        self.reconcile().await?;
-        match self.jobs.send(Claim::from(&job)).await? {
-            Admission::Claimed { run_id, attempts } => {
-                let class = job.route.class.clone();
+            if let Some(job) = pending.matched(job_id, config) {
                 self.provision(
                     job,
                     Candidate {
-                        class,
+                        class: pending.class,
                         run: run_id,
-                        attempts,
+                        attempts: pending.attempts,
                     },
-                    false,
                 )
-                .await
+                .await?;
+            } else {
+                self.stop(job_id, Stop::Rejected).await?;
             }
-            Admission::Deferred => status(202, "deferred"),
-            Admission::QueueFull => status(202, "queue_full"),
-            Admission::Duplicate => status(200, "duplicate"),
-            Admission::Ignored => status(202, "ignored"),
+            self.cleanup(&mut failed).await?;
         }
+        Ok(())
     }
 
-    async fn authorize(
-        &self,
-        job: &MatchedJob,
-        check_queued: bool,
-    ) -> Result<EncodedJitConfig, Stop> {
+    async fn authorize(&self, job: &MatchedJob, attempt: u16) -> Result<JitConfigResponse, Stop> {
         let client = GithubClient(&self.settings.api_base);
         let config = &self.settings.config;
         let token = client
@@ -326,71 +433,59 @@ impl Pipeline<'_> {
             }
             RunPolicyDecision::Allow => {}
         }
-        if check_queued {
+        {
             let current = client
                 .get_workflow_job(&token, &job.repo, job.job_id)
                 .await?;
-            if current.id != job.job_id || current.status != "queued" {
+            if !current.is_queued(job.job_id) {
                 return Err(Stop::NoLongerQueued);
             }
         }
-        Ok(client
-            .generate_jit_config(&token, &job.repo, &JitConfigRequest::new(config, job))
-            .await?
-            .encoded_jit_config)
+        client
+            .generate_jit_config(
+                &token,
+                &job.repo,
+                &JitConfigRequest::new(config, job, attempt),
+            )
+            .await
+            .map_err(Into::into)
     }
 
-    async fn stop(&self, id: WorkflowJobId, reason: Stop) -> worker::Result<Response> {
-        match reason {
-            Stop::Rejected => {
-                self.jobs.send(PolicyRejected(id)).await?;
-                status(202, "rejected")
-            }
-            Stop::NoLongerQueued => {
-                self.jobs.send(Completed(id)).await?;
-                status(200, "completed")
-            }
-            Stop::Failed => {
-                self.jobs.send(Failed(id)).await?;
-                status(202, "failed")
-            }
-            Stop::Retry | Stop::Stockout => {
-                let seconds = if matches!(reason, Stop::Stockout) {
-                    60
-                } else {
-                    30
-                };
-                match self
-                    .jobs
-                    .send(Deferred(id, Duration::from_secs(seconds)))
-                    .await?
-                {
-                    RetryResult::Deferred => status(202, "deferred"),
-                    RetryResult::QueueFull => status(202, "queue_full"),
-                    RetryResult::Completed => status(200, "completed"),
-                }
-            }
-        }
+    async fn stop(&self, id: WorkflowJobId, reason: Stop) -> worker::Result<()> {
+        self.jobs
+            .apply(&self.settings.config, false, |jobs, at| match reason {
+                Stop::Rejected | Stop::NoLongerQueued => jobs.mark_policy_rejected(id, at),
+                Stop::Failed => jobs.mark_provision_failed(id, at),
+                Stop::Retry(delay) => jobs.mark_provision_deferred(id, delay, at),
+                Stop::Stockout => jobs.mark_provision_deferred(id, Duration::from_secs(60), at),
+            })
+            .await
     }
 
-    async fn provision(
-        &self,
-        job: MatchedJob,
-        mut candidate: Candidate,
-        check_queued: bool,
-    ) -> worker::Result<Response> {
+    async fn provision(&self, job: MatchedJob, mut candidate: Candidate) -> worker::Result<()> {
         let id = job.job_id;
         let config = &self.settings.config;
-        let jit = match self.authorize(&job, check_queued).await {
+        let jit = match self.authorize(&job, candidate.attempts).await {
             Ok(jit) => jit,
             Err(reason) => return self.stop(id, reason).await,
         };
+        if !self
+            .jobs
+            .apply(config, false, |jobs, _| {
+                jobs.register(&job, &candidate.run, jit.runner.id)
+            })
+            .await?
+        {
+            return Ok(());
+        }
         let class = self
             .machines
             .class_for(&config.app, &candidate.class)
             .map_err(|_| "invalid GitHub route")?;
         // the payload is provider independent, and Run preflights it for each candidate
-        let Ok(machine) = build_machine_request(config, &job, jit, &class.provider) else {
+        let Ok(machine) =
+            build_machine_request(config, &job, jit.encoded_jit_config, &class.provider)
+        else {
             return self.stop(id, Stop::Failed).await;
         };
         loop {
@@ -408,15 +503,12 @@ impl Pipeline<'_> {
                 Ok(lease)
                     if matches!(lease.state, LeaseState::Provisioning | LeaseState::Running) =>
                 {
-                    if !self
-                        .jobs
-                        .send(Provisioned(id, lease.lease_id, lease.hard_deadline_at.0))
-                        .await?
-                    {
-                        self.release(run).await?;
-                        return status(200, "completed");
-                    }
-                    return status(200, "provisioned");
+                    self.jobs
+                        .apply(config, false, |jobs, _| {
+                            jobs.mark_provisioned(id, lease.lease_id)
+                        })
+                        .await?;
+                    return Ok(());
                 }
                 Ok(lease)
                     if lease
@@ -426,12 +518,17 @@ impl Pipeline<'_> {
                 {
                     Stop::Stockout
                 }
-                Err(ErrorCode::SpendCapReached | ErrorCode::Busy) => Stop::Retry,
+                Err(ErrorCode::SpendCapReached | ErrorCode::Busy | ErrorCode::Internal) => {
+                    Stop::Retry(Duration::from_secs(30))
+                }
                 _ => Stop::Failed,
             };
-            self.release(run).await?;
             if matches!(reason, Stop::Stockout)
-                && let Some((class, run)) = self.jobs.send(NextCandidate(id)).await?
+                && self.release(run).await.is_ok()
+                && let Some((class, run)) = self
+                    .jobs
+                    .apply(config, false, |jobs, _| jobs.next_candidate(id))
+                    .await?
             {
                 candidate = Candidate {
                     class,

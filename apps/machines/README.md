@@ -22,7 +22,7 @@ spend report, classes and runs of every app (see [Inspection](#inspection)).
 
 | Route | Credential | Answer |
 | --- | --- | --- |
-| `POST /v1/webhooks/github` | `X-Hub-Signature-256` | Signed `workflow_job` events queue or complete a job. A ping returns `200`. The route returns `404` when disabled |
+| `POST /v1/webhooks/github` | `X-Hub-Signature-256` | A new job returns `202` after storage. An alarm checks policy, starts runners and retries releases. Assignment and completion events return `200`. A ping returns `200`. The route returns `404` when disabled |
 | `POST /v1/runs` | client | `201` run, `200` for a retry of the same request |
 | `GET /v1/runs/{run_id}` | client | `200` run with its machines |
 | `POST /v1/runs/{run_id}/release` | client | `202` run; every lease of the run is released |

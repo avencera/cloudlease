@@ -271,14 +271,19 @@ pub fn require_provider(env: &Env, name: &ClassName, class: &MachineClass) -> Re
 /// Fully configured GitHub integration
 pub(super) struct GithubActionsSettings {
     pub config: GithubActionsConfig,
-    pub webhook_secret: WebhookSecret,
     pub credentials: GithubCredentials,
     pub api_base: String,
+}
+
+pub(super) fn github_secret(env: &Env) -> Result<WebhookSecret, &'static str> {
+    WebhookSecret::parse(&secret(env, GITHUB_WEBHOOK_SECRET).unwrap_or_default())
+        .map_err(|_| "invalid GitHub webhook secret")
 }
 
 pub(super) fn github_configured(env: &Env) -> bool {
     [
         GITHUB_ACTIONS_CONFIG,
+        GITHUB_API_BASE,
         GITHUB_WEBHOOK_SECRET,
         GITHUB_APP_ID,
         GITHUB_APP_PRIVATE_KEY,
@@ -308,9 +313,7 @@ pub(super) fn github_actions(
 ) -> Option<Result<GithubActionsSettings, String>> {
     github_configured(env).then(|| {
         let config = github_policy(env, machines)?;
-        let webhook_secret =
-            WebhookSecret::parse(&secret(env, GITHUB_WEBHOOK_SECRET).unwrap_or_default())
-                .map_err(|_| "invalid GitHub webhook secret")?;
+        github_secret(env)?;
         let credential = |name| {
             binding_present(env, name)
                 .then(|| secret(env, name).ok_or("invalid GitHub credentials"))
@@ -366,7 +369,6 @@ pub(super) fn github_actions(
         }
         Ok(GithubActionsSettings {
             config,
-            webhook_secret,
             credentials,
             api_base,
         })

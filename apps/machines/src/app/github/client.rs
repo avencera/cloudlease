@@ -4,18 +4,21 @@ use cloudlease_core::time::UnixMillis;
 use cloudlease_machines::github::{
     auth::{
         GithubApiToken, GithubCredentials, JitConfigRequest, JitConfigResponse, WorkflowJobStatus,
-        installation_token_request, sign_app_jwt,
+        installation_token_request, retry_delay, sign_app_jwt,
     },
+    jobs::Deletion,
     policy::{PullRequestDetails, WorkflowRunDetails},
     types::{InstallationId, PullRequestNumber, RepoSlug, WorkflowJobId, WorkflowRunId},
 };
+use cloudlease_worker::runtime::now;
 use serde::{Deserialize, de::DeserializeOwned};
-use worker::{Fetch, Headers, Method, Request, RequestInit, RequestRedirect};
+use std::{num::NonZeroU64, time::Duration};
+use worker::{Fetch, Headers, Method, Request, RequestInit, RequestRedirect, Response};
 
 pub(super) struct GithubClient<'a>(pub &'a str);
 
 pub(super) enum GithubClientError {
-    Transient,
+    Transient(Duration),
     Permanent,
 }
 use GithubClientError::{Permanent, Transient};
@@ -25,13 +28,18 @@ struct InstallationToken {
     token: String,
 }
 
+fn transient() -> GithubClientError {
+    Transient(Duration::from_secs(30))
+}
+
 impl GithubClient<'_> {
-    async fn request<T: DeserializeOwned>(
+    async fn send(
         &self,
         token: &str,
         path: &str,
         body: Option<String>,
-    ) -> Result<T, GithubClientError> {
+        method: Method,
+    ) -> Result<Response, GithubClientError> {
         let headers = Headers::new();
         for (key, value) in [
             ("Accept", "application/vnd.github+json"),
@@ -46,24 +54,65 @@ impl GithubClient<'_> {
             headers
                 .set("Content-Type", "application/json")
                 .map_err(|_| Permanent)?;
-            init.with_method(Method::Post).with_body(Some(json.into()));
+            init.with_body(Some(json.into()));
         }
-        init.with_headers(headers)
+        init.with_method(method)
+            .with_headers(headers)
             .with_redirect(RequestRedirect::Manual);
         let request =
             Request::new_with_init(&format!("{}{path}", self.0), &init).map_err(|_| Permanent)?;
-        let mut response = Fetch::Request(request)
+        let response = Fetch::Request(request)
             .send()
             .await
-            .map_err(|_| Transient)?;
-        match response.status_code() {
-            200..=299 => {
-                let data = response.bytes().await.map_err(|_| Transient)?;
-                serde_json::from_slice(&data).map_err(|_| Permanent)
-            }
-            429 | 500..=599 => Err(Transient),
-            _ => Err(Permanent),
+            .map_err(|_| transient())?;
+        let header = |name| response.headers().get(name).ok().flatten();
+        if let Some(delay) = retry_delay(
+            response.status_code(),
+            header("retry-after").as_deref(),
+            header("x-ratelimit-remaining").as_deref(),
+            header("x-ratelimit-reset").as_deref(),
+            now(),
+        ) {
+            return Err(Transient(delay));
         }
+        Ok(response)
+    }
+
+    async fn request<T: DeserializeOwned>(
+        &self,
+        token: &str,
+        path: &str,
+        body: Option<String>,
+    ) -> Result<T, GithubClientError> {
+        let method = if body.is_some() {
+            Method::Post
+        } else {
+            Method::Get
+        };
+        let mut response = self.send(token, path, body, method).await?;
+        if !(200..300).contains(&response.status_code()) {
+            return Err(Permanent);
+        }
+        let data = response.bytes().await.map_err(|_| transient())?;
+        serde_json::from_slice(&data).map_err(|_| Permanent)
+    }
+
+    pub async fn delete_runner(
+        &self,
+        token: &GithubApiToken,
+        repo: &RepoSlug,
+        id: NonZeroU64,
+    ) -> Result<Deletion, GithubClientError> {
+        let status = self
+            .send(
+                token.expose(),
+                &format!("/repos/{repo}/actions/runners/{id}"),
+                None,
+                Method::Delete,
+            )
+            .await?
+            .status_code();
+        Deletion::from_status(status).ok_or(Permanent)
     }
 
     pub async fn resolve_token(

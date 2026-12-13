@@ -13,6 +13,7 @@ use crate::{
     time::Timestamp,
     wire::{CreateMachineRequest, CreateRunRequest},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cloudlease_core::time::UnixMillis;
 use std::time::Duration;
 use thiserror::Error;
@@ -80,6 +81,14 @@ pub fn build_machine_request(
                 .as_ref()
                 .map(ToString::to_string)
                 .unwrap_or_default(),
+            STANDARD.encode(
+                serde_json::to_vec(&(
+                    &config.allowed_repos,
+                    &config.allowed_actors,
+                    &config.required_pr_label,
+                ))
+                .expect("string lists serialize"),
+            ),
         ]],
     };
     let trusted = TrustedBoot::new(boot.clone())?;

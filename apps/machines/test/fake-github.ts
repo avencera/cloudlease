@@ -16,7 +16,10 @@ export const INSTALL = "/app/installations/12/access_tokens";
 export class FakeGithub {
   beforeRegistration?: () => Promise<void>;
   readonly requests: { url: string; headers: Headers; body: unknown }[] = [];
-  readonly responses = new Map<string, { status: number; body: unknown }>();
+  readonly responses = new Map<string, { status: number; body: unknown; headers?: Record<string, string> }>();
+  readonly runners = new Map<number, string>();
+  readonly busy = new Set<number>();
+  private nextRunner = 11;
   readonly run = {
     id: 42, event: "pull_request", status: "in_progress", head_sha: SHA,
     repository: { full_name: REPO }, head_repository: { full_name: REPO },
@@ -40,15 +43,25 @@ export class FakeGithub {
       const { origin, pathname } = new URL(request.url);
       if (origin === "https://api.github.com") throw new Error("live GitHub disabled");
       if (origin !== API) return next(input, init);
-      this.requests.push({ url: request.url, headers: request.headers, body: request.body ? await request.json() : null });
+      const body: unknown = request.body ? await request.json() : null;
+      this.requests.push({ url: request.url, headers: request.headers, body });
       const custom = this.responses.get(pathname);
-      if (custom) return Response.json(custom.body, { status: custom.status });
+      if (custom) return Response.json(custom.body, { status: custom.status, ...custom.headers && { headers: custom.headers } });
       if (pathname === INSTALL && request.method === "POST") {
         return Response.json({ token: "installation-token" }, { status: 201 });
       }
       if (pathname === REGISTER && request.method === "POST") {
         await this.beforeRegistration?.();
-        return Response.json({ runner: { id: 11, name: "runner" }, encoded_jit_config: JIT }, { status: 201 });
+        if (!body || typeof body !== "object" || !("name" in body) || typeof body.name !== "string") return Response.json({}, { status: 400 });
+        if ([...this.runners.values()].includes(body.name)) return Response.json({}, { status: 409 });
+        const id = this.nextRunner++;
+        this.runners.set(id, body.name);
+        return Response.json({ runner: { id, name: body.name }, encoded_jit_config: JIT }, { status: 201 });
+      }
+      if (pathname.startsWith(`${ROOT}/actions/runners/`) && request.method === "DELETE") {
+        const id = Number(pathname.split("/").at(-1));
+        if (this.busy.has(id)) return Response.json({}, { status: 422 });
+        return new Response(null, { status: this.runners.delete(id) ? 204 : 404 });
       }
       if (request.method === "GET") {
         if (pathname === RUN) return Response.json(this.run);
