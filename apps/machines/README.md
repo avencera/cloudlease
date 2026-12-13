@@ -290,13 +290,15 @@ an idle machine's bill several times over. `cargo test -p cloudlease-machines --
 wrangler_config -- --nocapture` prints each class's pools. Check the max prices with `aws
 ec2 describe-spot-price-history` before a run.
 
-The committed `HOURLY_SPEND_CAP_CENTS` (1200), `run_spend_cap_usd` ($120),
-`max_run_hours` (12) and `max_machines_per_run` (4) are the live limits, sized for overnight
-pools, and the deploy uses the committed file as is. `HOURLY_SPEND_CAP_CENTS` is a rate, in
-cents per hour, over every machine not yet confirmed gone across all runs, so at 1200 the
-Worker refuses a create that would take the machines held past $12.00 an hour with
-`spend_cap_reached`: one machine of any class fits, including the 192 vCPU classes at $8.03
-and $8.53, as do two `aws-96c` at $5.03. A class above either cap must set
+The Worker allows up to eight machines per run for up to 12 hours. The shared
+`HOURLY_SPEND_CAP_CENTS` limit (1600) counts every machine across all runs until
+the provider confirms deletion. Eight `gcp-90c` workers cost $13.60 per hour. Two
+`gcp-60c` runners in separate runs bring the total to $15.90 per hour. A create
+above $16 per hour fails with `spend_cap_reached`. GCP also limits vCPUs by project
+and by machine family in each region. A quota refusal stops the launch. Only a
+stock shortage triggers a retry in another zone.
+
+A class above either the hourly limit or the $120 run limit must set
 `needs_raised_cap`, and a run on one first commits higher caps, drops the mark from each class
 the new caps admit, and deploys that commit; a mark left on a class that fits fails the
 config, and health answers `503`. `run_spend_cap_usd` is a total, the most one run may spend,

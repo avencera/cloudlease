@@ -43,11 +43,9 @@
     // cloudlease app may use it
     "CLOUDLEASE_TAG_PREFIX": "clm",
     // the most the machines not yet confirmed gone may cost per hour, in US cents, across
-    // every run: 1200 fits one machine of every class, the 192 vCPU classes at $8.53
-    // included, or two of aws-96c ($5.03) at once. The config refuses a class above this or
-    // above run_spend_cap_usd unless it sets needs_raised_cap, and a class that sets it but
-    // fits, so health answers 503
-    "HOURLY_SPEND_CAP_CENTS": "1200",
+    // every run. Eight gcp-90c workers and two gcp-60c runners use 1590 cents per hour.
+    // a class must set needs_raised_cap exactly when its price exceeds either cap
+    "HOURLY_SPEND_CAP_CENTS": "1600",
     // the regions the AWS classes launch in and the sweep lists; infra/aws-machines covers
     // only us-east-1
     "AWS_REGIONS": "us-east-1",
@@ -58,11 +56,9 @@
     "MACHINES_CONFIG": {
       // where machines renew: the deployed Worker on the Avencera account
       "api_base": "https://cloudlease-machines.avencera.workers.dev",
-      // the live limits, sized for overnight pools: four machines per run, 12 hours, and
-      // $120, such as 10 hours of two aws-64c ($3.63) or 12 of one aws-96c-nvme ($5.53). A
-      // client's spend_cap_cents may only lower the cap for its run
+      // a client can set a lower total for its run with spend_cap_cents
       "max_run_hours": 12,
-      "max_machines_per_run": 4,
+      "max_machines_per_run": 8,
       "run_spend_cap_usd": "120.00",
       // a machine renews every 30 seconds; a run keeps the windows it was created with
       "heartbeat_ttl_secs": 180,
