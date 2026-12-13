@@ -168,10 +168,15 @@ pub fn job_request_id(repo: &RepoSlug, job_id: WorkflowJobId) -> RequestId {
         "cloudlease-machines/github-actions/job\0{repo}\0{job_id}"
     ))
 }
-/// A distinct run for each ordered Spot candidate
-pub fn job_run_request_id(repo: &RepoSlug, job_id: WorkflowJobId, class: &ClassName) -> RequestId {
+/// A distinct run for each ordered Spot candidate and retry attempt
+pub fn job_run_request_id(
+    repo: &RepoSlug,
+    job_id: WorkflowJobId,
+    class: &ClassName,
+    attempt: u16,
+) -> RequestId {
     request_id(format!(
-        "cloudlease-machines/github-actions/job\0{repo}\0{job_id}\0{class}"
+        "cloudlease-machines/github-actions/job\0{repo}\0{job_id}\0{class}\0{attempt}"
     ))
 }
 fn request_id(key: String) -> RequestId {

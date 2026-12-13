@@ -151,6 +151,8 @@ pub enum ClaimResult {
     Claimed {
         /// Run owned by this claim
         run_id: RunId,
+        /// Provisioning attempt counter starting at 1
+        attempts: u16,
     },
     /// Stored in the bounded queue
     Deferred,
@@ -232,11 +234,17 @@ impl<'a> GithubJobs<'a> {
             .count()
             >= usize::from(self.config.max_pending_jobs.get())
     }
-    fn claim(&mut self, id: WorkflowJobId, mut pending: PendingJob, now: UnixMillis) -> RunId {
+    fn claim(
+        &mut self,
+        id: WorkflowJobId,
+        mut pending: PendingJob,
+        now: UnixMillis,
+    ) -> (RunId, u16) {
         pending.attempts = pending.attempts.saturating_add(1);
+        let attempts = pending.attempts;
         let run_id = RunId::derive(
             &self.config.app,
-            job_run_request_id(&pending.repo, id, &pending.class),
+            job_run_request_id(&pending.repo, id, &pending.class, attempts),
         );
         self.rows.insert(
             id,
@@ -247,7 +255,7 @@ impl<'a> GithubJobs<'a> {
                 run_id: run_id.clone(),
             },
         );
-        run_id
+        (run_id, attempts)
     }
     /// Admits once, reserving capacity before starting any external call
     pub fn claim_or_defer(&mut self, job: &MatchedJob, now: UnixMillis) -> ClaimResult {
@@ -273,9 +281,8 @@ impl<'a> GithubJobs<'a> {
             attempts: 0,
         };
         if self.available() {
-            return ClaimResult::Claimed {
-                run_id: self.claim(id, pending, now),
-            };
+            let (run_id, attempts) = self.claim(id, pending, now);
+            return ClaimResult::Claimed { run_id, attempts };
         }
         if self.full() {
             return ClaimResult::QueueFull;
@@ -306,7 +313,7 @@ impl<'a> GithubJobs<'a> {
         pending.class = candidates.next()?.clone();
         *run_id = RunId::derive(
             &self.config.app,
-            job_run_request_id(&pending.repo, id, &pending.class),
+            job_run_request_id(&pending.repo, id, &pending.class, pending.attempts),
         );
         Some((pending.class.clone(), run_id.clone()))
     }
@@ -412,13 +419,19 @@ impl<'a> GithubJobs<'a> {
         };
         if now >= pending.expires_at {
             self.complete(id, now, JobCompletionReason::QueueExpired);
+        } else if pending.attempts == u16::MAX {
+            self.complete(id, now, JobCompletionReason::ProvisionFailed);
         } else if self.full() {
             self.complete(id, now, JobCompletionReason::QueueFull);
         } else {
+            let mut next = pending.clone();
+            if let Some(route) = self.config.labels.get(&next.matched_label) {
+                next.class = route.class.clone();
+            }
             self.rows.insert(
                 id,
                 JobPhase::Deferred {
-                    pending: pending.clone(),
+                    pending: next,
                     next_retry_at: now.saturating_add(retry_after),
                 },
             );

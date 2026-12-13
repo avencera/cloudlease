@@ -184,7 +184,7 @@ fn scoped_auth_and_full_boot_fit_every_provider() {
         to_value(JitConfigRequest::new(&c, &j)).unwrap(),
         json!({"name":"cloudlease-gha-10","runner_group_id":1,"labels":["self-hosted","linux","CloudLease","build"],"work_folder":"_work"})
     );
-    let run = build_run_request(&c, &j, &j.route.class, NOW);
+    let run = build_run_request(&c, &j, &j.route.class, 1, NOW);
     assert_eq!(run.deadline_at.0.as_millis(), 1800000);
     assert_eq!(run.spend_cap_cents.unwrap().get(), 120);
     assert_eq!(run.max_machines, 1);
@@ -246,18 +246,23 @@ fn ordered_stockouts_retain_claim_and_release_correct_run_on_race() {
     let j = matched(&c);
     let id = j.job_id;
     let mut jobs = GithubJobs::new(&c);
-    let ClaimResult::Claimed { run_id: first } = jobs.claim_or_defer(&j, NOW) else {
+    let ClaimResult::Claimed {
+        run_id: first,
+        attempts,
+    } = jobs.claim_or_defer(&j, NOW)
+    else {
         panic!()
     };
+    assert_eq!(attempts, 1);
     assert_eq!(jobs.claim_or_defer(&j, NOW), ClaimResult::Duplicate);
     let (class, second) = jobs.next_candidate(id).unwrap();
     assert_eq!(class.as_str(), "aws-c8a");
     assert_ne!(first, second);
-    let key = job_run_request_id(&j.repo, id, &class);
-    assert_eq!(key, build_run_request(&c, &j, &class, at(1)).request_id);
+    let key = job_run_request_id(&j.repo, id, &class, 1);
+    assert_eq!(key, build_run_request(&c, &j, &class, 1, at(1)).request_id);
     assert_ne!(
         key,
-        build_run_request(&c, &j, &j.route.class, NOW).request_id
+        build_run_request(&c, &j, &j.route.class, 1, NOW).request_id
     );
     assert_eq!(second, RunId::derive(&c.app, key));
     assert_eq!(jobs.next_candidate(id), None);
@@ -281,7 +286,7 @@ fn bounded_queue_drains_in_order_and_survives_storage_round_trip() {
     let mut j = matched(&c);
     let mut jobs = GithubJobs::new(&c);
     let first = j.job_id;
-    let ClaimResult::Claimed { run_id } = jobs.claim_or_defer(&j, NOW) else {
+    let ClaimResult::Claimed { run_id, .. } = jobs.claim_or_defer(&j, NOW) else {
         panic!()
     };
     j.job_id = from_value(json!(20)).unwrap();
@@ -339,7 +344,7 @@ fn stale_claims_queue_expiry_and_early_completions_leave_tombstones() {
     let prune = NOW.saturating_add(TOMBSTONE_TTL);
     assert_eq!(jobs.next_alarm(NOW), Some(prune));
     assert_eq!(jobs.expire_stale(prune).pruned, vec![id]);
-    let ClaimResult::Claimed { run_id } = jobs.claim_or_defer(&j, prune) else {
+    let ClaimResult::Claimed { run_id, .. } = jobs.claim_or_defer(&j, prune) else {
         panic!()
     };
     j.job_id = from_value(json!(20)).unwrap();
@@ -683,4 +688,46 @@ fn fallback_lifetime_and_arm_requirements_apply_independently() {
             .runner_sha256_arm64
             .is_none()
     );
+}
+
+#[test]
+fn deferred_retry_resets_to_primary_class_with_fresh_attempt_run_id() {
+    let c = config();
+    let j = matched(&c);
+    let id = j.job_id;
+    let mut jobs = GithubJobs::new(&c);
+    let ClaimResult::Claimed {
+        run_id: attempt1_primary,
+        attempts,
+    } = jobs.claim_or_defer(&j, NOW)
+    else {
+        panic!()
+    };
+    assert_eq!(attempts, 1);
+    let (fallback, attempt1_fallback) = jobs.next_candidate(id).unwrap();
+    assert_eq!(fallback.as_str(), "aws-c8a");
+    assert_eq!(jobs.next_candidate(id), None);
+    jobs.mark_provision_deferred(id, Duration::from_secs(60), at(5));
+    let retried = jobs.next_deferred_to_claim(at(65)).unwrap();
+    let JobPhase::Provisioning {
+        pending,
+        run_id: attempt2_primary,
+        ..
+    } = retried.phase
+    else {
+        panic!()
+    };
+    assert_eq!(pending.class, j.route.class);
+    assert_eq!(pending.attempts, 2);
+    assert_ne!(attempt2_primary, attempt1_primary);
+    assert_ne!(attempt2_primary, attempt1_fallback);
+    assert_eq!(
+        attempt2_primary,
+        RunId::derive(
+            &c.app,
+            build_run_request(&c, &j, &pending.class, pending.attempts, at(65)).request_id,
+        )
+    );
+    let (_, attempt2_fallback) = jobs.next_candidate(id).unwrap();
+    assert_ne!(attempt2_fallback, attempt1_fallback);
 }

@@ -24,11 +24,12 @@ pub fn build_run_request(
     _config: &GithubActionsConfig,
     matched: &MatchedJob,
     class: &ClassName,
+    attempt: u16,
     now: UnixMillis,
 ) -> CreateRunRequest {
     let lifetime = Duration::from_secs(u64::from(matched.route.max_job_minutes.get()) * 60);
     CreateRunRequest {
-        request_id: job_run_request_id(&matched.repo, matched.job_id, class),
+        request_id: job_run_request_id(&matched.repo, matched.job_id, class, attempt),
         name: job_run_name(&matched.repo, matched.job_id),
         class: class.clone(),
         max_machines: 1,
