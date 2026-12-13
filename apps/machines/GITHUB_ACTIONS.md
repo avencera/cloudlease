@@ -72,9 +72,10 @@ exceeds its queue deadline.
 ## Configure and deploy the Worker
 
 Start with a working [machines deployment](README.md#deploy) and configured GCP
-and AWS credentials. Use a checkout with the `v3` migration and `GITHUB_JOBS`
-binding. Leave `github-actions` out of `CLIENT_TOKENS`. From the cloudlease root,
-build the Worker and check the deployment directory.
+credentials. GitHub runners are strictly GCP Spot only (no AWS classes are
+permitted in the `github-actions` app). Use a checkout with the `v3` migration
+and `GITHUB_JOBS` binding. Leave `github-actions` out of `CLIENT_TOKENS`. From
+the cloudlease root, build the Worker and check the deployment directory.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -107,10 +108,11 @@ digests for `actions/runner` v2.339.0. Keep `allow_non_spot` false and check
 `allowed_repos`, `allowed_actors`, `required_pr_label` and `allowed_push_refs`
 against the workflow rules below.
 
-The example sets `"prepare": {"toolchain": "build-tools"}` on both the
-`cloudlease-64c` and `cloudlease-32c` routes. This installs Git and the native
-build tools before checkout. Keep the workflow's pinned Rust setup step so
-the runner user gets its own toolchain. Use Ubuntu images with Python 3 and procps.
+The example sets `"prepare": {"toolchain": "build-tools"}` on all four routes
+(`cloudlease-8c`, `cloudlease-16c`, `cloudlease-30c`, and `cloudlease-60c`).
+This installs Git and the native build tools before checkout. Keep the
+workflow's pinned Rust setup step so the runner user gets its own toolchain.
+Use Ubuntu images with Python 3 and procps.
 Push events require at least one allowed ref. The Worker only advertises
 `x64` or `arm64` when all candidate classes guarantee that architecture.
 
@@ -133,21 +135,24 @@ Health alone cannot verify GitHub permissions or Spot availability.
 ## Size the jobs
 
 The shared rate limit is `HOURLY_SPEND_CAP_CENTS=1600` ($16/hour). Each VM
-reserves its class ceiling until deletion is confirmed. These estimates assume
-the full limit is free, the primary classes are available, and provider vCPU
-quotas allow the parallel launches.
+reserves its class ceiling until deletion is confirmed. All routes are **GCP
+Spot only** (no AWS fallbacks), preferring `c3d-highcpu` across 6 zones as
+primary with `n4d-highcpu` as GCP fallback where applicable. Right-size each job
+so cores are not left idle.
 
-| Label | Primary | Fallback order after a stockout | Capacity |
+| Label | Primary (GCP Spot) | Fallback (GCP Spot) | Recommended use & cost |
 | --- | --- | --- | --- |
-| `cloudlease-64c` | `gcp-64c-n4d` at $1.10/hour | `gcp-60c` at $1.15, then `aws-64c-x86` at $3.63/hour | Up to 14 CI or release builds at $15.40/hour |
-| `cloudlease-32c` | `gcp-32c-n4d` at $0.60/hour | `gcp-30c` at $0.60, then `aws-32c-x86` at $1.83/hour | All 18 audit shards at $10.80/hour |
+| `cloudlease-8c` | `gcp-8c` (`c3d-highcpu-8`, 8 vCPU / 16 GB, $0.20/hour) | None (6 C3D zones) | Small/serial jobs (`host`, `cache_eviction`) and 18-way individual `soundness_audit` shards ($3.60/hour total for all 18) |
+| `cloudlease-16c` | `gcp-16c` (`c3d-highcpu-16`, 16 vCPU / 32 GB, $0.35/hour) | None (6 C3D zones) | Default for `ci.yml` (`lint`, `crates`, `xtask`, `cli`, `soundness`, `check` shards with `--test-threads 4`) and `release.yml` Linux builds |
+| `cloudlease-30c` | `gcp-30c` (`c3d-highcpu-30`, 30 vCPU / 60 GB, $0.60/hour) | `gcp-32c-n4d` ($0.60/hour) | Multi-shard work-stealing `cargo xtask audit-shards` batches (e.g. 6 shards/VM × 3 VMs = $1.80/hour total) |
+| `cloudlease-60c` | `gcp-60c` (`c3d-highcpu-60`, 60 vCPU / 120 GB, $1.15/hour) | `gcp-64c-n4d` ($1.10/hour) | Full-machine work-stealing `cargo xtask audit-shards` runs only (never single-shard or serial CI jobs) |
 
 The example allows 18 concurrent jobs and a 3,600-second queue wait. A lower
-`max_concurrent_jobs`, other runs or costlier fallback classes can force jobs to wait. Set `max_pending_jobs` and
-`max_queue_wait_secs` for bursts (defaults 32 jobs and 1,800 seconds). Set each
-route's optional `spend_cap_cents` for a tighter per-run budget. The example sets
-`max_job_minutes` to 140 on the 32-core and 64-core routes. This gives the
-120-minute soundness audit 20 minutes for boot and setup.
+`max_concurrent_jobs`, other runs or provider vCPU quotas can force jobs to
+wait. Set `max_pending_jobs` and `max_queue_wait_secs` for bursts (defaults 32
+jobs and 1,800 seconds). Set each route's optional `spend_cap_cents` for a
+tighter per-run budget. All four routes set `max_job_minutes` to 140 so the
+120-minute soundness audit has 20 minutes for boot and setup.
 
 A stockout returns the permit before trying the next class. If every class is
 out of stock, the job can retry from the primary while still eligible. Spot
@@ -217,8 +222,13 @@ concurrency:
         (!github.event.label || github.event.label.name == 'cloudlease-ci') }}
 ```
 
-Paste this job under `jobs` in **both** files. The first output selects 64 cores
-for CI. The second selects 32 cores for the audit.
+Paste this job under `jobs` in **both** files. `runs-on` selects `cloudlease-16c`
+for standard CI builds and `check` shards (32 GB RAM lets `check` shards use
+`--test-threads 4`). `small` and `audit` select `cloudlease-8c` for small/serial
+jobs (`host`, `cache_eviction`) and individual 18-way `soundness_audit` shards.
+If you switch `soundness-audit.yml` to multi-shard work-stealing `cargo xtask
+audit-shards` batches, point `audit` at `cloudlease-30c` (e.g. 6 shards/VM × 3
+VMs) or `cloudlease-60c` for a single full-machine batch.
 
 ```yaml
   choose-runner:
@@ -229,6 +239,7 @@ for CI. The second selects 32 cores for the audit.
     permissions: {}
     outputs:
       runs-on: ${{ steps.pick.outputs.ci }}
+      small: ${{ steps.pick.outputs.small }}
       audit: ${{ steps.pick.outputs.audit }}
     steps:
       - id: pick
@@ -244,37 +255,55 @@ for CI. The second selects 32 cores for the audit.
                  (github.event_name == 'workflow_dispatch' && inputs.use_cloudlease == true)) }}
         run: |
           if [ "$OPT_IN" = true ]; then
-            echo 'ci=["self-hosted","linux","cloudlease-64c"]' >> "$GITHUB_OUTPUT"
-            echo 'audit=["self-hosted","linux","cloudlease-32c"]' >> "$GITHUB_OUTPUT"
+            echo 'ci=["self-hosted","linux","cloudlease-16c"]' >> "$GITHUB_OUTPUT"
+            echo 'small=["self-hosted","linux","cloudlease-8c"]' >> "$GITHUB_OUTPUT"
+            echo 'audit=["self-hosted","linux","cloudlease-8c"]' >> "$GITHUB_OUTPUT"
           else
             echo 'ci=["ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
+            echo 'small=["ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
             echo 'audit=["ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
           fi
 ```
 
-In `ci.yml`, use these keys in each of `lint` and `host`.
+In `ci.yml`, use `runs-on` (`cloudlease-16c`) in `lint` and `small`
+(`cloudlease-8c`) in `host`.
 
 ```yaml
+    # in lint:
     needs: choose-runner
     runs-on: ${{ fromJSON(needs.choose-runner.outputs.runs-on) }}
+
+    # in host:
+    needs: choose-runner
+    runs-on: ${{ fromJSON(needs.choose-runner.outputs.small) }}
 ```
 
-In `ci.yml`, replace the keys from `needs` through `runs-on` in `tests`.
-Keep the existing runners for the other jobs. Add `needs: choose-runner` to
-`test-plan`, `macos`, `windows` and `action` so unrelated label changes skip
-them. For the aggregate `test`, add `choose-runner` to its dependencies and
-use `if: always() && needs.choose-runner.result == 'success'`.
+In `ci.yml`, replace the keys from `needs` through `runs-on` in `tests` so
+`cache_eviction` and individual `soundness_audit` shards use `small`
+(`cloudlease-8c`), while `crates`, `xtask`, `cli`, `soundness`, and `check`
+shards use `runs-on` (`cloudlease-16c`). Keep the existing runners for the other
+jobs. Add `needs: choose-runner` to `test-plan`, `macos`, `windows` and `action`
+so unrelated label changes skip them. For the aggregate `test`, add
+`choose-runner` to its dependencies and use
+`if: always() && needs.choose-runner.result == 'success'`.
 
 ```yaml
     needs: [test-plan, choose-runner]
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.test-plan.outputs.matrix) }}
-    runs-on: ${{ fromJSON(needs.choose-runner.outputs.runs-on) }}
+    runs-on: >-
+      ${{ fromJSON(
+            (matrix.part == 'cache_eviction' || matrix.part == 'soundness_audit') &&
+            needs.choose-runner.outputs.small ||
+            needs.choose-runner.outputs.runs-on
+          ) }}
 ```
 
 In `soundness-audit.yml`, replace the same keys in `shards`. Leave `plan` on
-GitHub. To use 64 cores, change the output reference from `audit` to `runs-on`.
+GitHub. For multi-shard work-stealing `cargo xtask audit-shards` batches, update
+the `audit` output in `choose-runner` to `cloudlease-30c` (or `cloudlease-60c`
+for a full-machine batch).
 
 ```yaml
     needs: [plan, choose-runner]
@@ -321,7 +350,7 @@ event. Do not add a second publishing trigger.
                    (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v'))))) }}
         run: |
           if [ "$OPT_IN" = true ]; then
-            echo 'runs-on=["self-hosted","linux","cloudlease-64c"]' >> "$GITHUB_OUTPUT"
+            echo 'runs-on=["self-hosted","linux","cloudlease-16c"]' >> "$GITHUB_OUTPUT"
           else
             echo 'runs-on=["ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
           fi

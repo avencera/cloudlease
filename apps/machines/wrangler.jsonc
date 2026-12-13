@@ -205,9 +205,7 @@
         "github-actions": {
           "classes": [
             "gcp-4c", "gcp-8c", "gcp-16c", "gcp-30c", "gcp-60c", "gcp-90c",
-            "gcp-32c-n4d", "gcp-64c-n4d", "gcp-16c-nvme", "gcp-30c-nvme", "gcp-60c-nvme", "gcp-90c-nvme",
-            "aws-4c-x86", "aws-8c-x86", "aws-16c-x86", "aws-32c-x86", "aws-48c-x86", "aws-64c-x86",
-            "aws-96c-x86", "aws-16c-nvme-x86", "aws-32c-nvme-x86", "aws-64c-nvme-x86"
+            "gcp-32c-n4d", "gcp-64c-n4d", "gcp-16c-nvme", "gcp-30c-nvme", "gcp-60c-nvme", "gcp-90c-nvme"
           ]
         },
         "homebased": {

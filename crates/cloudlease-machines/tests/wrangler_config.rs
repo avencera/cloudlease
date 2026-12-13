@@ -562,7 +562,7 @@ fn committed_gcp_build_nvme_and_gpu_classes_match_hardware_requirements() {
 fn github_runners_are_optional_and_spot_only() {
     use cloudlease_machines::github::{
         config::{GithubActionsConfig, is_spot},
-        types::GithubLogin,
+        types::{GithubLogin, RunnerLabel},
     };
     use serde_json::json;
     let wrangler: Value =
@@ -590,7 +590,12 @@ fn github_runners_are_optional_and_spot_only() {
     let app = AppName::parse("github-actions").unwrap();
     for name in raw["apps"]["github-actions"]["classes"].as_array().unwrap() {
         let name = ClassName::parse(name.as_str().unwrap()).unwrap();
-        assert!(is_spot(machines.class_for(&app, &name).unwrap()), "{name}");
+        let class = machines.class_for(&app, &name).unwrap();
+        assert!(is_spot(class), "{name} must be Spot");
+        assert!(
+            matches!(class.provider, ProviderClass::Gcp(_)),
+            "{name} must be GCP-only"
+        );
     }
     let example: Value = serde_json::from_str(&strip_comments(&repo_file(
         "apps/machines/wrangler.github-actions.example.jsonc",
@@ -606,9 +611,25 @@ fn github_runners_are_optional_and_spot_only() {
     );
     assert_eq!(github.required_pr_label.as_deref(), Some("cloudlease-ci"));
     assert!(!github.allow_non_spot);
-    assert_eq!(github.labels.len(), 2);
+    assert_eq!(github.labels.len(), 4);
     assert_eq!(github.max_queue_wait_secs.get(), 3600);
-    for label in ["cloudlease-32c", "cloudlease-64c"] {
+    for (label, primary, fallbacks) in [
+        ("cloudlease-8c", "gcp-8c", &[][..]),
+        ("cloudlease-16c", "gcp-16c", &[][..]),
+        ("cloudlease-30c", "gcp-30c", &["gcp-32c-n4d"][..]),
+        ("cloudlease-60c", "gcp-60c", &["gcp-64c-n4d"][..]),
+    ] {
+        let route = github
+            .labels
+            .get(&RunnerLabel::parse(label).unwrap())
+            .unwrap();
+        assert_eq!(route.class.as_str(), primary);
+        let actual_fallbacks: Vec<&str> = route
+            .fallback_classes
+            .iter()
+            .map(ClassName::as_str)
+            .collect();
+        assert_eq!(actual_fallbacks, fallbacks);
         assert_eq!(
             example["GITHUB_ACTIONS_CONFIG"]["labels"][label]["prepare"]["toolchain"],
             "build-tools"
@@ -619,6 +640,11 @@ fn github_runners_are_optional_and_spot_only() {
         .values()
         .flat_map(|route| route.candidate_classes())
     {
-        assert!(is_spot(machines.class_for(&app, name).unwrap()));
+        let class = machines.class_for(&app, name).unwrap();
+        assert!(is_spot(class), "{name} must be Spot");
+        assert!(
+            matches!(class.provider, ProviderClass::Gcp(_)),
+            "{name} must be GCP-only"
+        );
     }
 }
