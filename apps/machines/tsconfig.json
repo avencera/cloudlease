@@ -5,6 +5,7 @@
     "../../tests/worker/test/fake-digitalocean.ts",
     "../../vitest.machines.config.ts",
     "../../vitest.machines-bare.config.ts",
+    "../../vitest.machines-disabled.config.ts",
     "../../vitest.machines.shared.ts"
   ]
 }

@@ -70,6 +70,7 @@ export function machinesConfig(include: string[], extraBindings: Record<string, 
         },
         miniflare: {
           bindings: {
+            DIGITALOCEAN_DISABLED: "false",
             DIGITALOCEAN_TOKEN: "test-provider-token",
             DIGITALOCEAN_API_URL: "https://api.digitalocean.test/v2",
             CLOUDLEASE_TAG_PREFIX: "clm",

@@ -693,13 +693,16 @@ alarm for every priority 5 message.
 
 ## Configuration
 
+Upgrade the cloudlease CLI before deploying a Worker with DigitalOcean disabled. Older CLIs expect a boolean for `digitalocean` and cannot read the health report when it is `null`.
+
 | Name | Kind | What |
 | --- | --- | --- |
-| `GITHUB_ACTIONS_CONFIG` | optional JSON var | Repository, actor, event and label rules, runner hashes and job limits, separate from `MACHINES_CONFIG` |
+| `GITHUB_ACTIONS_CONFIG` | optional JSON var or secret | Repository, actor, event and label rules, runner hashes and job limits, separate from `MACHINES_CONFIG` |
 | `GITHUB_WEBHOOK_SECRET` | secret | Required for signed GitHub webhooks when enabled |
 | `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY` | secrets | App ID and RSA PEM key for installation tokens |
 | `GITHUB_ACTIONS_TOKEN` | secret | Alternative fine-grained PAT. Omit both App secrets when using this token |
-| `DIGITALOCEAN_TOKEN` | secret | droplet create, read and delete |
+| `DIGITALOCEAN_DISABLED` | var | Set to `"true"` only after all droplets are gone. The deployed Worker has no DigitalOcean classes and skips the adapter and sweep even if a token remains. Health reports `digitalocean: null`, or fails if a class still needs it. |
+| `DIGITALOCEAN_TOKEN` | secret | Required unless disabled. Removing classes alone keeps the sweep active for old droplets. |
 | `PNAP_CLIENT_ID`, `PNAP_CLIENT_SECRET` | secrets, optional | phoenixNAP OAuth client credentials (BMC servers and Tag Manager); set both or neither |
 | `LATITUDE_API_KEY`, `LATITUDE_PROJECT` | secrets, optional | a Latitude.sh API key and the project ID (`proj_…`) the Worker creates and sweeps in; set both or neither |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | secrets, optional | the access key of the Worker's own IAM user (`infra/aws-machines`); set both or neither |

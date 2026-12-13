@@ -27,7 +27,7 @@
     "crons": ["*/5 * * * *"]
   },
   "observability": { "enabled": true },
-  // secrets, set with `wrangler secret put`: DIGITALOCEAN_TOKEN, CLIENT_TOKENS, NTFY_URL,
+  // secrets, set with `wrangler secret put`: CLIENT_TOKENS, NTFY_URL,
   // optionally NTFY_TOKEN, PNAP_CLIENT_ID with PNAP_CLIENT_SECRET for phoenixNAP classes,
   // LATITUDE_API_KEY with LATITUDE_PROJECT (the project's proj_ ID) for Latitude.sh classes,
   // AWS_ACCESS_KEY_ID with AWS_SECRET_ACCESS_KEY (the cloudlease-machines IAM user from
@@ -39,6 +39,7 @@
   // To enable GitHub runners, add the GITHUB_ACTIONS_CONFIG var from the example and set
   // GITHUB_WEBHOOK_SECRET plus GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY or GITHUB_ACTIONS_TOKEN
   "vars": {
+    "DIGITALOCEAN_DISABLED": "true",
     // every resource this Worker creates or sweeps carries tags with this prefix; no other
     // cloudlease app may use it
     "CLOUDLEASE_TAG_PREFIX": "clm",
@@ -62,7 +63,7 @@
       "run_spend_cap_usd": "120.00",
       // a machine renews every 30 seconds; a run keeps the windows it was created with
       "heartbeat_ttl_secs": 180,
-      // the boot grace of DigitalOcean classes; a phoenixNAP class waits 20 minutes, a
+      // the default boot grace; a phoenixNAP class waits 20 minutes, a
       // Latitude.sh class 15, and any class may set its own boot_grace_secs
       "boot_grace_secs": 480,
       // every AWS class of a region launches with its entry here: `terraform output -json
@@ -115,36 +116,7 @@
         "MACHINES_CLASSES_GCP_BUILD",
         "MACHINES_CLASSES_GCP_NVME"
       ],
-      // prices are list prices per hour; check DigitalOcean's with `doctl compute size list`
-      // and phoenixNAP's with its product availability API before deploying. DigitalOcean's
-      // are from 2026-12-02. A homebased machine needs 10 GiB free disk by default to take CI
-      // jobs, so the 10 GB s-1vcpu-512mb-10gb size would never run one. Every DO, phoenixNAP
-      // and AWS class except the do-s1-1g smoke class may live 12 hours, for overnight pools;
-      // the run's own caps bound what it spends
       "classes": {
-        "do-s1-1g": {
-          "region": "nyc3",
-          "size": "s-1vcpu-1gb",
-          "image": "ubuntu-24-04-x64",
-          "price_per_hour_usd": "0.00893",
-          "max_hours": 1
-        },
-        // dedicated-CPU droplets, on demand: no Spot interruption, for a pool that must not
-        // lose a long job. c-16 is 16 vCPUs, 32 GB and 200 GB of local SSD; c-32 doubles each
-        "do-c16": {
-          "region": "nyc3",
-          "size": "c-16",
-          "image": "ubuntu-24-04-x64",
-          "price_per_hour_usd": "0.50",
-          "max_hours": 12
-        },
-        "do-c32": {
-          "region": "nyc3",
-          "size": "c-32",
-          "image": "ubuntu-24-04-x64",
-          "price_per_hour_usd": "1.00",
-          "max_hours": 12
-        },
         // an E-2388G with 128 GB, billed every started hour; the locations are tried in
         // order when one is out of stock. Stock changes daily: on 2026-11-24 s3.c3.medium
         // ($0.47) had none anywhere, and s2.c2.large moved from SEA to NLD within hours
@@ -210,9 +182,6 @@
         },
         "homebased": {
           "classes": [
-            "do-s1-1g",
-            "do-c16",
-            "do-c32",
             "pnap-s2-large",
             "pnap-s2-small",
             "pnap-s3-medium",

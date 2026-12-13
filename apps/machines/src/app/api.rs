@@ -281,6 +281,14 @@ fn health(env: &Env) -> Result<Response, ApiError> {
             Ok(false) => Some(check(name, Err(missing.to_owned()))),
             Err(error) => Some(check(name, Err(error))),
         };
+    let digitalocean = optional(
+        "digitalocean",
+        digitalocean(env)
+            .map(|built| built.is_some())
+            .map_err(|e| e.to_string()),
+        needs(ProviderName::DigitalOcean),
+        "a class uses DigitalOcean, but it is disabled",
+    );
     let phoenixnap = optional(
         "phoenixnap",
         phoenixnap(env)
@@ -344,10 +352,6 @@ fn health(env: &Env) -> Result<Response, ApiError> {
     let tokens = check(
         "client_tokens",
         client_tokens(env).map(drop).map_err(|e| e.message),
-    );
-    let digitalocean = check(
-        "digitalocean",
-        digitalocean(env).map(drop).map_err(|e| e.to_string()),
     );
     let ntfy = secret(env, NTFY_URL).is_some();
     // null when unset, as the spend report is optional; false when set but not a hash

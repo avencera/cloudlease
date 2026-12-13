@@ -80,9 +80,23 @@ pub fn client_tokens(env: &Env) -> Result<ClientTokens, ApiError> {
     ClientTokens::parse(&json).map_err(internal)
 }
 
-/// Builds the DigitalOcean adapter
-pub fn digitalocean(env: &Env) -> CloudleaseResult<WorkersDigitalOcean> {
-    digitalocean::from_env(env, DIGITALOCEAN)
+/// Keeps sweeping previously leased droplets unless the operator explicitly retires them
+pub fn digitalocean(env: &Env) -> CloudleaseResult<Option<WorkersDigitalOcean>> {
+    const SWITCH: &str = "DIGITALOCEAN_DISABLED";
+    if let Ok(value) = env.var(SWITCH) {
+        match value.to_string().parse::<bool>() {
+            Ok(true) => return Ok(None),
+            Ok(false) => {}
+            Err(_) => worker::console_error!(
+                "DIGITALOCEAN_DISABLED must be true or false; keeping the droplet sweep active"
+            ),
+        }
+    } else if Reflect::has(env, &SWITCH.into()).unwrap_or(false) {
+        worker::console_error!(
+            "DIGITALOCEAN_DISABLED must be a string; keeping the droplet sweep active"
+        );
+    }
+    digitalocean::from_env(env, DIGITALOCEAN).map(Some)
 }
 
 /// Builds the phoenixNAP adapter, or `None` when the Worker has no phoenixNAP credentials
@@ -166,11 +180,13 @@ pub fn verify_gcp_pin(
 /// Broken settings, such as a missing DigitalOcean token or one AWS secret set without the
 /// other, leave that provider unusable rather than failing, so they never stop the other
 /// providers' deletes, lease alarms or sweep; the sweep reports it as unlisted, and health
-/// reports it too. DigitalOcean was always configured, so its missing token counts as broken
-/// rather than unset: it may still have droplets.
+/// reports it too
 pub fn provider(env: &Env) -> MachineProviders {
     Providers::new(
-        optional("DigitalOcean", digitalocean(env).map(Some)),
+        match digitalocean(env) {
+            Ok(None) => Optional::Disabled,
+            settings => optional("DigitalOcean", settings),
+        },
         optional("phoenixNAP", phoenixnap(env)),
         optional("Latitude.sh", latitude(env)),
         optional("AWS", aws(env)),
@@ -210,7 +226,7 @@ pub fn error_response(error: &ApiError) -> worker::Result<Response> {
 /// stored or created
 pub fn require_provider(env: &Env, name: &ClassName, class: &MachineClass) -> Result<(), ApiError> {
     let configured = match &class.provider {
-        ProviderClass::DigitalOcean(_) => digitalocean(env).map(|_| true),
+        ProviderClass::DigitalOcean(_) => digitalocean(env).map(|built| built.is_some()),
         ProviderClass::PhoenixNap(_) => phoenixnap(env).map(|built| built.is_some()),
         ProviderClass::Latitude(_) => latitude(env).map(|built| built.is_some()),
         // a region the Worker does not list would escape the sweep
@@ -247,7 +263,12 @@ pub fn require_provider(env: &Env, name: &ClassName, class: &MachineClass) -> Re
     }
 
     let settings = match &class.provider {
-        ProviderClass::DigitalOcean(_) => "DIGITALOCEAN_TOKEN".to_owned(),
+        ProviderClass::DigitalOcean(_) => {
+            return Err(ApiError::new(
+                ErrorCode::UnknownClass,
+                format!("class {name} uses DigitalOcean, which is disabled on this Worker"),
+            ));
+        }
         ProviderClass::PhoenixNap(_) => "PNAP_CLIENT_ID and PNAP_CLIENT_SECRET".to_owned(),
         ProviderClass::Latitude(_) => "LATITUDE_API_KEY and LATITUDE_PROJECT".to_owned(),
         ProviderClass::Aws(instance) => format!(
@@ -350,7 +371,7 @@ pub(super) fn github_actions(
         }
         for provider in config.required_providers(machines) {
             let configured = match provider {
-                ProviderName::DigitalOcean => digitalocean(env).map(|_| true),
+                ProviderName::DigitalOcean => digitalocean(env).map(|adapter| adapter.is_some()),
                 ProviderName::PhoenixNap => phoenixnap(env).map(|adapter| adapter.is_some()),
                 ProviderName::Latitude => latitude(env).map(|adapter| adapter.is_some()),
                 ProviderName::Gcp => pinned_gcp(env).map(|adapter| adapter.is_some()),

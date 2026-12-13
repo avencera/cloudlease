@@ -351,6 +351,8 @@ impl CreateSpec for MachineSpec {
 pub enum Optional<P> {
     /// Its settings are complete
     Configured(P),
+    /// The operator retired this provider after draining its machines
+    Disabled,
     /// None of its settings are set, so this deployment never used it
     Unset,
     /// Some of its settings are set but they do not build an adapter, such as one secret
@@ -372,6 +374,11 @@ impl<P> Optional<P> {
     fn get(&self, name: &str, settings: &str) -> ProviderResult<&P> {
         match self {
             Self::Configured(adapter) => Ok(adapter),
+            Self::Disabled => Err(ProviderError::new(
+                ProviderErrorCode::Validation,
+                false,
+                format!("{name} is disabled on this Worker"),
+            )),
             Self::Unset => Err(ProviderError::new(
                 ProviderErrorCode::Validation,
                 false,
@@ -397,8 +404,8 @@ fn broken(name: &str, error: &str) -> ProviderError {
 ///
 /// Each provider is built on its own, so one provider's broken settings never stop another's
 /// creates, deletes or sweep: without a provider, its own creates, deletes, reads and tag
-/// searches fail with a validation error. The inventory leaves an unset provider out, and
-/// lists a broken one as unlisted, since it may still have machines.
+/// searches fail with a validation error. The inventory omits unset and disabled providers and
+/// lists a broken one as unlisted, since it may still have machines
 pub struct Providers<D, P, L, A, G> {
     digitalocean: Optional<D>,
     phoenixnap: Optional<P>,
@@ -694,7 +701,7 @@ async fn add_optional<C>(
 {
     let listed = match adapter {
         Optional::Configured(adapter) => adapter.inventory().await,
-        Optional::Unset => return,
+        Optional::Unset | Optional::Disabled => return,
         Optional::Broken(error) => Err(broken(provider.as_str(), error)),
     };
 

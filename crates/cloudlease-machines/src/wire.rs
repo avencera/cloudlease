@@ -413,8 +413,8 @@ pub struct HealthReport {
     pub config: bool,
     /// `CLIENT_TOKENS`
     pub client_tokens: bool,
-    /// The DigitalOcean token
-    pub digitalocean: bool,
+    /// The DigitalOcean token, `None` when disabled and unused
+    pub digitalocean: Option<bool>,
     /// The phoenixNAP credentials
     pub phoenixnap: Option<bool>,
     /// The Latitude.sh key and project
@@ -440,8 +440,8 @@ pub struct HealthChecks {
     pub config: bool,
     /// `CLIENT_TOKENS`
     pub client_tokens: bool,
-    /// The DigitalOcean token
-    pub digitalocean: bool,
+    /// The DigitalOcean token, `None` when disabled and unused
+    pub digitalocean: Option<bool>,
     /// The phoenixNAP credentials, `None` when unset and unused
     pub phoenixnap: Option<bool>,
     /// The Latitude.sh key and project, `None` when unset and unused
@@ -466,7 +466,7 @@ impl HealthReport {
     pub fn new(checks: HealthChecks, version: String) -> Self {
         let ok = checks.config
             && checks.client_tokens
-            && checks.digitalocean
+            && checks.digitalocean != Some(false)
             && checks.phoenixnap != Some(false)
             && checks.latitude != Some(false)
             && checks.aws != Some(false)
@@ -543,7 +543,7 @@ mod tests {
         let checks = HealthChecks {
             config: true,
             client_tokens: true,
-            digitalocean: true,
+            digitalocean: Some(true),
             phoenixnap: None,
             latitude: Some(true),
             aws: None,
