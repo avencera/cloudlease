@@ -424,6 +424,9 @@ pub struct HealthReport {
     /// The GCP service account key and pinned project
     #[serde(default)]
     pub gcp: Option<bool>,
+    /// GitHub Actions configuration and credentials when enabled
+    #[serde(default)]
+    pub github_actions: Option<bool>,
     /// Whether `NTFY_URL` is set; alerts still reach the log without it
     pub ntfy: bool,
     /// `OPERATOR_TOKEN_SHA256`
@@ -431,7 +434,7 @@ pub struct HealthReport {
 }
 
 /// The checks of a [`HealthReport`], from which it derives `ok`
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 pub struct HealthChecks {
     /// `MACHINES_CONFIG` and its class vars
     pub config: bool,
@@ -447,6 +450,9 @@ pub struct HealthChecks {
     pub aws: Option<bool>,
     /// The GCP service account key and pinned project, `None` when unset and unused
     pub gcp: Option<bool>,
+    /// GitHub Actions configuration and credentials when enabled
+    #[serde(default)]
+    pub github_actions: Option<bool>,
     /// Whether `NTFY_URL` is set
     pub ntfy: bool,
     /// `OPERATOR_TOKEN_SHA256`, `None` when unset
@@ -465,6 +471,7 @@ impl HealthReport {
             && checks.latitude != Some(false)
             && checks.aws != Some(false)
             && checks.gcp != Some(false)
+            && checks.github_actions != Some(false)
             && checks.operator != Some(false);
 
         Self {
@@ -477,6 +484,7 @@ impl HealthReport {
             latitude: checks.latitude,
             aws: checks.aws,
             gcp: checks.gcp,
+            github_actions: checks.github_actions,
             ntfy: checks.ntfy,
             operator: checks.operator,
         }
@@ -540,9 +548,15 @@ mod tests {
             latitude: Some(true),
             aws: None,
             gcp: None,
+            github_actions: None,
             ntfy: false,
             operator: None,
         };
+        let broken = HealthChecks {
+            github_actions: Some(false),
+            ..checks
+        };
+        assert!(!HealthReport::new(broken, "0.1.0".into()).ok);
         let report = HealthReport::new(checks, "0.1.0+0123456789ab".into());
         // ntfy is reported but not required, and an unused provider is null
         assert_eq!(
@@ -557,6 +571,7 @@ mod tests {
                 "latitude": true,
                 "aws": null,
                 "gcp": null,
+                "github_actions": null,
                 "ntfy": false,
                 "operator": null,
             })

@@ -749,10 +749,14 @@ dependencies = [
  "chrono",
  "cloudlease-core",
  "cloudlease-provider",
+ "hmac 0.12.1",
+ "rsa",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "thiserror",
+ "url",
  "uuid",
 ]
 

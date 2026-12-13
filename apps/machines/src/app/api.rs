@@ -347,6 +347,7 @@ fn health(env: &Env) -> Result<Response, ApiError> {
     };
     let report = HealthReport::new(
         HealthChecks {
+            github_actions: None,
             config,
             client_tokens: tokens,
             digitalocean,

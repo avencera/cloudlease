@@ -25,6 +25,7 @@ pub mod alert;
 pub mod boot;
 pub mod catalog;
 pub mod config;
+pub mod github;
 pub mod ids;
 pub mod inspect;
 pub mod money;
