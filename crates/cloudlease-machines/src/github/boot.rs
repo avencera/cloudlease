@@ -86,6 +86,8 @@ pub fn build_machine_request(
                     &config.allowed_repos,
                     &config.allowed_actors,
                     &config.required_pr_label,
+                    &config.allowed_events,
+                    config.allowed_push_refs.as_deref().unwrap_or_default(),
                 ))
                 .expect("string lists serialize"),
             ),

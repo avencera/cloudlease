@@ -11,7 +11,9 @@ post() {
     curl -fsS -m 15 -X POST -H "Authorization: Bearer $token" \
         -H 'Content-Type: application/json' -d "$2" "$url/$1" >/dev/null
 }
+watchdog=
 release_lease() {
+    if [ -n "$watchdog" ]; then kill "$watchdog" 2>/dev/null || :; fi
     if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || :; fi
     for i in 1 2 3 4 5; do
         post release '{"reason":"done"}' && return
@@ -72,14 +74,15 @@ guard=cloudlease-job-guard.sh
     echo '#!/bin/sh'
     printf "exec /usr/bin/python3 -I - '%s' <<'PY'\n" "$4"
     cat <<'HOOK'
-import base64,json,os,sys
-repos,actors,label=json.loads(base64.b64decode(sys.argv[1]))
+import base64,fnmatch,json,os,sys
+repos,actors,label,events,refs=json.loads(base64.b64decode(sys.argv[1]))
 e=os.environ
 repo=e['GITHUB_REPOSITORY'].lower()
 event=e['GITHUB_EVENT_NAME']
 def require(ok):
     if not ok: sys.exit('Cloudlease rejected job by runner policy')
-require(repo in repos and event and event!='pull_request_target')
+require(repo in repos and event in events and event!='pull_request_target')
+if event=='push': require(any(fnmatch.fnmatchcase(e.get('GITHUB_REF',''),r) for r in refs))
 for key in ('GITHUB_ACTOR','GITHUB_TRIGGERING_ACTOR'):
     require(e[key].lower() in actors)
 if event=='pull_request':
@@ -87,11 +90,21 @@ if event=='pull_request':
     require(pr['head']['repo']['full_name'].lower()==repo)
     require(pr['user']['login'].lower() in actors)
     require(not label or any(x['name'].lower()==label.lower() for x in pr['labels']))
+open('/tmp/cloudlease-job-started','w').close()
 PY
 HOOK
 } >"$guard"
 chmod 0755 "$guard"
 echo "ACTIONS_RUNNER_HOOK_JOB_STARTED=$PWD/$guard" >>.env
+rm -f /tmp/cloudlease-job-started
 runuser -u runner -- ./run.sh --jitconfig "$JIT_CONFIG" &
 runner_pid=$!
+(
+    sleep "${CLOUDLEASE_IDLE_TIMEOUT_SECS:-600}" &
+    timer=$!
+    trap 'kill "$timer" 2>/dev/null || :; exit' TERM
+    wait "$timer"
+    [ -f /tmp/cloudlease-job-started ] || kill -TERM "$runner_pid" 2>/dev/null || :
+) &
+watchdog=$!
 wait "$runner_pid"

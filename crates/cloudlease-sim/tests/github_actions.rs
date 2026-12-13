@@ -6,8 +6,8 @@ use cloudlease_machines::{
         boot::{build_machine_request, build_run_request},
         config::GithubActionsConfig,
         jobs::{
-            Admission, Assignment, CLAIM_TTL, Cleanup, Deletion, GithubJobs, JobCompletionReason,
-            JobPhase, TrackedJob,
+            Admission, Assignment, CLAIM_TTL, Cleanup, CleanupItem, Deletion, GithubJobs,
+            JobRecord, Pickup, RunnerKey, RunnerState,
         },
         policy::{QueuedWebhookDecision, evaluate_queued_webhook},
         types::{RepoSlug, WorkflowJobId, runner_name},
@@ -64,30 +64,22 @@ impl<'a> Driver<'a> {
     }
 
     fn check(&self) {
-        let active = self
-            .jobs
-            .iter()
-            .filter(|(_, phase)| {
-                matches!(
-                    phase,
-                    JobPhase::Active { .. }
-                        | JobPhase::Provisioning { .. }
-                        | JobPhase::Completed {
-                            runner: Some(_),
-                            ..
-                        }
-                )
-            })
-            .count();
+        let active = self.jobs.runners().count();
         assert_eq!(active, self.jobs.active_count());
-        assert!(active <= usize::from(self.config.max_concurrent_jobs.get()));
-        let deferred = self
+        let releasing = self
+            .jobs
+            .cleanup()
+            .iter()
+            .filter(|item| matches!(item.action, Cleanup::Release(_)))
+            .count();
+        assert!(active + releasing <= usize::from(self.config.max_concurrent_jobs.get()));
+        let waiting = self
             .jobs
             .iter()
-            .filter(|(_, phase)| matches!(phase, JobPhase::Deferred { .. }))
+            .filter(|(_, phase)| matches!(phase, JobRecord::Waiting { .. }))
             .count();
         assert!(
-            deferred + active
+            waiting
                 <= usize::from(self.config.max_pending_jobs.get())
                     + usize::from(self.config.max_concurrent_jobs.get())
         );
@@ -120,10 +112,22 @@ impl<'a> Driver<'a> {
     fn claim(&mut self, job: WorkflowJobId) -> RunId {
         assert_eq!(self.queue(job), Admission::Enqueued);
         assert_eq!(self.next(), Some(job));
-        let Some(JobPhase::Provisioning { run_id, .. }) = self.jobs.get(job) else {
-            panic!()
-        };
-        run_id.clone()
+        self.jobs
+            .runners()
+            .find(|((seed, _), _)| *seed == job)
+            .unwrap()
+            .1
+            .run_id
+            .clone()
+    }
+    fn key(&self, job: WorkflowJobId) -> RunnerKey {
+        self.jobs
+            .runners()
+            .find(|((seed, _), r)| {
+                *seed == job && matches!(r.state, RunnerState::Provisioning { .. })
+            })
+            .unwrap()
+            .0
     }
 
     fn call(
@@ -143,18 +147,27 @@ impl<'a> Driver<'a> {
     }
 
     fn create(&self, job: WorkflowJobId, stock: Stock) -> Result<LeaseView, ApiError> {
-        let Some(JobPhase::Provisioning {
-            pending, run_id, ..
-        }) = self.jobs.get(job)
-        else {
+        let key = self.key(job);
+        let runner = self.jobs.runners().find(|(k, _)| *k == key).unwrap().1;
+        let RunnerState::Provisioning { class_index, .. } = runner.state else {
             panic!()
         };
+        let run_id = &runner.run_id;
+        let Some(JobRecord::Waiting { pending, .. }) = self.jobs.get(job) else {
+            panic!()
+        };
+        let mut pending = pending.clone();
+        pending.class = self.config.labels[&runner.label]
+            .candidate_classes()
+            .nth(class_index)
+            .unwrap()
+            .clone();
         let matched = pending.matched(job, self.config).unwrap();
         let run = build_run_request(
             self.config,
             &matched,
             &pending.class,
-            pending.attempts,
+            key.1,
             self.fleet.now(),
         );
         assert_eq!(RunId::derive(&self.config.app, run.request_id), *run_id);
@@ -202,9 +215,9 @@ impl<'a> Driver<'a> {
         let assignment = self
             .jobs
             .runners()
-            .find(|(owner, _)| *owner == job)
-            .map_or(Assignment::Unassigned, |(_, r)| {
-                Assignment::Managed(job, r.pending.attempts, Some(r.jit_runner_id))
+            .find(|((seed, _), _)| *seed == job)
+            .map_or(Assignment::Unassigned, |((_, attempt), _)| {
+                Assignment::Managed(job, attempt, None)
             });
         self.jobs
             .mark_completed(job, &repo(), &assignment, self.fleet.now());
@@ -214,13 +227,14 @@ impl<'a> Driver<'a> {
 
     fn cleanup(&mut self) {
         for work in self.jobs.cleanup().to_vec() {
-            match work {
+            match work.action {
                 Cleanup::Release(run) => {
                     self.release(&run);
                     self.jobs.confirm_release(&run);
                 }
-                Cleanup::Unregister(reg) | Cleanup::CheckIdle(_, _, reg) => {
-                    self.jobs.confirm_delete(&reg, Deletion::Deleted)
+                Cleanup::Unregister(reg) | Cleanup::CheckIdle(reg) => {
+                    self.jobs
+                        .confirm_delete(&reg, Deletion::Deleted, self.fleet.now())
                 }
             }
         }
@@ -245,21 +259,24 @@ impl Stock {
 
 impl Driver<'_> {
     fn provision(&mut self, job: WorkflowJobId, stock: Stock) {
+        let key = self.key(job);
         let before = self.fleet.counts().2;
         let lease = self.create(job, stock).unwrap();
         match stock {
             Stock::Available => {
                 assert!(lease.release.is_none());
                 assert_eq!(self.fleet.counts().2, before + 1);
-                assert!(self.jobs.mark_provisioned(job, lease.lease_id));
+                assert!(
+                    self.jobs
+                        .mark_provisioned(key, lease.lease_id, self.fleet.now())
+                );
             }
             Stock::Empty => {
                 assert!(lease.release.unwrap().out_of_stock);
                 self.release(&lease.run_id);
                 assert_eq!(self.fleet.counts().2, before);
-                if self.jobs.next_candidate(job).is_none() {
-                    self.jobs
-                        .mark_provision_deferred(job, RETRY, self.fleet.now());
+                if self.jobs.next_candidate(key).is_none() {
+                    self.jobs.defer(key, RETRY, self.fleet.now());
                     self.cleanup();
                 }
             }
@@ -268,16 +285,13 @@ impl Driver<'_> {
     }
 
     fn next(&mut self) -> Option<WorkflowJobId> {
-        let claim = self.jobs.next_deferred_to_claim(self.fleet.now());
-        if let Some(TrackedJob {
-            job_id,
-            phase: JobPhase::Provisioning {
-                pending, run_id, ..
-            },
-        }) = &claim
-        {
-            let matched = pending.matched(*job_id, self.config).unwrap();
-            assert!(self.jobs.register(&matched, run_id, job_id.0));
+        let claim = self.jobs.claim(self.fleet.now());
+        if let Some(row) = &claim {
+            let matched = row.pending.matched(row.job_id, self.config).unwrap();
+            assert!(
+                self.jobs
+                    .register(&matched, row.pending.attempts, row.job_id.0)
+            );
         }
         self.check();
         claim.map(|row| row.job_id)
@@ -286,19 +300,16 @@ impl Driver<'_> {
     fn reconcile(&mut self) {
         let active: Vec<_> = self
             .jobs
-            .iter()
-            .filter_map(|(job, phase)| match phase {
-                JobPhase::Active { runner } => Some((job, runner.run_id.clone())),
-                _ => None,
-            })
+            .runners()
+            .filter(|(_, r)| !matches!(r.state, RunnerState::Provisioning { .. }))
+            .map(|(key, r)| (key, r.run_id.clone()))
             .collect();
         for (job, run) in active {
             let Body::Run(view) = self.call(&run, RunAction::Read, None).unwrap() else {
                 panic!()
             };
             if view.machines[0].release.is_some() {
-                self.jobs
-                    .reconcile_ended(job, &run, false, self.fleet.now());
+                self.jobs.reconcile_ended(job, self.fleet.now());
             }
             self.check();
         }
@@ -311,18 +322,19 @@ impl Driver<'_> {
     }
 
     fn drain(&mut self) {
-        for _ in 0..12 {
+        for _ in 0..28 {
             self.fleet.advance(Duration::from_secs(300));
             self.fleet.sweep();
             self.expire();
             self.reconcile();
             while let Some(job) = self.next() {
                 self.provision(job, Stock::Available);
+                self.complete(job);
             }
             if self
                 .jobs
                 .iter()
-                .all(|(_, phase)| matches!(phase, JobPhase::Completed { .. }))
+                .all(|(_, phase)| matches!(phase, JobRecord::Completed { .. }))
                 && self.fleet.counts().2 == 0
             {
                 break;
@@ -332,7 +344,7 @@ impl Driver<'_> {
         assert!(
             self.jobs
                 .iter()
-                .all(|(_, phase)| matches!(phase, JobPhase::Completed { .. }))
+                .all(|(_, phase)| matches!(phase, JobRecord::Completed { .. }))
         );
         self.fleet.assert_drained();
     }
@@ -414,8 +426,16 @@ fn late_create_releases_the_cancelled_run() {
     assert_eq!(d.fleet.counts(), (1, 1, 1));
     d.jobs
         .mark_completed(id(1), &repo(), &Assignment::Unassigned, d.fleet.now());
-    assert!(!d.jobs.mark_provisioned(id(1), lease.lease_id));
-    assert!(d.jobs.cleanup().contains(&Cleanup::Release(lease.run_id)));
+    assert!(
+        !d.jobs
+            .mark_provisioned((id(1), 1), lease.lease_id, d.fleet.now())
+    );
+    assert!(
+        d.jobs
+            .cleanup()
+            .iter()
+            .any(|i| i.action == Cleanup::Release(lease.run_id.clone()))
+    );
     d.cleanup();
     d.drain();
 }
@@ -430,19 +450,19 @@ fn stockout_returns_the_permit_before_fallback_or_retry() {
         let first = d.claim(job);
         d.provision(job, Stock::Empty);
         assert_eq!(d.fleet.counts(), (1, 0, 0));
-        assert!(
-            matches!(d.jobs.get(job), Some(JobPhase::Provisioning { pending, .. }) if pending.class.as_str() == "gcp-60c")
-        );
+        assert!(matches!(
+            d.jobs.runners().next().unwrap().1.state,
+            RunnerState::Provisioning { class_index: 1, .. }
+        ));
         if all_empty {
             d.provision(job, Stock::Empty);
             assert_eq!(d.fleet.counts(), (2, 0, 0));
             assert_eq!(d.next(), None);
             d.fleet.advance(RETRY);
             assert_eq!(d.next(), Some(job));
-            assert!(
-                matches!(d.jobs.get(job), Some(JobPhase::Provisioning { run_id, pending, .. })
-                    if *run_id != first && pending.class.as_str() == "gcp-64c-n4d" && pending.attempts == 2)
-            );
+            assert!(d.jobs.runners().any(|(key, r)| key == (job, 2)
+                && r.run_id != first
+                && matches!(r.state, RunnerState::Provisioning { class_index: 0, .. })));
         }
         d.provision(job, Stock::Available);
         assert_eq!(d.fleet.counts(), (if all_empty { 3 } else { 2 }, 1, 1));
@@ -461,15 +481,16 @@ fn lost_runner_frees_the_slot_without_a_release_webhook() {
     assert_eq!(d.queue(id(2)), Admission::Enqueued);
     d.reconcile();
     assert_eq!(d.next(), None);
-    let Some(JobPhase::Active { runner }) = d.jobs.get(id(1)) else {
-        panic!()
-    };
-    let Body::Run(view) = d.call(&runner.run_id, RunAction::Read, None).unwrap() else {
+    let Body::Run(view) = d.call(&run_id, RunAction::Read, None).unwrap() else {
         panic!()
     };
     d.fleet.heartbeat(&view.machines[0].lease_id);
-    d.jobs
-        .in_progress(&repo(), &Assignment::Managed(id(1), 1, None));
+    d.jobs.in_progress(
+        id(1),
+        &repo(),
+        &Assignment::Managed(id(1), 1, None),
+        d.fleet.now(),
+    );
     assert!(d.fleet.preempt(&run_id));
     assert_eq!(d.fleet.counts(), (1, 0, 1));
     d.fleet.advance(Duration::from_secs(900));
@@ -478,11 +499,9 @@ fn lost_runner_frees_the_slot_without_a_release_webhook() {
     d.reconcile();
     assert!(matches!(
         d.jobs.get(id(1)),
-        Some(JobPhase::Completed {
-            reason: JobCompletionReason::LeaseEnded,
-            ..
-        })
+        Some(JobRecord::Running { runner: None, .. })
     ));
+    d.complete(id(1));
     assert_eq!(d.next(), Some(id(2)));
     d.provision(id(2), Stock::Available);
     d.complete(id(2));
@@ -502,7 +521,7 @@ fn abandoned_claim_expires_and_releases_its_orphan() {
     d.fleet.advance(CLAIM_TTL);
     let expired = d.jobs.expire_stale(d.fleet.now());
     assert_eq!(expired.provisioning, vec![(id(1), lease.run_id.clone())]);
-    assert!(matches!(d.jobs.get(id(1)), Some(JobPhase::Deferred { .. })));
+    assert!(matches!(d.jobs.get(id(1)), Some(JobRecord::Waiting { .. })));
     d.cleanup();
     assert_eq!(d.next(), Some(id(2)));
     d.provision(id(2), Stock::Available);
@@ -527,7 +546,8 @@ fn mixed_deliveries_stockouts_preemptions_and_alarms() {
                 }
                 3 => d.complete(job),
                 4 => {
-                    if let Some(JobPhase::Active { runner }) = d.jobs.get(job) {
+                    if let Some((_, runner)) = d.jobs.runners().find(|((seed, _), _)| *seed == job)
+                    {
                         d.fleet.preempt(&runner.run_id);
                     }
                 }
@@ -542,8 +562,15 @@ fn mixed_deliveries_stockouts_preemptions_and_alarms() {
                     d.next();
                 }
                 _ => {
-                    let claim = d.jobs.iter().find_map(|(job, phase)| {
-                        matches!(phase, JobPhase::Provisioning { .. }).then_some(job)
+                    let claim = d.jobs.runners().find_map(|((job, _), r)| {
+                        (matches!(
+                            r.state,
+                            RunnerState::Provisioning {
+                                pickup: Pickup::Available,
+                                ..
+                            }
+                        ) && matches!(d.jobs.get(job), Some(JobRecord::Waiting { .. })))
+                        .then_some(job)
                     });
                     if let Some(job) = claim {
                         let stock = if d.fleet.choose(0, 2) == 0 {
@@ -592,11 +619,18 @@ fn crossed_matrix_jobs_release_only_their_executors() {
     d.provision(id(2), Stock::Available);
     let first = Assignment::parse(Some("cloudlease-gha-1-a1"), Some(id(1).0));
     let second = Assignment::parse(Some("cloudlease-gha-2-a1"), Some(id(2).0));
-    d.jobs.in_progress(&repo(), &second);
-    d.jobs.in_progress(&repo(), &first);
+    d.jobs.in_progress(id(1), &repo(), &second, d.fleet.now());
+    d.jobs.in_progress(id(2), &repo(), &first, d.fleet.now());
     d.jobs
         .mark_completed(id(1), &repo(), &second, d.fleet.now());
-    assert_eq!(d.jobs.cleanup(), [Cleanup::Release(b)]);
+    assert_eq!(
+        d.jobs
+            .cleanup()
+            .iter()
+            .map(|i| i.action.clone())
+            .collect::<Vec<_>>(),
+        [Cleanup::Release(b)]
+    );
     d.cleanup();
     assert!(
         matches!(d.call(&a,RunAction::Read,None),Ok(Body::Run(view)) if view.state==RunState::Open)
@@ -604,7 +638,14 @@ fn crossed_matrix_jobs_release_only_their_executors() {
     assert_eq!(d.jobs.active_count(), 1);
     assert_eq!(d.queue(id(1)), Admission::AlreadyCompleted);
     d.jobs.mark_completed(id(2), &repo(), &first, d.fleet.now());
-    assert_eq!(d.jobs.cleanup(), [Cleanup::Release(a)]);
+    assert_eq!(
+        d.jobs
+            .cleanup()
+            .iter()
+            .map(|i| i.action.clone())
+            .collect::<Vec<_>>(),
+        [Cleanup::Release(a)]
+    );
     d.cleanup();
     d.drain();
 }
@@ -618,15 +659,13 @@ fn busy_registration_survives_queue_cancellation() {
     d.provision(id(1), Stock::Available);
     d.jobs
         .mark_completed(id(1), &repo(), &Assignment::Unassigned, d.fleet.now());
-    let work = d.jobs.cleanup()[0].clone();
-    assert!(
-        matches!(&work,Cleanup::CheckIdle(owner,r,reg) if *owner==id(1) && r==&run && reg.id==id(1).0)
-    );
-    let Cleanup::CheckIdle(_, _, reg) = work else {
+    let work = d.jobs.cleanup()[0].action.clone();
+    assert!(matches!(&work,Cleanup::CheckIdle(reg) if reg.key==(id(1),1)&&reg.id==Some(id(1).0)));
+    let Cleanup::CheckIdle(reg) = work else {
         panic!()
     };
     d.jobs
-        .confirm_delete(&reg, Deletion::from_status(422).unwrap());
+        .confirm_delete(&reg, Deletion::from_status(422).unwrap(), d.fleet.now());
     assert!(d.jobs.cleanup().is_empty());
     assert!(
         matches!(d.call(&run,RunAction::Read,None),Ok(Body::Run(view)) if view.state==RunState::Open)
@@ -638,7 +677,14 @@ fn busy_registration_survives_queue_cancellation() {
         &Assignment::Managed(id(1), 1, None),
         d.fleet.now(),
     );
-    assert_eq!(d.jobs.cleanup(), [Cleanup::Release(run)]);
+    assert_eq!(
+        d.jobs
+            .cleanup()
+            .iter()
+            .map(|i| i.action.clone())
+            .collect::<Vec<_>>(),
+        [Cleanup::Release(run)]
+    );
     d.cleanup();
     d.drain();
 }
@@ -654,18 +700,17 @@ fn unassigned_spot_loss_retries_a_still_queued_job() {
     d.fleet.advance(Duration::from_secs(900));
     d.fleet.sweep();
     assert_eq!(d.fleet.counts(), (1, 0, 0));
-    d.jobs.reconcile_ended(id(1), &run, true, d.fleet.now());
-    assert!(matches!(d.jobs.cleanup(),[Cleanup::Unregister(reg)] if reg.id==id(1).0));
+    d.jobs.reconcile_ended((id(1), 1), d.fleet.now());
+    assert!(
+        matches!(d.jobs.cleanup(),[CleanupItem{action:Cleanup::Unregister(reg),..}] if reg.id==Some(id(1).0))
+    );
     d.cleanup();
     assert_eq!(d.next(), None);
     d.fleet.advance(Duration::from_secs(15));
     assert_eq!(d.next(), Some(id(1)));
     d.provision(id(1), Stock::Available);
-    let (_, runner) = d.jobs.runners().next().unwrap();
-    assert_eq!(
-        runner_name(id(1), runner.pending.attempts),
-        "cloudlease-gha-1-a2"
-    );
+    let ((_, attempt), runner) = d.jobs.runners().next().unwrap();
+    assert_eq!(runner_name(id(1), attempt), "cloudlease-gha-1-a2");
     assert_ne!(runner.run_id, run);
     d.jobs.mark_completed(
         id(2),
@@ -721,7 +766,7 @@ fn rate_limited_and_forbidden_jobs_have_different_outcomes() {
     let reset = (now.as_millis() / 1000 + 55).to_string();
     let delay = retry_delay(403, None, Some("0"), Some(&reset), now).unwrap();
     assert_eq!(delay, Duration::from_secs(55));
-    d.jobs.mark_provision_deferred(id(1), delay, now);
+    d.jobs.defer((id(1), 1), delay, now);
     d.cleanup();
     d.fleet.advance(Duration::from_secs(54));
     assert_eq!(d.next(), None);
@@ -731,7 +776,8 @@ fn rate_limited_and_forbidden_jobs_have_different_outcomes() {
         retry_delay(403, None, Some("10"), None, d.fleet.now()),
         None
     );
-    d.jobs.mark_provision_failed(id(1), d.fleet.now());
+    d.jobs.defer((id(1), 2), RETRY, d.fleet.now());
+    d.complete(id(1));
     assert_eq!(d.queue(id(1)), Admission::AlreadyCompleted);
     d.cleanup();
     d.drain();
@@ -748,19 +794,28 @@ fn unconfirmed_release_survives_restart_and_retries() {
     d.jobs
         .mark_completed(id(1), &repo(), &Assignment::Managed(id(1), 1, None), now);
     // lose the first release before it reaches the run object
-    let rows: Vec<_> = d
-        .jobs
-        .iter()
-        .map(|(job_id, phase)| TrackedJob {
-            job_id,
-            phase: phase.clone(),
-        })
-        .collect();
-    let persisted = serde_json::to_vec(&(rows, d.jobs.cleanup())).unwrap();
-    let (rows, cleanup): (Vec<TrackedJob>, Vec<Cleanup>) =
+    let persisted = serde_json::to_vec(&(
+        d.jobs.iter().collect::<Vec<_>>(),
+        d.jobs.runners().collect::<Vec<_>>(),
+        d.jobs.cleanup(),
+    ))
+    .unwrap();
+    let (rows, runners, cleanup): (Vec<_>, Vec<_>, Vec<CleanupItem>) =
         serde_json::from_slice(&persisted).unwrap();
-    d.jobs = GithubJobs::restore(&config, rows, cleanup);
-    assert_eq!(d.jobs.cleanup(), [Cleanup::Release(run.clone())]);
+    d.jobs = GithubJobs::restore(
+        &config,
+        rows.into_iter().collect(),
+        runners.into_iter().collect(),
+        cleanup,
+    );
+    assert_eq!(
+        d.jobs
+            .cleanup()
+            .iter()
+            .map(|i| i.action.clone())
+            .collect::<Vec<_>>(),
+        [Cleanup::Release(run.clone())]
+    );
     assert_eq!(
         d.jobs.next_alarm(now),
         Some(now.saturating_add(Duration::from_secs(10)))
@@ -772,4 +827,93 @@ fn unconfirmed_release_survives_restart_and_retries() {
         matches!(d.call(&run,RunAction::Read,None),Ok(Body::Run(view)) if view.state!=RunState::Open)
     );
     d.drain();
+}
+
+#[test]
+fn crossed_pickup_after_boot_loss_or_capacity_limit_finishes_both_jobs() {
+    for spot in [false, true] {
+        let fleet = Fleet::new(37);
+        let config = settings(&fleet, if spot { 2 } else { 1 });
+        let mut d = Driver::new(fleet, &config);
+        let first = d.claim(id(3));
+        d.provision(id(3), Stock::Available);
+        if spot {
+            d.claim(id(4));
+            d.provision(id(4), Stock::Available);
+            assert!(d.fleet.preempt(&first));
+        } else {
+            assert_eq!(d.queue(id(4)), Admission::Enqueued);
+            assert_eq!(d.next(), None);
+        }
+        let (seed, actual) = if spot { (id(4), id(3)) } else { (id(3), id(4)) };
+        let assignment = Assignment::Managed(seed, 1, None);
+        d.jobs
+            .in_progress(actual, &repo(), &assignment, d.fleet.now());
+        if spot {
+            d.fleet.advance(Duration::from_secs(900));
+            d.fleet.sweep();
+            d.reconcile();
+        }
+        d.jobs
+            .mark_completed(actual, &repo(), &assignment, d.fleet.now());
+        d.cleanup();
+        assert_eq!(d.next(), Some(seed));
+        d.provision(seed, Stock::Available);
+        d.complete(seed);
+        for job in [seed, actual] {
+            assert!(matches!(d.jobs.get(job), Some(JobRecord::Completed { .. })))
+        }
+        d.drain();
+    }
+}
+
+#[test]
+fn interrupted_create_with_pickup_keeps_its_machine() {
+    let fleet = Fleet::new(38);
+    let config = settings(&fleet, 1);
+    let mut d = Driver::new(fleet, &config);
+    let run = d.claim(id(1));
+    let lease = d.create(id(1), Stock::Available).unwrap();
+    d.jobs.in_progress(
+        id(1),
+        &repo(),
+        &Assignment::Managed(id(1), 1, None),
+        d.fleet.now(),
+    );
+    d.fleet.advance(CLAIM_TTL);
+    d.expire();
+    assert_eq!(d.fleet.counts().2, 1);
+    assert!(
+        matches!(d.call(&run,RunAction::Read,None),Ok(Body::Run(view)) if view.state==RunState::Open)
+    );
+    assert!(
+        d.jobs
+            .mark_provisioned((id(1), 1), lease.lease_id, d.fleet.now())
+    );
+    d.complete(id(1));
+    d.drain();
+}
+
+#[test]
+fn idle_machine_reclaimed_after_cancellation_or_missing_delivery() {
+    for cancel in [false, true] {
+        let fleet = Fleet::new(39);
+        let config = settings(&fleet, 1);
+        let mut d = Driver::new(fleet, &config);
+        let run = d.claim(id(1));
+        d.provision(id(1), Stock::Available);
+        if cancel {
+            d.jobs
+                .mark_completed(id(1), &repo(), &Assignment::Unassigned, d.fleet.now())
+        } else {
+            d.fleet.advance(Duration::from_secs(600));
+        }
+        d.expire();
+        d.cleanup();
+        assert!(
+            matches!(d.call(&run,RunAction::Read,None),Ok(Body::Run(view)) if view.state!=RunState::Open)
+        );
+        d.complete(id(1));
+        d.drain();
+    }
 }

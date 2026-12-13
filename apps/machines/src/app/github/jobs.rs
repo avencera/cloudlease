@@ -5,7 +5,10 @@ use crate::{GITHUB_JOBS, GITHUB_JOBS_OBJECT, app::settings};
 use cloudlease_core::{alarm::Alarm, time::UnixMillis};
 use cloudlease_machines::github::{
     config::GithubActionsConfig,
-    jobs::{Admission, Assignment, Cleanup, GithubJobs as Coordinator, JobPhase, TrackedJob},
+    jobs::{
+        Admission, Assignment, CleanupItem, GithubJobs as Coordinator, JobRecord, RunnerKey,
+        RunnerRecord,
+    },
     policy::MatchedJob,
     types::{
         CommitSha, GithubLogin, InstallationId, RepoSlug, RunnerLabel, WorkflowJobId, WorkflowRunId,
@@ -129,7 +132,7 @@ impl GithubJobs {
         {
             before.insert(
                 serde_json::from_str::<WorkflowJobId>(&row.job_id)?,
-                serde_json::from_str::<JobPhase>(&row.phase)?,
+                serde_json::from_str::<JobRecord>(&row.phase)?,
             );
         }
         sql.exec("CREATE TABLE IF NOT EXISTS github_cleanup (singleton INTEGER PRIMARY KEY, items TEXT NOT NULL)",None)?;
@@ -137,18 +140,26 @@ impl GithubJobs {
             .exec("SELECT items FROM github_cleanup WHERE singleton=1", None)?
             .to_array::<Work>()?
             .pop();
-        let cleanup: Vec<Cleanup> = work
+        let cleanup: Vec<CleanupItem> = work
             .map(|row| serde_json::from_str(&row.items))
             .transpose()?
             .unwrap_or_default();
-        let mut jobs = Coordinator::restore(
-            config,
-            before.iter().map(|(&job_id, phase)| TrackedJob {
-                job_id,
-                phase: phase.clone(),
-            }),
-            cleanup.clone(),
-        );
+        sql.exec("CREATE TABLE IF NOT EXISTS github_runners (runner_key TEXT PRIMARY KEY, record TEXT NOT NULL)",None)?;
+        let mut runners = BTreeMap::new();
+        for row in sql
+            .exec(
+                "SELECT runner_key AS job_id,record AS phase FROM github_runners",
+                None,
+            )?
+            .to_array::<Row>()?
+        {
+            runners.insert(
+                serde_json::from_str::<RunnerKey>(&row.job_id)?,
+                serde_json::from_str::<RunnerRecord>(&row.phase)?,
+            );
+        }
+        let mut jobs =
+            Coordinator::restore(config, before.clone(), runners.clone(), cleanup.clone());
         let now = now();
         let result = change(&mut jobs, now);
         if jobs.cleanup() != cleanup {
@@ -175,6 +186,23 @@ impl GithubJobs {
             sql.exec(
                 "DELETE FROM github_jobs WHERE job_id=?",
                 vec![SqlStorageValue::from(id.to_string())],
+            )?;
+        }
+        for (key, runner) in jobs.runners() {
+            if runners.remove(&key).as_ref() != Some(runner) {
+                sql.exec(
+                    "INSERT OR REPLACE INTO github_runners VALUES (?,?)",
+                    vec![
+                        SqlStorageValue::from(serde_json::to_string(&key)?),
+                        SqlStorageValue::from(serde_json::to_string(runner)?),
+                    ],
+                )?;
+            }
+        }
+        for key in runners.keys() {
+            sql.exec(
+                "DELETE FROM github_runners WHERE runner_key=?",
+                vec![SqlStorageValue::from(serde_json::to_string(key)?)],
             )?;
         }
         let alarm = ObjectAlarm(&storage);
@@ -211,11 +239,11 @@ impl DurableObject for GithubJobs {
                     repo,
                     assignment,
                 } = serde_json::from_slice(&body)?;
-                self.apply(&config, path == "completed", |jobs, now| {
+                self.apply(&config, true, |jobs, now| {
                     if path == "completed" {
                         jobs.mark_completed(id, &repo, &assignment, now);
                     } else {
-                        jobs.in_progress(&repo, &assignment);
+                        jobs.in_progress(id, &repo, &assignment, now);
                     }
                 })
                 .await?;

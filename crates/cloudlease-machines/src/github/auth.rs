@@ -2,6 +2,7 @@
 
 use super::{
     config::GithubActionsConfig,
+    jobs::Assignment,
     policy::MatchedJob,
     types::{GithubAppId, RepoSlug, RunnerLabel, WorkflowJobId, runner_name},
 };
@@ -230,20 +231,40 @@ pub struct JitConfigResponse {
 pub struct WorkflowJobStatus {
     id: WorkflowJobId,
     status: JobStatus,
+    runner_name: Option<String>,
+    runner_id: Option<NonZeroU64>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum JobStatus {
     Queued,
-    #[serde(other)]
-    Other,
+    InProgress,
+    Completed,
+}
+
+/// Live workflow job and its actual assignment
+pub enum LiveJob {
+    /// Still awaiting a runner
+    Queued,
+    /// Already executing
+    Running(Assignment),
+    /// Finished before provisioning
+    Completed(Assignment),
 }
 
 impl WorkflowJobStatus {
-    /// Requires an exact match on both the requested job and the queued status
-    pub fn is_queued(&self, id: WorkflowJobId) -> bool {
-        self.id == id && matches!(self.status, JobStatus::Queued)
+    /// Rejects responses for another job
+    pub fn current(self, id: WorkflowJobId) -> Option<LiveJob> {
+        if self.id != id {
+            return None;
+        }
+        let assignment = Assignment::parse(self.runner_name.as_deref(), self.runner_id);
+        Some(match self.status {
+            JobStatus::Queued => LiveJob::Queued,
+            JobStatus::InProgress => LiveJob::Running(assignment),
+            JobStatus::Completed => LiveJob::Completed(assignment),
+        })
     }
 }
 
@@ -271,5 +292,5 @@ pub fn retry_delay(
                 .map(|at| at.saturating_sub(now.as_millis() / 1000))
         })
         .unwrap_or(30);
-    Some(Duration::from_secs(seconds.clamp(5, 300)))
+    Some(Duration::from_secs(seconds.clamp(5, 3600)))
 }

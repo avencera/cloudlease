@@ -24,6 +24,8 @@ pub enum IgnoreReason {
     NoMatchingLabel,
     /// Multiple distinct routes
     AmbiguousLabels,
+    /// Runner cannot satisfy all requested labels
+    UnsupportedLabels,
     /// Sender outside policy
     ActorNotAllowed,
     /// App authentication needs an installation
@@ -98,6 +100,18 @@ pub fn evaluate_queued_webhook(
         Ok(r) => r,
         Err(e) => return Ignore(e),
     };
+    if payload.workflow_job.labels.iter().any(|s| {
+        !["self-hosted", "linux", "x64", "arm64"]
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case(s))
+            && !label.as_str().eq_ignore_ascii_case(s)
+            && !route
+                .extra_labels
+                .iter()
+                .any(|extra| extra.as_str().eq_ignore_ascii_case(s))
+    }) {
+        return Ignore(IgnoreReason::UnsupportedLabels);
+    }
     let Some(sender) = actor(config, &payload.sender) else {
         return Ignore(IgnoreReason::ActorNotAllowed);
     };

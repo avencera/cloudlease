@@ -97,6 +97,35 @@ impl GithubClient<'_> {
         serde_json::from_slice(&data).map_err(|_| Permanent)
     }
 
+    pub async fn find_runner_by_name(
+        &self,
+        token: &GithubApiToken,
+        repo: &RepoSlug,
+        name: &str,
+    ) -> Result<Option<NonZeroU64>, GithubClientError> {
+        #[derive(Deserialize)]
+        struct List {
+            runners: Vec<Runner>,
+        }
+        #[derive(Deserialize)]
+        struct Runner {
+            id: NonZeroU64,
+            name: String,
+        }
+        let list: List = self
+            .request(
+                token.expose(),
+                &format!("/repos/{repo}/actions/runners?name={name}"),
+                None,
+            )
+            .await?;
+        Ok(list
+            .runners
+            .into_iter()
+            .find(|r| r.name == name)
+            .map(|r| r.id))
+    }
+
     pub async fn delete_runner(
         &self,
         token: &GithubApiToken,

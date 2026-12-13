@@ -61,7 +61,8 @@ can match, keep self-hosted runners off for the public repository.
 
 As a second check, `ACTIONS_RUNNER_HOOK_JOB_STARTED` checks the assigned job
 before its first step. It requires an allowed repository, actor and triggering
-actor and rejects `pull_request_target`. For PRs, it also checks the event's
+actor. It checks `allowed_events` and rejects `pull_request_target`. Push jobs require
+a full `GITHUB_REF` that matches `allowed_push_refs`. For PRs, it also checks the event's
 head repository, author and required label. A failed check stops the job.
 Keep outside-contributor approval enabled.
 

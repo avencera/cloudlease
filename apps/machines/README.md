@@ -91,9 +91,9 @@ one given to a create that was refused or expired is never given out again.
 
 The optional [Linux Spot runner guide](GITHUB_ACTIONS.md) covers GitHub App setup,
 deployment, limits and Warpspec workflows. Migration `v3` adds the SQLite Durable
-Object `GithubJobs` through the `GITHUB_JOBS` binding. It records each job once,
-counts provisioning and active jobs against the same limit, and starts eligible
-waiting jobs in queue order. Its alarm expires abandoned claims and checks leases.
+Object `GithubJobs` through the `GITHUB_JOBS` binding. It tracks job demand separately
+from runner attempts. The limit includes reservations, active machines and runs
+that still need release. The alarm checks idle machines after ten minutes.
 
 `GET /v1/health` reports `github_actions: null` with all GitHub settings absent,
 `true` for valid settings and `false` for incomplete or invalid settings (HTTP 503).

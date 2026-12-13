@@ -13,17 +13,24 @@ A single-use registration does not reserve that runner for a specific job ID.
 2. The `GithubJobs` Durable Object saves the job and schedules an alarm. The
    webhook returns `202` for new work and `200` for a duplicate. Check the body
    for `queue_full` or `ignored` if a `202` response did not queue the job.
+   If a queued delivery returns `500` or `queue_full`, fix the error or wait for
+   capacity. Open the GitHub App or repository webhook settings. Under
+   **Advanced → Recent deliveries**, select the failed delivery and click **Redeliver**.
 3. The alarm takes the oldest ready jobs up to the concurrency limit. It checks
    the workflow run, the live PR when applicable, and the job's queued status.
    It requests a single-use registration for each attempt.
 4. A `Run` object reserves hourly capacity and starts one Spot VM. The launcher
    verifies the archive and renews the lease. The job-start hook checks the
-   assigned repository and actors. It also checks the PR author, source
+   assigned repository, actors, event and full push ref. Push jobs require a matching entry in `allowed_push_refs`. It also checks the PR author, source
    repository and label. The launcher requests release on exit or SIGTERM.
-5. GitHub can exchange runners between matrix shards. The Worker records the
+5. The Worker counts waiting jobs and free runners separately for each repository and label. If another shard uses a runner, the original job stays queued. The Worker records the
    runner name and registration from `in_progress` and `completed`. The alarm
    releases the VM that ran the job. For cancellation without an assignment,
    it first asks GitHub to delete the idle registration. A busy VM stays up.
+   After ten minutes without pickup, the Worker checks the registration and
+   the launcher stops an idle runner. The Worker checks a busy response again
+   after two minutes. If registration fails, it can find the runner by name.
+   Permanent GitHub cleanup errors send one alert. Release retries continue independently.
    The Worker saves release requests and retries them until the run confirms.
 6. The alarm checks active leases and recovers abandoned claims after five
    minutes. If a VM fails before assignment, the Worker checks GitHub again.
@@ -169,11 +176,11 @@ on:
         default: false
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || (github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id)) || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 ```
 
-In `soundness-audit.yml`, replace `on` with this block. It keeps the reusable
+In `soundness-audit.yml`, set `on` and `concurrency` as follows. It keeps the reusable
 workflow for releases and adds a PR trigger. The `plan` job
 still generates all 18 shards. A tag call from `release.yml` stays on GitHub.
 
@@ -182,13 +189,17 @@ on:
   workflow_call:
   pull_request:
     branches: [master]
-    types: [labeled, synchronize, reopened]
+    types: [labeled, unlabeled, synchronize, reopened]
   workflow_dispatch:
     inputs:
       use_cloudlease:
         description: Use Linux Spot runners
         type: boolean
         default: false
+
+concurrency:
+  group: soundness-audit-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 ```
 
 Paste this job under `jobs` in **both** files. The first output selects 64 cores

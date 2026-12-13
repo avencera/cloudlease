@@ -14,6 +14,7 @@ export const REGISTER = `${ROOT}/actions/runners/generate-jitconfig`;
 export const INSTALL = "/app/installations/12/access_tokens";
 
 export class FakeGithub {
+  loseRegistrationResponse = false;
   beforeRegistration?: () => Promise<void>;
   readonly requests: { url: string; headers: Headers; body: unknown }[] = [];
   readonly responses = new Map<string, { status: number; body: unknown; headers?: Record<string, string> }>();
@@ -56,6 +57,7 @@ export class FakeGithub {
         if ([...this.runners.values()].includes(body.name)) return Response.json({}, { status: 409 });
         const id = this.nextRunner++;
         this.runners.set(id, body.name);
+        if (this.loseRegistrationResponse) return Response.json({}, { status: 503 });
         return Response.json({ runner: { id, name: body.name }, encoded_jit_config: JIT }, { status: 201 });
       }
       if (pathname.startsWith(`${ROOT}/actions/runners/`) && request.method === "DELETE") {
@@ -64,6 +66,10 @@ export class FakeGithub {
         return new Response(null, { status: this.runners.delete(id) ? 204 : 404 });
       }
       if (request.method === "GET") {
+        if (pathname === `${ROOT}/actions/runners`) {
+          const name = new URL(request.url).searchParams.get("name");
+          return Response.json({ runners: [...this.runners].filter(([, n]) => n === name).map(([id, name]) => ({ id, name })) });
+        }
         if (pathname === RUN) return Response.json(this.run);
         if (pathname === PR) return Response.json(this.pr);
         if (pathname.startsWith(`${ROOT}/actions/jobs/`)) {

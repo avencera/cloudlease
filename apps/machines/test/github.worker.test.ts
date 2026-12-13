@@ -38,6 +38,7 @@ const jobs = () => env.GITHUB_JOBS.getByName("global");
 let github: FakeGithub;
 let gcp: FakeGcp;
 let aws: FakeEc2;
+let ntfy: FakeNtfy;
 let seq = 100;
 
 const jobPath = (id: number) => `${ROOT}/actions/jobs/${id}`;
@@ -69,7 +70,8 @@ beforeEach(async () => {
   aws.install();
   gcp = new FakeGcp();
   gcp.install();
-  new FakeNtfy().install();
+  ntfy = new FakeNtfy();
+  ntfy.install();
   env.MACHINES_CONFIG.apps["github-actions"] = { classes: ["gcp-spot", "spot"] };
   env.GITHUB_ACTIONS_CONFIG = structuredClone(config);
   env.GITHUB_ACTIONS_TOKEN = TOKEN;
@@ -107,6 +109,10 @@ it("reports valid, partial and absent settings", async () => {
     expect(await response.json()).toMatchObject({ github_actions });
   };
   await health(200, true);
+  env.GITHUB_API_BASE = "http://github.test";
+  await health(503, false);
+  expect((await send({}, "ping")).status).toBe(503);
+  env.GITHUB_API_BASE = API;
   delete env.GITHUB_ACTIONS_TOKEN;
   await health(503, false);
   expect((await send({}, "ping")).status).toBe(503);
@@ -208,7 +214,12 @@ async function expectJob(id: number, status: string, action = "queued") {
   expect(response.status).toBe(["enqueued", "queue_full"].includes(admission) ? 202 : 200);
   if (admission === "enqueued" || admission === "completed") {
     await alarm();
-    expect(await phase(id)).toBe(status === "provisioned" ? "active" : status === "failed" ? "completed" : status);
+    if (status === "provisioned") {
+      const count = await runInDurableObject(jobs(), (_, state) =>
+        state.storage.sql.exec("SELECT count(*) AS n FROM github_runners WHERE json_extract(runner_key,'$[0]')=? AND json_type(record,'$.state.Idle')='object'", id).one().n);
+      expect(count).toBe(1);
+    }
+    expect(await phase(id)).toBe(status === "provisioned" ? "waiting" : status === "failed" ? "completed" : status);
   }
 }
 
@@ -295,7 +306,7 @@ it.each(["queued", "completed"])("drains a %s job after a completion frees the o
   const first = ++seq;
   const second = ++seq;
   await expectJob(first, "provisioned");
-  await expectJob(second, "deferred");
+  await expectJob(second, "waiting");
   expect(github.paths).toEqual([RUN, PR, jobPath(first), REGISTER]);
   const path = `${ROOT}/actions/jobs/${second}`;
   github.responses.set(path, { status: 200, body: { id: second, status } });
@@ -307,7 +318,7 @@ it.each(["queued", "completed"])("drains a %s job after a completion frees the o
 async function retry(id: number) {
   await runInDurableObject(jobs(), (_, state) => {
     const updated = state.storage.sql.exec(
-      "UPDATE github_jobs SET phase=json_set(phase,'$.next_retry_at',0) WHERE job_id=? AND json_extract(phase,'$.phase')='deferred'",
+      "UPDATE github_jobs SET phase=json_set(phase,'$.next_retry_at',0) WHERE job_id=? AND json_extract(phase,'$.phase')='waiting'",
       String(id),
     );
     expect(updated.rowsWritten).toBe(1);
@@ -324,7 +335,7 @@ it("retries with a fresh run after the hourly cap frees up", async () => {
     );
   });
   const id = ++seq;
-  await expectJob(id, "deferred");
+  await expectJob(id, "waiting");
   expect(gcp.inserts).toEqual([]);
   await runInDurableObject(gateStub(), (_, state) => {
     state.storage.sql.exec("DELETE FROM cloudlease_permits WHERE permit_id='busy'");
@@ -338,7 +349,7 @@ it("restarts at the primary class after all Spot candidates sell out", async () 
   aws.noCapacity.add("us-east-1a");
   aws.noCapacity.add("us-east-1b");
   const id = ++seq;
-  await expectJob(id, "deferred");
+  await expectJob(id, "waiting");
   expect(aws.fleets).toHaveLength(1);
   expect(await permits()).toEqual([]);
   gcp.outOfStockZones.clear();
@@ -348,7 +359,7 @@ it("restarts at the primary class after all Spot candidates sell out", async () 
 it.each([429, 503])("retries GitHub HTTP %s without premature registration", async (status) => {
   const id = ++seq;
   github.responses.set(RUN, { status, body: {} });
-  await expectJob(id, "deferred");
+  await expectJob(id, "waiting");
   expect(github.paths).toEqual([RUN]);
   github.responses.clear();
   await retry(id);
@@ -381,7 +392,7 @@ it("reconciles a runner's own lease release on the alarm without a completion we
   const first = ++seq;
   const second = ++seq;
   await expectJob(first, "provisioned");
-  await expectJob(second, "deferred");
+  await expectJob(second, "waiting");
   expect((await send(payload(first, "in_progress", runnerName(first)))).status).toBe(200);
   await releaseVm();
   await alarm();
@@ -404,7 +415,7 @@ async function releaseVm() {
 it("drops a deferred job if its actor is no longer allowed", async () => {
   const id = ++seq;
   github.responses.set(RUN, { status: 503, body: {} });
-  await expectJob(id, "deferred");
+  await expectJob(id, "waiting");
   await runInDurableObject(jobs(), (_, state) => {
     state.storage.sql.exec("UPDATE github_jobs SET phase=json_set(phase,'$.next_retry_at',0)");
   });
@@ -433,7 +444,7 @@ it("keeps one queued job and rejects excess work when the queue is full", async 
   const active = ++seq;
   const waiting = ++seq;
   await expectJob(active, "provisioned");
-  await expectJob(waiting, "deferred");
+  await expectJob(waiting, "waiting");
   await expectJob(++seq, "queue_full");
   expect(github.paths).toEqual([RUN, PR, jobPath(active), REGISTER]);
   await expectJob(active, "completed", "completed");
@@ -472,7 +483,7 @@ it("returns 202 with only a durable queue entry before the alarm", async () => {
   const response = await send(payload(id));
   expect(response.status).toBe(202);
   expect(await response.json()).toEqual({ status: "enqueued" });
-  expect(await phase(id)).toBe("deferred");
+  expect(await phase(id)).toBe("waiting");
   expect(github.paths).toEqual([]);
   expect(gcp.log).toEqual([]);
   expect(aws.fleets).toEqual([]);
@@ -526,8 +537,8 @@ it("retries a failed boot with a new registration and ignores the old attempt", 
   expect(github.runners.get(11)).toBe(runnerName(id));
   await releaseVm();
   await alarm();
-  expect(await phase(id)).toBe("deferred");
-  expect(github.paths.slice(-2)).toEqual([jobPath(id), runnerPath(11)]);
+  expect(await phase(id)).toBe("waiting");
+  expect(github.paths.at(-1)).toBe(runnerPath(11));
   expect(github.runners.size).toBe(0);
   await retry(id);
   expect(github.runners.get(12)).toBe(runnerName(id, 2));
@@ -540,7 +551,7 @@ it.each([403, 429])("honors the GitHub retry delay on %s", async (status) => {
   const id = ++seq;
   github.responses.set(RUN, { status, headers: { "retry-after": "83" }, body: {} });
   const before = Date.now();
-  await expectJob(id, "deferred");
+  await expectJob(id, "waiting");
   const at = await runInDurableObject(jobs(), (_, state) =>
     state.storage.sql.exec("SELECT json_extract(phase,'$.next_retry_at') AS at FROM github_jobs").one().at);
   expect(at).toBeGreaterThanOrEqual(before + 83_000);
@@ -552,7 +563,7 @@ it.each([403, 429])("honors the GitHub retry delay on %s", async (status) => {
 it("retries a 403 with no requests remaining", async () => {
   const id = ++seq;
   github.responses.set(PR, { status: 403, headers: { "x-ratelimit-remaining": "0" }, body: {} });
-  await expectJob(id, "deferred");
+  await expectJob(id, "waiting");
   github.responses.clear();
   await retry(id);
 });
@@ -578,6 +589,11 @@ it("keeps a release until the Run object can read its state again", async () => 
     state.storage.sql.exec("UPDATE machines_run SET record=?", record);
   });
   await alarm();
+  expect(await work()).toBe(1);
+  await runInDurableObject(jobs(), (_, state) => {
+    state.storage.sql.exec("UPDATE github_cleanup SET items=json_set(items,'$[0].retry_at',0)");
+  });
+  await alarm();
   expect(await work()).toBe(0);
   await vi.waitUntil(() => gcp.instances.size === 0);
 });
@@ -593,8 +609,66 @@ it("keeps a throttled idle check pending across early alarms", async () => {
   expect(github.paths.filter((p) => p === runnerPath(11))).toHaveLength(1);
   expect(gcp.instances.size).toBe(1);
   await runInDurableObject(jobs(), (_, state) => {
-    state.storage.sql.exec("UPDATE github_cleanup SET items=json_set(items,'$[0].CheckIdle[2].retry_at',0)");
+    state.storage.sql.exec("UPDATE github_cleanup SET items=json_set(items,'$[0].retry_at',0)");
   });
   await alarm();
   await vi.waitUntil(() => gcp.instances.size === 0);
+});
+
+it("replaces the only runner when another job takes it", async () => {
+  const a = ++seq;
+  const b = ++seq;
+  await expectJob(a, "provisioned");
+  await expectJob(b, "waiting");
+  expect((await send(payload(b, "in_progress", runnerName(a), 11))).status).toBe(200);
+  expect(await phase(b)).toBe("running");
+  expect((await send(payload(b, "completed", runnerName(a), 11))).status).toBe(200);
+  await alarm();
+  expect(await phase(a)).toBe("waiting");
+  expect(github.runners.get(12)).toBe(runnerName(a, 2));
+  expect(gcp.inserts).toHaveLength(2);
+  expect((await send(payload(a, "completed", runnerName(a, 2), 12))).status).toBe(200);
+  await alarm();
+  await vi.waitUntil(() => gcp.instances.size === 0);
+});
+
+it("recovers a lost registration response by exact name", async () => {
+  const id = ++seq;
+  github.loseRegistrationResponse = true;
+  await expectJob(id, "waiting");
+  expect(github.requests.at(-2)?.url).toBe(`${API}${ROOT}/actions/runners?name=${runnerName(id)}`);
+  expect(github.paths.at(-1)).toBe(runnerPath(11));
+  expect(github.runners.size).toBe(0);
+  expect(gcp.inserts).toHaveLength(0);
+});
+
+it.each([401, 403])("alerts once on DELETE %s and releases the failed run", async (status) => {
+  const id = ++seq;
+  github.responses.set(runnerPath(11), { status, body: {} });
+  exhaustGcp();
+  aws.noCapacity.add("us-east-1a");
+  aws.noCapacity.add("us-east-1b");
+  await expectJob(id, "waiting");
+  await alarm();
+  expect(github.paths.filter((p) => p === runnerPath(11))).toHaveLength(1);
+  expect(ntfy.sent.filter((a) => a.title === "GitHub runner cleanup failed")).toEqual([
+    expect.objectContaining({ priority: "3" }),
+  ]);
+  expect(await permits()).toEqual([]);
+  const count = await runInDurableObject(jobs(), (_, state) =>
+    state.storage.sql.exec("SELECT json_array_length(items) AS n FROM github_cleanup").one().n);
+  expect(count).toBe(0);
+});
+
+it("uses a live job assignment when the in-progress delivery is missing", async () => {
+  env.GITHUB_ACTIONS_CONFIG = { ...config, max_concurrent_jobs: 2 };
+  const a = ++seq;
+  const b = ++seq;
+  await expectJob(a, "provisioned");
+  github.responses.set(jobPath(b), { status: 200, body: { id: b, status: "in_progress", runner_name: runnerName(a), runner_id: 11 } });
+  await expectJob(b, "running");
+  expect(github.runners.get(12)).toBe(runnerName(a, 2));
+  expect((await send(payload(b, "completed"))).status).toBe(200);
+  await alarm();
+  await vi.waitUntil(() => gcp.instances.size === 1);
 });

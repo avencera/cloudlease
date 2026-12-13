@@ -331,7 +331,7 @@ pub(super) fn github_actions(
             "https://api.github.com".into()
         };
         let url = Url::parse(&api_base).map_err(|_| "invalid GitHub API URL")?;
-        if !api_base.starts_with("https://") && !api_base.starts_with("http://")
+        if !api_base.starts_with("https://")
             || api_base.ends_with('/')
             || api_base.trim() != api_base
             || url.host().is_none()

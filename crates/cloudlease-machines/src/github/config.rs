@@ -10,7 +10,7 @@ use crate::{
 };
 use cloudlease_provider::{aws::Architecture, gcp::GcpProvisioningModel, trust::Prepare};
 use serde::{
-    Deserialize, Deserializer,
+    Deserialize, Deserializer, Serialize,
     de::{Error as _, MapAccess, Visitor},
 };
 use std::{
@@ -23,7 +23,7 @@ use thiserror::Error;
 use url::Url;
 
 /// A full branch or tag ref with an optional wildcard
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(try_from = "String")]
 pub struct RefPattern(String);
 impl TryFrom<String> for RefPattern {
