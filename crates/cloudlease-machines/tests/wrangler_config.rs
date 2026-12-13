@@ -537,3 +537,61 @@ fn committed_gcp_build_nvme_and_gpu_classes_match_hardware_requirements() {
     );
     assert_eq!(rtx_class.max_lifetime, Duration::from_secs(12 * 3600));
 }
+
+#[test]
+fn github_runners_are_optional_and_spot_only() {
+    use cloudlease_machines::github::{
+        config::{GithubActionsConfig, is_spot},
+        types::GithubLogin,
+    };
+    use serde_json::json;
+    let wrangler: Value =
+        serde_json::from_str(&strip_comments(&repo_file("apps/machines/wrangler.jsonc"))).unwrap();
+    assert!(
+        wrangler["durable_objects"]["bindings"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"name":"GITHUB_JOBS","class_name":"GithubJobs"}))
+    );
+    assert!(
+        wrangler["migrations"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"tag":"v3","new_sqlite_classes":["GithubJobs"]}))
+    );
+    let vars = wrangler_vars();
+    assert!(!vars.contains_key("GITHUB_ACTIONS_CONFIG"));
+    let raw = &vars["MACHINES_CONFIG"];
+    assert!(raw.to_string().len() < VAR_SIZE_LIMIT);
+    let machines = MachinesConfig::parse_with_vars(&raw.to_string(), hourly_cap(&vars), |name| {
+        vars.get(name).map(Value::to_string)
+    })
+    .unwrap();
+    let app = AppName::parse("github-actions").unwrap();
+    for name in raw["apps"]["github-actions"]["classes"].as_array().unwrap() {
+        let name = ClassName::parse(name.as_str().unwrap()).unwrap();
+        assert!(is_spot(machines.class_for(&app, &name).unwrap()), "{name}");
+    }
+    let example: Value = serde_json::from_str(&strip_comments(&repo_file(
+        "apps/machines/wrangler.github-actions.example.jsonc",
+    )))
+    .unwrap();
+    let config = example["GITHUB_ACTIONS_CONFIG"].to_string();
+    assert!(config.len() < VAR_SIZE_LIMIT);
+    let github = GithubActionsConfig::parse(&config, &machines).unwrap();
+    assert_eq!(github.app, app);
+    assert_eq!(
+        github.allowed_actors,
+        BTreeSet::from([GithubLogin::parse("praveenperera").unwrap()])
+    );
+    assert_eq!(github.required_pr_label.as_deref(), Some("cloudlease-ci"));
+    assert!(!github.allow_non_spot);
+    assert_eq!(github.labels.len(), 4);
+    for name in github
+        .labels
+        .values()
+        .flat_map(|route| route.candidate_classes())
+    {
+        assert!(is_spot(machines.class_for(&app, name).unwrap()));
+    }
+}

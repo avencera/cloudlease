@@ -3,6 +3,8 @@
 mod alerts;
 mod api;
 mod fanout;
+pub mod github;
+pub use github::GithubJobs;
 mod index;
 mod inspect;
 mod monitor;

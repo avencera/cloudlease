@@ -12,13 +12,15 @@
       { "name": "RUNS", "class_name": "Run" },
       { "name": "GATE", "class_name": "Gate" },
       { "name": "MONITOR", "class_name": "Monitor" },
+      { "name": "GITHUB_JOBS", "class_name": "GithubJobs" },
       { "name": "RUN_INDEX", "class_name": "RunIndex" }
     ]
   },
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["Run", "Gate", "Monitor"] },
     // the run index, for the operator's spend report; runs created before it are not in it
-    { "tag": "v2", "new_sqlite_classes": ["RunIndex"] }
+    { "tag": "v2", "new_sqlite_classes": ["RunIndex"] },
+    { "tag": "v3", "new_sqlite_classes": ["GithubJobs"] }
   ],
   // the tag sweep's cadence
   "triggers": {
@@ -34,6 +36,8 @@
   // infra/gcp-machines) for GCP classes (which also need `gcp_launch` and
   // `MACHINES_CLASSES_GCP`; see apps/machines/wrangler.gcp.example.jsonc), and optionally
   // OPERATOR_TOKEN_SHA256, the sha256 hex of the read-only bearer of GET /v1/spend
+  // To enable GitHub runners, add the GITHUB_ACTIONS_CONFIG var from the example and set
+  // GITHUB_WEBHOOK_SECRET plus GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY or GITHUB_ACTIONS_TOKEN
   "vars": {
     // every resource this Worker creates or sweeps carries tags with this prefix; no other
     // cloudlease app may use it
@@ -202,6 +206,14 @@
         }
       },
       "apps": {
+        "github-actions": {
+          "classes": [
+            "gcp-4c", "gcp-8c", "gcp-16c", "gcp-30c", "gcp-60c", "gcp-90c",
+            "gcp-32c-n4d", "gcp-64c-n4d", "gcp-16c-nvme", "gcp-30c-nvme", "gcp-60c-nvme", "gcp-90c-nvme",
+            "aws-4c-x86", "aws-8c-x86", "aws-16c-x86", "aws-32c-x86", "aws-48c-x86", "aws-64c-x86",
+            "aws-96c-x86", "aws-16c-nvme-x86", "aws-32c-nvme-x86", "aws-64c-nvme-x86"
+          ]
+        },
         "homebased": {
           "classes": [
             "do-s1-1g",

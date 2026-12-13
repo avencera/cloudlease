@@ -3,6 +3,7 @@
 //!
 //! | Route | Credential |
 //! | --- | --- |
+//! | `POST /v1/webhooks/github` | GitHub HMAC signature |
 //! | `POST /v1/runs` | client |
 //! | `GET /v1/runs/{run_id}` | client |
 //! | `POST /v1/runs/{run_id}/release` | client |
@@ -39,10 +40,10 @@ use worker::{Env, Headers, Method, Request, RequestInit, Response};
 use crate::{
     BUILD_VERSION, NTFY_URL, RUNS,
     app::{
-        inspect,
+        github, inspect,
         settings::{
-            aws, client_tokens, config, digitalocean, error_response, gcp, internal, latitude,
-            operator_token, phoenixnap, secret, verify_gcp_pin,
+            self, aws, client_tokens, config, digitalocean, error_response, gcp, internal,
+            latitude, operator_token, phoenixnap, secret, verify_gcp_pin,
         },
         spend,
     },
@@ -81,6 +82,10 @@ async fn route(request: &mut Request, env: &Env) -> Result<Response, ApiError> {
     if let (Method::Get, ["v1", "runs"]) = (&method, segments.as_slice()) {
         let scope = authorize_reader(request, env)?;
         return inspect::runs(request, env, scope).await;
+    }
+
+    if let (Method::Post, ["v1", "webhooks", "github"]) = (&method, segments.as_slice()) {
+        return github::webhook(request, env).await;
     }
 
     let caller = authenticate(request, env)?;
@@ -234,7 +239,7 @@ async fn body<T: DeserializeOwned>(request: &mut Request) -> Result<T, ApiError>
         .map_err(|error| ApiError::new(ErrorCode::InvalidRequest, error.message))
 }
 
-async fn forward(env: &Env, call: &RunCall) -> Result<Response, ApiError> {
+pub(super) async fn forward(env: &Env, call: &RunCall) -> Result<Response, ApiError> {
     let stub = env
         .durable_object(RUNS)
         .and_then(|namespace| namespace.get_by_name(call.run.as_str()))
@@ -330,6 +335,11 @@ fn health(env: &Env) -> Result<Response, ApiError> {
         needs(ProviderName::Gcp),
         "a class uses GCP, but GCP_SERVICE_ACCOUNT_KEY and GCP_PROJECT are not set",
     );
+    let github_actions = match &parsed {
+        Ok(machines) => settings::github_actions(env, machines)
+            .map(|result| check("github_actions", result.map(drop))),
+        Err(_) => settings::github_configured(env).then_some(false),
+    };
     let config = check("config", parsed.map(drop).map_err(|e| e.message));
     let tokens = check(
         "client_tokens",
@@ -347,7 +357,7 @@ fn health(env: &Env) -> Result<Response, ApiError> {
     };
     let report = HealthReport::new(
         HealthChecks {
-            github_actions: None,
+            github_actions,
             config,
             client_tokens: tokens,
             digitalocean,
