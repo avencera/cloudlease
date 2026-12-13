@@ -22,7 +22,7 @@
 //!   instances in `GCP_PROJECT` alike, and alerts on orphans.
 //!
 //! Each machine class names its provider. Alerts go to the ntfy topic in `NTFY_URL`. The
-//! Worker has its own DigitalOcean token, optional phoenixNAP credentials, an optional
+//! Worker has an optional DigitalOcean token, optional phoenixNAP credentials, an optional
 //! Latitude.sh key and project, optional AWS keys for its own IAM user, optional GCP service
 //! account key pinned to one project, and its own tag prefix, so it cannot touch another
 //! app's resources.
