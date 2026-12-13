@@ -22,8 +22,9 @@
 //!
 //! Everything goes to `/var/log/cloudlease-boot.log`. File contents travel base64-encoded and
 //! every path and argument is single-quoted, so nothing the client sends is parsed by the
-//! shell. User data stays readable through the metadata service, which is why boot data may
-//! hold nothing secret beyond the lease token, which only acts on its own lease.
+//! shell. The metadata service exposes user data. Limit secrets to the lease token,
+//! which only acts on its own lease, and, on GitHub runners, the single-use
+//! just-in-time (JIT) runner configuration.
 
 use std::fmt::Write as _;
 

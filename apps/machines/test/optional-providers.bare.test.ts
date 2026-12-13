@@ -76,6 +76,7 @@ describe("a Worker without phoenixNAP or Latitude.sh credentials and with broken
       gcp: false,
       // the spend report is optional, so an unset operator token is no failure
       operator: null,
+      github_actions: null,
     });
     await expectError(await call("POST", "/v1/runs", CLIENT, runBody({ class: "metal" })), 400, "unknown_class");
   });

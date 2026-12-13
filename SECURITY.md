@@ -5,9 +5,9 @@
 cloudlease deploys two Workers from one workspace, and they share no secrets.
 
 - **`cloudlease-machines`** (`apps/machines`) is trusted. It holds the DigitalOcean,
-  phoenixNAP, Latitude.sh and AWS keys and boots machines with `TrustedBoot` data: files and
-  commands that may carry secrets, read only by the cloud account and the machine. Only
-  client apps holding one of its client tokens can create runs.
+  phoenixNAP, Latitude.sh, GCP and AWS keys and boots machines with `TrustedBoot` data.
+  Client apps need their own client token to create runs. The optional GitHub Actions
+  integration creates runs internally after it verifies a signed job request.
 - **`cloudlease-queue`** (`apps/queue`) is untrusted. It holds only the Vast.ai key, the Modal
   adapter token, its own admin and operator tokens, the bootstrap signing key and pull-only
   registry logins. It rents hosts that must be treated as hostile, so it never holds a
@@ -23,6 +23,69 @@ The type system enforces the boot split. Vast.ai's `CloudProvider` is in the `Un
 and takes only an `UntrustedBoot`: a digest-pinned image, its command, an optional pull-only
 registry login and the four `CLOUDECK_*` bootstrap variables. It has no field for any other
 secret, and a Vast.ai worker profile that names `allowed_secrets` is refused.
+
+## GitHub Actions on public repositories
+
+The [Warpspec workflows](apps/machines/GITHUB_ACTIONS.md) use GitHub-hosted runners by
+default. Keep `allowed_repos: ["praveenperera/warpspec"]` and
+`allowed_actors: ["praveenperera"]`. Give the internal `github-actions` app no entry in
+`CLIENT_TOKENS`. Apply both controls below.
+
+1. The workflow checks the repository, original actor and person who started the current
+   attempt. For a PR, require Praveen's own branch in the same repository, Praveen as
+   author and `required_pr_label: "cloudlease-ci"`. For a manual run, require the
+   `use_cloudlease` boolean. For a version tag, require `CLOUDLEASE_RELEASE_CI=true`.
+   The workflow controls those last two switches. The Worker cannot infer them from
+   the runner labels.
+2. Before parsing JSON, the Worker verifies `X-Hub-Signature-256` with HMAC-SHA256
+   over the raw body bytes and a constant-time comparison. It requires one matching
+   route and an allowed sender. Under `/repos/{owner}/{repo}`, it reads
+   `GET /actions/runs/{id}` to check the run, revision, event, `actor` and
+   `triggering_actor`. It requires `head_repository == repository` and
+   rejects forks. For PRs it also reads `GET /pulls/{number}` and checks that the PR
+   is open, the author is allowed, the head repository matches, `head.sha` equals
+   `workflow_job.head_sha` and the required label is still present.
+   `AllowedWorkflowEvent` cannot represent `pull_request_target`. The Worker rejects it.
+
+For pushes, the workflow run API supplies an unqualified `head_branch`.
+`allowed_push_refs` compares that short name with the configured patterns.
+A branch and a tag with the same short name can both match. Keep the full ref
+check in the workflow. This avoids granting the GitHub App Contents read access.
+
+On public repositories, **Require approval for all outside contributors** is
+the primary gate before assignment. GitHub assigns jobs by matching runner labels. A JIT
+registration accepts one job but does not bind it to the job ID in the webhook.
+Restrict who can change workflows. Never approve untrusted code for a self-hosted
+runner. Review other workflows that can request even a subset of these labels. If you cannot control which jobs
+can match, keep self-hosted runners off for the public repository.
+
+As a second check, `ACTIONS_RUNNER_HOOK_JOB_STARTED` checks the assigned job
+before its first step. It requires an allowed repository, actor and triggering
+actor. It checks `allowed_events` and rejects `pull_request_target`. Push jobs require
+a full `GITHUB_REF` that matches `allowed_push_refs`. For PRs, it also checks the event's
+head repository, author and required label. On a mismatch, the hook terminates the
+runner listener and worker before later steps can run. This check provides
+defense in depth. Keep outside-contributor approval enabled.
+
+Assume a job can read the entire VM. Cloudlease supplies only that runner's single-use
+`encoded_jit_config` and the single-lease token in `/etc/cloudlease/lease.json`.
+The launcher unlinks the JIT file as soon as it reads it, before starting the runner.
+Cloud project readers with instance metadata access can read VM user data.
+Limit GCP `compute.instances.get` and AWS `ec2:DescribeInstanceAttribute` access.
+Root job code can still read the JIT value in cloud-init user data and
+`/proc/*/cmdline`. Isolation depends on each JIT configuration being valid for
+one runner and one job only. Keep shell tracing off. The VM receives no cloud provider
+keys, GitHub App private key, installation token, PAT, webhook secret, `CLIENT_TOKENS`,
+`OPERATOR_TOKEN_SHA256` or other runner's JIT data. GitHub can separately supply a
+job token and workflow secrets. Limit job permissions and keep publishing credentials
+off build jobs.
+
+The launcher checks the architecture-specific SHA-256 of `actions/runner` v2.339.0
+before extraction. Keep `allow_non_spot: false`. Limit concurrent claims with
+`max_concurrent_jobs`, each run's total with the route's `spend_cap_cents` and the
+shared hourly rate with `HOURLY_SPEND_CAP_CENTS`. The hard `max_job_minutes` deadline
+limits even a runner that keeps renewing. A tag sweep checks for orphaned resources
+every five minutes.
 
 ## Rented GPU trust boundary
 

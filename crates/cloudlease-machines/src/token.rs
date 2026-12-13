@@ -128,6 +128,11 @@ impl fmt::Debug for LeaseToken {
 pub struct ClientTokens(BTreeMap<AppName, TokenHash>);
 
 impl ClientTokens {
+    /// Reports whether an application can authenticate with a client token
+    pub fn contains(&self, app: &AppName) -> bool {
+        self.0.contains_key(app)
+    }
+
     /// Parses the `CLIENT_TOKENS` secret: `{ "<app>": "<sha256 hex of its token>" }`
     pub fn parse(json: &str) -> Result<Self, TokenError> {
         serde_json::from_str::<BTreeMap<AppName, TokenHash>>(json)

@@ -41,6 +41,7 @@ mod cloud;
 mod driver;
 mod exec;
 mod gate;
+pub mod github;
 mod http;
 mod rng;
 mod store;

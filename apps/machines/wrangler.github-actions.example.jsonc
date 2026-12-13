@@ -1,0 +1,23 @@
+{
+  // Copy this entry into vars in wrangler.jsonc after setting the GitHub secrets
+  "GITHUB_ACTIONS_CONFIG": {
+    "app": "github-actions",
+    "allowed_repos": ["praveenperera/warpspec"],
+    "allowed_actors": ["praveenperera"],
+    "allowed_events": ["pull_request", "push", "release", "workflow_dispatch"],
+    "required_pr_label": "cloudlease-ci",
+    "allowed_push_refs": ["refs/tags/v*"],
+    "allow_non_spot": false,
+    "max_concurrent_jobs": 18,
+    "max_queue_wait_secs": 3600,
+    "runner_version": "2.339.0",
+    "runner_sha256_x64": "f0838d46be1acab720e7d01fdb60ff7b3b5b6c763c3de9d045aadfcbbb4a1599",
+    "runner_sha256_arm64": "e129f0ffb318df105d5bfe077981e1e064fda500be5e9f115574f490d0e21429",
+    "labels": {
+      "cloudlease-8c": { "class": "gcp-8c", "max_job_minutes": 140, "prepare": { "toolchain": "build-tools" } },
+      "cloudlease-16c": { "class": "gcp-16c", "max_job_minutes": 140, "prepare": { "toolchain": "build-tools" } },
+      "cloudlease-30c": { "class": "gcp-30c", "fallback_classes": ["gcp-32c-n4d"], "max_job_minutes": 140, "prepare": { "toolchain": "build-tools" } },
+      "cloudlease-60c": { "class": "gcp-60c", "fallback_classes": ["gcp-64c-n4d"], "max_job_minutes": 140, "prepare": { "toolchain": "build-tools" } }
+    }
+  }
+}

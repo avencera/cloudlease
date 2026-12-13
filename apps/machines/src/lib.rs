@@ -159,3 +159,23 @@ pub const RUN_FANOUT: usize = 6;
 /// The Worker's build version, such as `0.1.0+0123456789ab`, stamped by `build.rs`: the
 /// package version, the commit, and `-dirty` when tracked files differed from it
 pub const BUILD_VERSION: &str = env!("CLOUDLEASE_BUILD_VERSION");
+
+#[cfg(target_arch = "wasm32")]
+pub use app::GithubJobs;
+
+/// Namespace for the GitHub job coordinator
+pub const GITHUB_JOBS: &str = "GITHUB_JOBS";
+/// One coordinator enforces capacity across repositories
+pub const GITHUB_JOBS_OBJECT: &str = "global";
+/// Optional runner policy and label routes
+pub const GITHUB_ACTIONS_CONFIG: &str = "GITHUB_ACTIONS_CONFIG";
+/// Shared secret for webhook signatures
+pub const GITHUB_WEBHOOK_SECRET: &str = "GITHUB_WEBHOOK_SECRET";
+/// GitHub App issuer
+pub const GITHUB_APP_ID: &str = "GITHUB_APP_ID";
+/// GitHub App signing key
+pub const GITHUB_APP_PRIVATE_KEY: &str = "GITHUB_APP_PRIVATE_KEY";
+/// Alternative fine-grained token
+pub const GITHUB_ACTIONS_TOKEN: &str = "GITHUB_ACTIONS_TOKEN";
+/// Optional GitHub REST endpoint
+pub const GITHUB_API_BASE: &str = "GITHUB_API_BASE";

@@ -2,8 +2,9 @@
 
 use cloudlease_machines::{
     config::{MachineClass, MachinesConfig, ProviderClass},
+    github::{auth::GithubCredentials, config::GithubActionsConfig, webhook::WebhookSecret},
     ids::ClassName,
-    provider::{Optional, Providers},
+    provider::{Optional, ProviderName, Providers},
     token::{ClientTokens, TokenHash},
     wire::{ApiError, ErrorCode},
 };
@@ -18,11 +19,13 @@ use cloudlease_worker::{
     phoenixnap::{self, WorkersPhoenixNap},
 };
 use serde::Serialize;
-use worker::{Env, Response, js_sys::Reflect};
+use wasm_bindgen::JsValue;
+use worker::{Env, Response, Url, js_sys::Reflect};
 
 use crate::{
-    AWS, CLIENT_TOKENS, CONFIG_VAR, DIGITALOCEAN, GATE_CONFIG, GCP, LATITUDE,
-    OPERATOR_TOKEN_SHA256, PHOENIXNAP,
+    AWS, CLIENT_TOKENS, CONFIG_VAR, DIGITALOCEAN, GATE_CONFIG, GCP, GITHUB_ACTIONS_CONFIG,
+    GITHUB_ACTIONS_TOKEN, GITHUB_API_BASE, GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY,
+    GITHUB_WEBHOOK_SECRET, LATITUDE, OPERATOR_TOKEN_SHA256, PHOENIXNAP,
 };
 
 /// Every provider the Worker has credentials for
@@ -284,4 +287,117 @@ pub fn require_provider(env: &Env, name: &ClassName, class: &MachineClass) -> Re
             class.provider.name()
         ),
     ))
+}
+
+/// Fully configured GitHub integration
+pub(super) struct GithubActionsSettings {
+    pub config: GithubActionsConfig,
+    pub credentials: GithubCredentials,
+    pub api_base: String,
+}
+
+pub(super) fn github_secret(env: &Env) -> Result<WebhookSecret, &'static str> {
+    WebhookSecret::parse(&secret(env, GITHUB_WEBHOOK_SECRET).unwrap_or_default())
+        .map_err(|_| "invalid GitHub webhook secret")
+}
+
+pub(super) fn github_configured(env: &Env) -> bool {
+    [
+        GITHUB_ACTIONS_CONFIG,
+        GITHUB_API_BASE,
+        GITHUB_WEBHOOK_SECRET,
+        GITHUB_APP_ID,
+        GITHUB_APP_PRIVATE_KEY,
+        GITHUB_ACTIONS_TOKEN,
+    ]
+    .iter()
+    .any(|name| binding_present(env, name))
+}
+
+fn binding_present(env: &Env, name: &str) -> bool {
+    Reflect::has(env, &JsValue::from_str(name)).unwrap_or(true)
+}
+
+pub(super) fn github_policy(
+    env: &Env,
+    machines: &MachinesConfig,
+) -> Result<GithubActionsConfig, &'static str> {
+    let raw = json_var(env, GITHUB_ACTIONS_CONFIG)
+        .or_else(|| secret(env, GITHUB_ACTIONS_CONFIG))
+        .ok_or("missing GitHub Actions config")?;
+    GithubActionsConfig::parse(&raw, machines).map_err(|_| "invalid GitHub Actions config")
+}
+
+pub(super) fn github_actions(
+    env: &Env,
+    machines: &MachinesConfig,
+) -> Option<Result<GithubActionsSettings, String>> {
+    github_configured(env).then(|| {
+        let config = github_policy(env, machines)?;
+        if client_tokens(env)
+            .map_err(|_| "invalid client tokens")?
+            .contains(&config.app)
+        {
+            return Err("GitHub Actions app cannot have a client token".into());
+        }
+        github_secret(env)?;
+        let credential = |name| {
+            binding_present(env, name)
+                .then(|| secret(env, name).ok_or("invalid GitHub credentials"))
+                .transpose()
+        };
+        let credentials = GithubCredentials::parse(
+            credential(GITHUB_APP_ID)?.as_deref(),
+            credential(GITHUB_APP_PRIVATE_KEY)?.as_deref(),
+            credential(GITHUB_ACTIONS_TOKEN)?.as_deref(),
+        )
+        .map_err(|_| "invalid GitHub credentials")?;
+        let api_base = if binding_present(env, GITHUB_API_BASE) {
+            secret(env, GITHUB_API_BASE).ok_or("invalid GitHub API URL")?
+        } else {
+            "https://api.github.com".into()
+        };
+        let url = Url::parse(&api_base).map_err(|_| "invalid GitHub API URL")?;
+        if !api_base.starts_with("https://")
+            || api_base.ends_with('/')
+            || api_base.trim() != api_base
+            || url.host().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err("invalid GitHub API URL".into());
+        }
+        for provider in config.required_providers(machines) {
+            let configured = match provider {
+                ProviderName::DigitalOcean => digitalocean(env).map(|adapter| adapter.is_some()),
+                ProviderName::PhoenixNap => phoenixnap(env).map(|adapter| adapter.is_some()),
+                ProviderName::Latitude => latitude(env).map(|adapter| adapter.is_some()),
+                ProviderName::Gcp => pinned_gcp(env).map(|adapter| adapter.is_some()),
+                ProviderName::Aws => aws(env).map(|adapter| {
+                    adapter.is_some_and(|aws| {
+                        config
+                            .labels
+                            .values()
+                            .flat_map(|route| route.candidate_classes())
+                            .all(|name| match &machines.classes()[name].provider {
+                                ProviderClass::Aws(instance) => aws.has_region(&instance.region),
+                                _ => true,
+                            })
+                    })
+                }),
+            };
+            if !matches!(configured, Ok(true)) {
+                return Err(format!(
+                    "missing or invalid GitHub runner provider {provider}"
+                ));
+            }
+        }
+        Ok(GithubActionsSettings {
+            config,
+            credentials,
+            api_base,
+        })
+    })
 }

@@ -100,6 +100,7 @@ describe("cloudlease machines in miniflare", () => {
       gcp: true,
       ntfy: true,
       operator: true,
+      github_actions: null,
     });
   });
 
