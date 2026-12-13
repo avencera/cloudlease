@@ -181,14 +181,17 @@ pub struct CliArgs {
 pub enum Command {
     /// Diagnose this binary, its config and both Workers; exits 0 once diagnosed
     Status,
-    /// Measure whole-host CPU use on Linux during a job, locally by default
+    /// Measure Linux host CPU use and save the summary automatically on Cloudlease
     Cpu {
         /// Number of one-second samples
         #[arg(long, default_value = "10")]
         seconds: NonZeroU16,
-        /// Save this window to the current Cloudlease run using the machine's lease file
-        #[arg(long)]
+        /// Require a confirmed save to the current run or exit with an error
+        #[arg(long, conflicts_with = "no_save")]
         save: bool,
+        /// Keep the measurement local and skip lease access
+        #[arg(long)]
+        no_save: bool,
     },
     /// Inspect the machines Worker: machine classes, runs and spend (rent with `homebased
     /// pool`)
@@ -623,7 +626,12 @@ pub fn run(args: CliArgs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> Exi
     if let Command::Cleanup(cleanup) = &command {
         return run_cleanup_command(cleanup, stdout, stderr, json_output);
     }
-    if let Command::Cpu { seconds, save } = command {
+    if let Command::Cpu {
+        seconds,
+        save,
+        no_save,
+    } = command
+    {
         if config.is_some() || context.is_some() {
             return fail(
                 stderr,
@@ -632,18 +640,15 @@ pub fn run(args: CliArgs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> Exi
                 None,
             );
         }
-        let result = cpu::measure(seconds).and_then(|report| {
-            write_report(stdout, json_output, &report, &[])
-                .map_err(|error| CliError::internal(format!("cannot write CPU report: {error}")))?;
-            if save {
-                let receipt = report.save()?;
-                if !json_output {
-                    writeln!(stdout, "Saved for lease {}", receipt.lease_id)
-                        .map_err(|error| CliError::internal(error.to_string()))?;
-                }
-            }
-            Ok(())
-        });
+        let policy = if no_save {
+            cpu::SavePolicy::Local
+        } else if save {
+            cpu::SavePolicy::Required
+        } else {
+            cpu::SavePolicy::Automatic
+        };
+        let result =
+            cpu::measure(seconds).and_then(|report| report.publish(policy, stdout, json_output));
         return match result {
             Ok(()) => ExitClass::Success,
             Err(error) => fail(stderr, json_output, &error, None),

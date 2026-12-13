@@ -2,7 +2,7 @@
 
 use std::{
     fmt::Write as _,
-    fs,
+    fs, io,
     num::{NonZeroU16, NonZeroU64, NonZeroU128, NonZeroUsize},
     path::Path,
     thread,
@@ -15,12 +15,12 @@ use cloudlease_machines::{
     ids::MachineId,
 };
 use reqwest::{blocking::Client, header::CONTENT_TYPE, redirect::Policy};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::{
     CliError,
     config::{Endpoint, Token, ensure_owner_only_file},
-    report::Report,
+    report::{Report, write_report},
 };
 
 fn unavailable(reason: impl std::fmt::Display) -> CliError {
@@ -182,8 +182,96 @@ pub(crate) struct CpuReport {
     peak_memory: Option<Memory>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SavePolicy {
+    Automatic,
+    Local,
+    Required,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum History {
+    Local,
+    NoLease,
+    Saved {
+        lease_id: MachineId,
+    },
+    Unconfirmed {
+        #[serde(serialize_with = "serialize_message")]
+        message: CliError,
+    },
+}
+
+fn serialize_message<S: Serializer>(error: &CliError, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(error)
+}
+
+#[derive(Serialize)]
+struct CpuOutput<'a> {
+    #[serde(flatten)]
+    measurement: &'a CpuReport,
+    history: History,
+}
+
+impl Report for CpuOutput<'_> {
+    fn write_text(&self, out: &mut String) {
+        self.measurement.write_text(out);
+        match &self.history {
+            History::Local => out.push_str("Local only (--no-save)\n"),
+            History::NoLease => out.push_str("Local only (no Cloudlease lease file)\n"),
+            History::Saved { lease_id } => {
+                let _ = writeln!(out, "Saved for lease {lease_id}");
+            }
+            History::Unconfirmed { message } => {
+                let _ = writeln!(out, "Save unconfirmed: {message}");
+            }
+        }
+    }
+}
+
 impl CpuReport {
-    pub(crate) fn save(&self) -> Result<CpuCheck, CliError> {
+    pub(crate) fn publish(
+        &self,
+        policy: SavePolicy,
+        stdout: &mut dyn io::Write,
+        json: bool,
+    ) -> Result<(), CliError> {
+        self.publish_at(Path::new(LEASE_FILE), policy, stdout, json)
+    }
+
+    fn publish_at(
+        &self,
+        path: &Path,
+        policy: SavePolicy,
+        stdout: &mut dyn io::Write,
+        json: bool,
+    ) -> Result<(), CliError> {
+        let history = self
+            .save(path, policy)
+            .unwrap_or_else(|message| History::Unconfirmed { message });
+        let output = CpuOutput {
+            measurement: self,
+            history,
+        };
+        write_report(stdout, json, &output, &[])
+            .map_err(|error| CliError::internal(format!("cannot write CPU report: {error}")))?;
+        if policy == SavePolicy::Required
+            && let History::Unconfirmed { message } = output.history
+        {
+            return Err(message);
+        }
+        Ok(())
+    }
+
+    fn save(&self, path: &Path, policy: SavePolicy) -> Result<History, CliError> {
+        match policy {
+            SavePolicy::Local => return Ok(History::Local),
+            SavePolicy::Automatic if matches!(path.try_exists(), Ok(false)) => {
+                return Ok(History::NoLease);
+            }
+            SavePolicy::Automatic | SavePolicy::Required => {}
+        }
         let millicpus = |cpus: f64| (cpus * 1000.0).round() as u32;
         let window = CpuWindow::try_from(CpuReading {
             logical_cpus: NonZeroU16::try_from(self.logical_cpus)
@@ -199,7 +287,10 @@ impl CpuReport {
                 .map_err(|_| CliError::usage("memory use exceeds the reporting range"))?,
         })
         .map_err(CliError::internal)?;
-        save_window(Path::new(LEASE_FILE), window)
+        let receipt = save_window(path, window)?;
+        Ok(History::Saved {
+            lease_id: receipt.lease_id,
+        })
     }
 }
 
@@ -356,14 +447,13 @@ mod tests {
         thread,
     };
 
-    use cloudlease_machines::cpu::CpuWindow;
     use serde_json::{Value, json};
     use tempfile::NamedTempFile;
 
-    use super::{CliError, CpuReport, Report, Snapshot, sample, save_window};
+    use super::{CliError, CpuReport, Report, SavePolicy, Snapshot, sample};
 
     #[test]
-    fn save_requires_a_receipt_for_the_same_lease_and_window() {
+    fn automatic_save_requires_a_receipt_for_the_same_lease_and_window() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut file = NamedTempFile::new().unwrap();
         let id = "run_0123456789abcdef01234567-1";
@@ -371,13 +461,18 @@ mod tests {
         let lease = json!({"api_base":format!("http://{}", listener.local_addr().unwrap()),
             "lease_id":id, "token":token});
         write!(file, "{lease}").unwrap();
-        let window: CpuWindow = serde_json::from_value(json!({
-            "logical_cpus": 8, "samples": 30, "average_millicpus": 2500,
-            "p90_millicpus": 3100, "peak_millicpus": 4000, "peak_memory_mib": null
-        }))
-        .unwrap();
+        let report = measure_fixture(&["0 0 0 0 0 0 0 0", "100 0 0 100 0 0 0 0"]).unwrap();
+        let window = json!({
+            "logical_cpus": 2, "samples": 1, "average_millicpus": 1000,
+            "p90_millicpus": 1000, "peak_millicpus": 1000, "peak_memory_mib": null
+        });
         let server = thread::spawn(move || {
-            for receipt_id in [id, "run_0123456789abcdef01234567-2"] {
+            for receipt_id in [
+                Some(id),
+                Some(id),
+                Some("run_0123456789abcdef01234567-2"),
+                None,
+            ] {
                 let (stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream);
                 let headers = reader
@@ -396,22 +491,66 @@ mod tests {
                     serde_json::from_slice::<Value>(&body).unwrap(),
                     json!(window)
                 );
+                let Some(receipt_id) = receipt_id else {
+                    // simulate a lost reply after receiving the entire measurement
+                    continue;
+                };
                 let receipt = json!({"lease_id":receipt_id, "window":window, "recorded_at":"2026-12-01T00:00:00Z"}).to_string();
                 write!(reader.into_inner(), "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{receipt}", receipt.len()).unwrap();
             }
         });
-        assert_eq!(
-            save_window(file.path(), window)
-                .unwrap()
-                .lease_id
-                .to_string(),
-            id
-        );
+        let publish = |policy| {
+            let mut out = Vec::new();
+            report
+                .publish_at(file.path(), policy, &mut out, true)
+                .unwrap();
+            let output: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(output["average_busy_cpus"], 1.0);
+            assert!(!output.to_string().contains(token));
+            output["history"].clone()
+        };
+        assert_eq!(publish(SavePolicy::Local), json!({"status":"local"}));
+        for policy in [SavePolicy::Automatic, SavePolicy::Required] {
+            assert_eq!(publish(policy), json!({"status":"saved","lease_id":id}));
+        }
+        assert_eq!(publish(SavePolicy::Automatic)["status"], "unconfirmed");
+        let mut text = Vec::new();
         assert!(matches!(
-            save_window(file.path(), window),
-            Err(CliError::Internal { .. })
+            report.publish_at(file.path(), SavePolicy::Required, &mut text, false),
+            Err(CliError::Unavailable { .. })
         ));
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains("Busy CPUs: 1.0 average"));
+        assert!(text.contains("Save unconfirmed:"));
+        assert!(!text.contains(token));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn missing_or_invalid_lease_keeps_the_measurement_and_only_required_save_fails() {
+        let report = measure_fixture(&["0 0 0 0 0 0 0 0", "100 0 0 100 0 0 0 0"]).unwrap();
+        let file = NamedTempFile::new().unwrap();
+        let missing = file.path().join("missing");
+        let absent = file.path().with_extension("missing");
+        for (path, status) in [
+            (absent.as_path(), "no_lease"),
+            (file.path(), "unconfirmed"),
+            (missing.as_path(), "unconfirmed"),
+        ] {
+            for policy in [SavePolicy::Automatic, SavePolicy::Required] {
+                let mut out = Vec::new();
+                let result = report.publish_at(path, policy, &mut out, true);
+                let output: Value = serde_json::from_slice(&out).unwrap();
+                assert_eq!(output["peak_busy_cpus"], 1.0);
+                if policy == SavePolicy::Required {
+                    assert!(matches!(result, Err(CliError::Usage { .. })));
+                    assert_eq!(output["history"]["status"], "unconfirmed");
+                } else {
+                    result.unwrap();
+                    assert_eq!(output["history"]["status"], status);
+                }
+            }
+        }
     }
 
     fn measure_fixture(rows: &[&str]) -> Result<CpuReport, CliError> {

@@ -212,7 +212,7 @@ describe("cloudlease machines in miniflare", () => {
     await expectError(await call("GET", `/v1/leases/${first.lease_id}`, OTHER_CLIENT), 404, "lease_not_found");
   });
 
-  it("keeps only the last 16 CPU checks and never renews a lease to record one", async () => {
+  it("keeps only the last 200 CPU checks and never renews a lease to record one", async () => {
     const run = await createRun();
     const lease = await createMachine(run, "hb-cpu");
     const token = leaseToken("hb-cpu");
@@ -229,7 +229,7 @@ describe("cloudlease machines in miniflare", () => {
       await call("POST", path, token, { ...reading, samples: 1, p90_millicpus: 6000 }), 400, "invalid_request",
     );
     await expectError(await call("POST", path, token, { ...reading, samples: 9 }), 400, "invalid_request");
-    for (let samples = 10; samples <= 26; samples++) {
+    for (let samples = 10; samples <= 210; samples++) {
       const saved = await call("POST", path, token, { ...reading, samples });
       expect(saved.status).toBe(201);
       expect(await saved.json()).toMatchObject({ lease_id: lease.lease_id, window: { ...reading, samples } });
@@ -242,8 +242,8 @@ describe("cloudlease machines in miniflare", () => {
     expect(await own.json()).toMatchObject({
       runs: expect.arrayContaining([expect.objectContaining({
         run_id: run.run_id,
-        cpu_checks: Array.from({ length: 16 }, (_, index) => expect.objectContaining({
-          lease_id: lease.lease_id, recorded_at: expect.any(String), window: { ...reading, samples: 26 - index },
+        cpu_checks: Array.from({ length: 200 }, (_, index) => expect.objectContaining({
+          lease_id: lease.lease_id, recorded_at: expect.any(String), window: { ...reading, samples: 210 - index },
         })),
       })]),
     });
