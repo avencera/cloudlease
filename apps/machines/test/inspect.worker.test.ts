@@ -2,7 +2,7 @@
 
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeDigitalOcean } from "../../../tests/worker/test/fake-digitalocean";
 import { FakeEc2 } from "./fake-ec2";
 import { FakeGcp } from "./fake-gcp";
@@ -312,14 +312,18 @@ describe("the inspection routes", () => {
 
     expect(ids(await runs(OPERATOR, "?state=active"))).not.toContain(run.run_id);
 
-    const since = new Date(Date.now() - HOUR).toISOString();
-    const all = await runs(OPERATOR, `?state=all&since=${encodeURIComponent(since)}`);
-    expect(all.filter).toEqual({ state: "all", since });
-    expect(all.runs.find((candidate) => candidate.run_id === run.run_id)).toMatchObject({
-      state: "released",
-      live_machines: 0,
-      ended_at: expect.any(String),
-    });
+    const since = new Date(Date.now() - HOUR);
+    for (const milliseconds of [0, 123]) {
+      since.setUTCMilliseconds(milliseconds);
+      const all = await runs(OPERATOR, `?state=all&since=${encodeURIComponent(since.toISOString())}`);
+      assert(all.filter.state === "all");
+      expect(Date.parse(all.filter.since)).toBe(since.getTime());
+      expect(all.runs.find((candidate) => candidate.run_id === run.run_id)).toMatchObject({
+        state: "released",
+        live_machines: 0,
+        ended_at: expect.any(String),
+      });
+    }
     // state=all without since looks back a day
     expect(ids(await runs(CLIENT, "?state=all"))).toContain(run.run_id);
   });
