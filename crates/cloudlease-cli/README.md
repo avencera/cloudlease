@@ -88,8 +88,8 @@ busiest phase before changing the machine size.
   The mean uses CPU time over the whole window. The p90 is the value at or
   below which at least 90% of samples fall. The peak is the busiest sample.
   I/O wait and time taken by the hypervisor (steal) are shown separately.
-  If Linux adjusts its I/O wait counter downward, the check counts no new
-  wait time for that interval and reports the wait percentage as unavailable.
+  If Linux moves time between idle and I/O wait and either counter drops,
+  the check uses their combined time and marks the wait percentage unavailable.
 - **Peak host RAM** is the largest sampled difference between total and
   available memory. Missing readings give an unavailable peak. Short spikes
   can fall between samples.

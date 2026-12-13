@@ -82,7 +82,7 @@ impl Snapshot {
             Some(user),
             Some(nice),
             Some(system),
-            Some(idle),
+            idle,
             iowait,
             Some(irq),
             Some(softirq),
@@ -96,14 +96,19 @@ impl Snapshot {
             return Err(unavailable("CPU counter decreased"));
         };
         let busy = user + nice + system + irq + softirq;
-        // linux can correct iowait downward. Count no new wait ticks for that interval
-        // and withhold the wait percentage for the whole window
-        let total = NonZeroU128::new(busy + idle + iowait.unwrap_or_default() + steal)
+        // the kernel can move ticks between idle and iowait, so take their combined
+        // delta and withhold the wait percentage if either counter went backwards
+        let inactive =
+            |snapshot: &Self| u128::from(snapshot.ticks[3]) + u128::from(snapshot.ticks[4]);
+        let idle_and_wait = inactive(self)
+            .checked_sub(inactive(before))
+            .ok_or_else(|| unavailable("combined idle and I/O wait time decreased"))?;
+        let total = NonZeroU128::new(busy + idle_and_wait + steal)
             .ok_or_else(|| unavailable("CPU counters did not advance"))?;
         Ok(Interval {
             busy,
             total,
-            iowait,
+            iowait: idle.and(iowait),
             steal,
         })
     }
@@ -496,16 +501,15 @@ mod tests {
     }
 
     #[test]
-    fn a_linux_iowait_correction_keeps_busy_time_but_marks_wait_unavailable() {
-        let report = measure_fixture(&[
-            "100 0 0 0 100 0 0 0",
-            "200 0 0 100 99 0 0 0",
-            "300 0 0 190 109 0 0 0",
-        ])
-        .unwrap();
-        assert_eq!(report.average_busy_cpus, 1.0);
-        assert_eq!(report.peak_busy_cpus, 1.0);
-        assert!(serde_json::to_value(&report).unwrap()["iowait_percent"].is_null());
+    fn reclassifying_idle_and_wait_time_keeps_the_cpu_denominator() {
+        for middle in ["200 0 0 250 50 0 0 0", "200 0 0 50 250 0 0 0"] {
+            let report =
+                measure_fixture(&["100 0 0 100 100 0 0 0", middle, "300 0 0 300 100 0 0 0"])
+                    .unwrap();
+            assert_eq!(report.average_busy_cpus, 1.0);
+            assert_eq!(report.peak_busy_cpus, 1.0);
+            assert!(serde_json::to_value(&report).unwrap()["iowait_percent"].is_null());
+        }
     }
 
     #[test]
