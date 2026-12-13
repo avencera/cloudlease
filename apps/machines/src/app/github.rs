@@ -4,6 +4,8 @@ mod client;
 #[expect(missing_docs, reason = "worker-rs generates undocumented Wasm exports")]
 mod jobs;
 
+use crate::{GATE, GATE_OBJECT};
+use cloudlease_core::capacity::{AcquireDecision, CapacityLimit, decide_acquire};
 use cloudlease_machines::{
     alert::{Alert, Priority},
     config::MachinesConfig,
@@ -12,22 +14,24 @@ use cloudlease_machines::{
         boot::{build_machine_request, build_run_request},
         jobs::{
             Admission, Assignment, Claim, Cleanup, CleanupFailure, Deletion, JobCompletionReason,
-            Registration, RunnerKey, RunnerState,
+            LeaseOutcome, Registration, RunnerKey, RunnerState, retry_backoff,
         },
         policy::{
-            CompletedWebhookDecision, MatchedJob, PrPolicyDecision, QueuedWebhookDecision,
-            RunPolicyDecision, evaluate_completed_webhook, evaluate_pull_request,
-            evaluate_queued_webhook, evaluate_workflow_run,
+            CompletedWebhookDecision, MatchedJob, PolicyRejectReason, PrPolicyDecision,
+            QueuedWebhookDecision, RunPolicyDecision, evaluate_completed_webhook,
+            evaluate_pull_request, evaluate_queued_webhook, evaluate_workflow_run,
         },
         types::runner_name,
         webhook::{GithubWebhookEvent, WorkflowJobAction, authenticated_settings, parse_webhook},
     },
-    ids::{ClassName, MachineId, RunId},
+    ids::{AppName, ClassName, MachineId, RunId},
+    money::MicroUsd,
     wire::{
         ApiError, Caller, ErrorCode, LeaseState, ReleaseRunRequest, RunAction, RunCall,
         RunReleaseReason, RunState,
     },
 };
+use cloudlease_worker::capacity::CapacityClient;
 use cloudlease_worker::{http::json_response, runtime::now};
 use futures_util::StreamExt;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -106,10 +110,15 @@ pub(super) async fn webhook(request: &mut Request, env: &Env) -> Result<Response
     };
     match payload.action {
         WorkflowJobAction::InProgress if settings.config.allowed_repos.contains(&delivery.repo) => {
-            jobs::send::<()>(env, "in-progress", &delivery)
+            let tracked = jobs::send::<bool>(env, "in-progress", &delivery)
                 .await
                 .map_err(internal)?;
-            return status(200, "assigned").map_err(internal);
+            return if tracked {
+                status(200, "assigned")
+            } else {
+                status(202, "ignored")
+            }
+            .map_err(internal);
         }
         WorkflowJobAction::Completed => {
             if let CompletedWebhookDecision::TrackOrRelease { .. } =
@@ -142,7 +151,11 @@ pub(super) async fn webhook(request: &mut Request, env: &Env) -> Result<Response
     status(202, "ignored").map_err(internal)
 }
 
+const MAX_PROVISIONS_PER_ALARM: usize = 4;
+
 struct Pipeline<'a> {
+    client: GithubClient<'a>,
+    runs: Runs<'a>,
     env: &'a Env,
     machines: &'a MachinesConfig,
     settings: &'a GithubActionsSettings,
@@ -174,7 +187,10 @@ struct FailureCode {
 }
 
 enum Stop {
-    Rejected,
+    Rejected(PolicyRejectReason),
+    Api(GithubClientError),
+    RegistrationFailed(GithubClientError),
+    Capacity,
     Observed,
     Uncertain(Duration),
     Failed,
@@ -185,7 +201,7 @@ impl From<GithubClientError> for Stop {
     fn from(error: GithubClientError) -> Self {
         match error {
             GithubClientError::Transient(delay) => Self::Retry(delay),
-            GithubClientError::Permanent => Self::Failed,
+            error => Self::Api(error),
         }
     }
 }
@@ -196,7 +212,11 @@ struct Candidate {
     attempts: u16,
 }
 
-impl Pipeline<'_> {
+struct Runs<'a> {
+    env: &'a Env,
+    app: &'a AppName,
+}
+impl Runs<'_> {
     async fn run<T: DeserializeOwned>(
         &self,
         id: &RunId,
@@ -204,7 +224,7 @@ impl Pipeline<'_> {
     ) -> Result<T, ErrorCode> {
         let call = RunCall {
             run: id.clone(),
-            caller: Caller::Client(self.settings.config.app.clone()),
+            caller: Caller::Client(self.app.clone()),
             action,
         };
         let mut response = forward(self.env, &call)
@@ -232,9 +252,11 @@ impl Pipeline<'_> {
             Err(code) => Err(code),
         }
     }
+}
 
+impl Pipeline<'_> {
     async fn delete(&self, registration: &Registration) -> Result<Deletion, GithubClientError> {
-        let client = GithubClient(&self.settings.api_base);
+        let client = &self.client;
         let token = client
             .resolve_token(
                 &self.settings.credentials,
@@ -273,7 +295,7 @@ impl Pipeline<'_> {
             .await?
         {
             let failure = match &item.action {
-                Cleanup::Release(run) => match self.release(run).await {
+                Cleanup::Release(run) => match self.runs.release(run).await {
                     Ok(()) => {
                         self.jobs
                             .apply(config, false, |jobs, _| jobs.confirm_release(run))
@@ -289,14 +311,12 @@ impl Pipeline<'_> {
                     match self.delete(reg).await {
                         Ok(result) => {
                             self.jobs
-                                .apply(config, false, |jobs, at| {
-                                    jobs.confirm_delete(reg, result, at)
-                                })
+                                .apply(config, false, |jobs, _| jobs.confirm_delete(reg, result))
                                 .await?;
                             continue;
                         }
                         Err(GithubClientError::Transient(delay)) => CleanupFailure::Retry(delay),
-                        Err(GithubClientError::Permanent) => CleanupFailure::Permanent,
+                        Err(_) => CleanupFailure::Permanent,
                     }
                 }
             };
@@ -313,15 +333,8 @@ impl Pipeline<'_> {
                     }
                     _ => "Check GitHub Actions credentials and remove unused runner registrations.",
                 };
-                super::alerts::notify(
-                    self.env,
-                    &Alert {
-                        title: "GitHub runner cleanup failed".into(),
-                        message: message.into(),
-                        priority: Priority::Default,
-                    },
-                )
-                .await;
+                self.notify("GitHub runner cleanup failed", message.into())
+                    .await;
             }
         }
         Ok(())
@@ -334,12 +347,13 @@ impl Pipeline<'_> {
             .apply(config, false, |jobs, _| {
                 jobs.runners()
                     .filter(|(_, r)| !matches!(r.state, RunnerState::Provisioning { .. }))
-                    .map(|(key, r)| (key, r.run_id.clone()))
+                    .map(|(key, r)| (key, r.clone()))
                     .collect::<Vec<_>>()
             })
             .await?;
-        for (key, ref run) in active {
-            let ended = match self.run::<Run>(run, RunAction::Read).await {
+        for (key, runner) in active {
+            let run = &runner.run_id;
+            let ended = match self.runs.run::<Run>(run, RunAction::Read).await {
                 Ok(view) => {
                     view.state != RunState::Open
                         || view.machines.iter().any(|l| {
@@ -351,23 +365,64 @@ impl Pipeline<'_> {
             if !ended {
                 continue;
             }
+            let mut outcome = LeaseOutcome::Ended;
+            if let RunnerState::Busy { job_id, .. } = runner.state {
+                let live = async {
+                    let token = self
+                        .client
+                        .resolve_token(
+                            &self.settings.credentials,
+                            &runner.repo,
+                            runner.installation_id,
+                            now(),
+                        )
+                        .await?;
+                    self.client
+                        .get_workflow_job(&token, &runner.repo, job_id)
+                        .await?
+                        .current(job_id)
+                        .ok_or(GithubClientError::InvalidResponse)
+                }
+                .await;
+                match live {
+                    Ok(LiveJob::Queued) => outcome = LeaseOutcome::Queued(job_id),
+                    Ok(LiveJob::Other) | Err(_) => {
+                        worker::console_warn!("Cannot verify ended GitHub job {job_id}");
+                        outcome = LeaseOutcome::Unverified;
+                    }
+                    Ok(LiveJob::Running(_) | LiveJob::Completed(_)) => {}
+                }
+            }
             self.jobs
-                .apply(config, false, |jobs, at| jobs.reconcile_ended(key, at))
+                .apply(config, false, |jobs, at| {
+                    jobs.reconcile_ended(key, outcome, at)
+                })
                 .await?;
         }
-        self.jobs
+        let expired = self
+            .jobs
             .apply(config, false, |jobs, at| jobs.expire_stale(at))
             .await?;
+        for (id, repo) in expired.deferred {
+            self.notify(
+                "GitHub queue expired",
+                format!("{repo} job {id} expired before pickup"),
+            )
+            .await;
+        }
         self.cleanup().await?;
-        while let Some(Claim {
-            job_id,
-            pending,
-            run_id,
-        }) = self
-            .jobs
-            .apply(config, false, |jobs, at| jobs.claim(at))
-            .await?
-        {
+        for _ in 0..MAX_PROVISIONS_PER_ALARM {
+            let Some(Claim {
+                job_id,
+                pending,
+                run_id,
+            }) = self
+                .jobs
+                .apply(config, false, |jobs, at| jobs.claim(at))
+                .await?
+            else {
+                break;
+            };
             if let Some(job) = pending.matched(job_id, config) {
                 self.provision(
                     job,
@@ -379,16 +434,31 @@ impl Pipeline<'_> {
                 )
                 .await?;
             } else {
-                self.stop((job_id, pending.attempts), Stop::Rejected)
-                    .await?;
+                self.stop(
+                    (job_id, pending.attempts),
+                    Stop::Rejected(PolicyRejectReason::RouteRemoved),
+                )
+                .await?;
             }
             self.cleanup().await?;
         }
         Ok(())
     }
 
+    async fn notify(&self, title: &str, message: String) {
+        super::alerts::notify(
+            self.env,
+            &Alert {
+                title: title.into(),
+                message,
+                priority: Priority::Default,
+            },
+        )
+        .await;
+    }
+
     async fn authorize(&self, job: &MatchedJob, attempt: u16) -> Result<JitConfigResponse, Stop> {
-        let client = GithubClient(&self.settings.api_base);
+        let client = &self.client;
         let config = &self.settings.config;
         let token = client
             .resolve_token(
@@ -401,19 +471,17 @@ impl Pipeline<'_> {
         let run = client
             .get_workflow_run(&token, &job.repo, job.run_id)
             .await?;
-        if run.triggering_actor.is_none() {
-            return Err(Stop::Rejected);
-        }
         match evaluate_workflow_run(config, job, &run) {
-            RunPolicyDecision::Reject(_) => return Err(Stop::Rejected),
+            RunPolicyDecision::Reject(reason) => return Err(Stop::Rejected(reason)),
             RunPolicyDecision::NeedsPullRequestCheck { pr_number } => {
                 let pr = client
                     .get_pull_request(&token, &job.repo, pr_number)
                     .await?;
-                if pr.number != pr_number
-                    || evaluate_pull_request(config, job, &pr) != PrPolicyDecision::Allow
-                {
-                    return Err(Stop::Rejected);
+                if pr.number != pr_number {
+                    return Err(Stop::Api(GithubClientError::InvalidResponse));
+                }
+                if let PrPolicyDecision::Reject(reason) = evaluate_pull_request(config, job, &pr) {
+                    return Err(Stop::Rejected(reason));
                 }
             }
             RunPolicyDecision::Allow => {}
@@ -423,7 +491,11 @@ impl Pipeline<'_> {
                 .get_workflow_job(&token, &job.repo, job.job_id)
                 .await?;
             let key = (job.job_id, attempt);
-            match current.current(job.job_id).ok_or(Stop::Failed)? {
+            match current
+                .current(job.job_id)
+                .ok_or(Stop::Api(GithubClientError::InvalidResponse))?
+            {
+                LiveJob::Other => return Err(Stop::Retry(Duration::ZERO)),
                 LiveJob::Queued => {}
                 status => {
                     self.jobs
@@ -431,7 +503,7 @@ impl Pipeline<'_> {
                             jobs.discard(key);
                             match status {
                                 LiveJob::Running(a) => {
-                                    jobs.in_progress(job.job_id, &job.repo, &a, at)
+                                    jobs.in_progress(job.job_id, &job.repo, &a, at);
                                 }
                                 LiveJob::Completed(a) => jobs.complete(
                                     job.job_id,
@@ -440,13 +512,31 @@ impl Pipeline<'_> {
                                     at,
                                     JobCompletionReason::JobNoLongerQueued,
                                 ),
-                                LiveJob::Queued => unreachable!(),
+                                LiveJob::Queued | LiveJob::Other => unreachable!(),
                             }
                         })
                         .await
                         .map_err(|_| Stop::Failed)?;
                     return Err(Stop::Observed);
                 }
+            }
+        }
+        // the gate still decides admission if capacity changes during registration
+        let class = self
+            .machines
+            .class_for(&config.app, &job.route.class)
+            .map_err(|_| Stop::Capacity)?;
+        if let Ok(gate) = CapacityClient::connect(self.env, GATE, GATE_OBJECT)
+            && let Ok(snapshot) = gate.snapshot().await
+            && let Ok(limit) = CapacityLimit::new(snapshot.limit, u16::MAX)
+        {
+            let held = snapshot
+                .permits
+                .iter()
+                .map(|p| u64::from(p.units.get()))
+                .sum();
+            if decide_acquire(None, held, class.gate_units, limit) == AcquireDecision::Exhausted {
+                return Err(Stop::Capacity);
             }
         }
         client
@@ -456,36 +546,78 @@ impl Pipeline<'_> {
                 &JitConfigRequest::new(config, job, attempt),
             )
             .await
-            .map_err(|error| {
-                Stop::Uncertain(match error {
-                    GithubClientError::Transient(delay) => delay,
-                    GithubClientError::Permanent => Duration::from_secs(900),
-                })
+            .map_err(|error| match error {
+                GithubClientError::Transient(delay) => Stop::Uncertain(delay),
+                error => Stop::RegistrationFailed(error),
             })
     }
 
     async fn stop(&self, key: RunnerKey, reason: Stop) -> worker::Result<()> {
-        self.jobs
-            .apply(&self.settings.config, false, |jobs, at| match reason {
-                Stop::Observed => {}
-                Stop::Rejected => jobs.reject(key, at),
-                Stop::Retry(delay) => {
-                    jobs.discard(key);
-                    jobs.defer(key, delay, at)
+        let delay = retry_backoff(key.1);
+        let id = key.0;
+        let alert = self
+            .jobs
+            .apply(&self.settings.config, false, |jobs, at| {
+                match reason {
+                    Stop::Observed => {}
+                    Stop::Rejected(reason) => {
+                        worker::console_warn!("GitHub job {id} rejected: {reason:?}");
+                        jobs.reject(key, at)
+                    }
+                    Stop::Api(ref error) | Stop::RegistrationFailed(ref error) => {
+                        worker::console_error!(
+                            "GitHub API error for job {id}: {}",
+                            error.description()
+                        );
+                        if matches!(reason, Stop::Api(_)) {
+                            jobs.discard(key)
+                        }
+                        jobs.defer(key, delay, at);
+                        return jobs.alert_api_once(key);
+                    }
+                    Stop::Retry(after) => {
+                        jobs.discard(key);
+                        jobs.defer(key, delay.max(after), at)
+                    }
+                    Stop::Uncertain(after) => jobs.defer(key, delay.max(after), at),
+                    Stop::Capacity => {
+                        jobs.discard(key);
+                        jobs.defer(key, delay, at)
+                    }
+                    Stop::Failed | Stop::Stockout => jobs.defer(key, delay, at),
                 }
-                Stop::Uncertain(delay) => jobs.defer(key, delay, at),
-                Stop::Failed => jobs.defer(key, Duration::from_secs(900), at),
-                Stop::Stockout => jobs.defer(key, Duration::from_secs(60), at),
+                None
             })
+            .await?;
+        if let Some(repo) = alert {
+            self.notify(
+                "GitHub runner authorization failed",
+                format!(
+                    "Check GitHub settings for {repo} job {id}. Will retry until queue expiry."
+                ),
+            )
             .await
+        }
+        Ok(())
     }
 
     async fn provision(&self, job: MatchedJob, mut candidate: Candidate) -> worker::Result<()> {
         let key = (job.job_id, candidate.attempts);
         let config = &self.settings.config;
+        let class = self
+            .machines
+            .class_for(&config.app, &candidate.class)
+            .map_err(|_| "invalid GitHub route")?;
+        let cap = job
+            .route
+            .spend_cap_cents
+            .and_then(|c| MicroUsd::from_cents(c.get()))
+            .unwrap_or(self.machines.run_spend_cap);
+        if class.needs_raised_cap || class.billing.minimum(class.price_per_hour) > cap {
+            return self.stop(key, Stop::Capacity).await;
+        }
         let jit = match self.authorize(&job, candidate.attempts).await {
             Ok(jit) => jit,
-            Err(Stop::Failed) => return self.stop(key, Stop::Rejected).await,
             Err(reason) => return self.stop(key, reason).await,
         };
         if !self
@@ -497,10 +629,6 @@ impl Pipeline<'_> {
         {
             return Ok(());
         }
-        let class = self
-            .machines
-            .class_for(&config.app, &candidate.class)
-            .map_err(|_| "invalid GitHub route")?;
         // the payload is provider independent, and Run preflights it for each candidate
         let Ok(machine) =
             build_machine_request(config, &job, jit.encoded_jit_config, &class.provider)
@@ -511,9 +639,10 @@ impl Pipeline<'_> {
             let run = &candidate.run;
             let create =
                 build_run_request(config, &job, &candidate.class, candidate.attempts, now());
-            let result = match self.run::<Run>(run, RunAction::Create(create)).await {
+            let result = match self.runs.run::<Run>(run, RunAction::Create(create)).await {
                 Ok(_) => {
-                    self.run::<Lease>(run, RunAction::CreateMachine(machine.clone()))
+                    self.runs
+                        .run::<Lease>(run, RunAction::CreateMachine(machine.clone()))
                         .await
                 }
                 Err(code) => Err(code),
@@ -524,7 +653,7 @@ impl Pipeline<'_> {
                 {
                     self.jobs
                         .apply(config, false, |jobs, _| {
-                            jobs.mark_provisioned(key, lease.lease_id, now())
+                            jobs.mark_provisioned(key, lease.lease_id)
                         })
                         .await?;
                     return Ok(());
@@ -538,12 +667,12 @@ impl Pipeline<'_> {
                     Stop::Stockout
                 }
                 Err(ErrorCode::SpendCapReached | ErrorCode::Busy | ErrorCode::Internal) => {
-                    Stop::Uncertain(Duration::from_secs(30))
+                    Stop::Uncertain(Duration::ZERO)
                 }
                 _ => Stop::Failed,
             };
             if matches!(reason, Stop::Stockout)
-                && self.release(run).await.is_ok()
+                && self.runs.release(run).await.is_ok()
                 && let Some((class, run)) = self
                     .jobs
                     .apply(config, false, |jobs, _| jobs.next_candidate(key))

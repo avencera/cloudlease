@@ -56,7 +56,9 @@ receive.
 `cloudlease-machines` can start a Linux Spot VM for one GitHub Actions job. A signed
 webhook queues the request. An alarm checks GitHub policy and gets a
 just-in-time (JIT) runner configuration. If a class is out of stock, it tries the next
-Spot class in order. The Worker tracks which VM actually ran each job and retries failed releases.
+Spot class in order. The Worker checks up to four new claims per alarm. It checks
+GitHub before replacing a lost runner and retries pending machine releases even
+when the integration is disabled.
 
 The [Warpspec setup and workflows](apps/machines/GITHUB_ACTIONS.md) keep jobs on GitHub
 by default. Only Praveen can opt in. Forks cannot request machines. Read the

@@ -313,6 +313,12 @@ pub(super) fn github_actions(
 ) -> Option<Result<GithubActionsSettings, String>> {
     github_configured(env).then(|| {
         let config = github_policy(env, machines)?;
+        if client_tokens(env)
+            .map_err(|_| "invalid client tokens")?
+            .contains(&config.app)
+        {
+            return Err("GitHub Actions app cannot have a client token".into());
+        }
         github_secret(env)?;
         let credential = |name| {
             binding_present(env, name)

@@ -241,10 +241,14 @@ enum JobStatus {
     Queued,
     InProgress,
     Completed,
+    #[serde(other)]
+    Other,
 }
 
 /// Live workflow job and its actual assignment
 pub enum LiveJob {
+    /// GitHub has not yet reported an actionable status
+    Other,
     /// Still awaiting a runner
     Queued,
     /// Already executing
@@ -261,6 +265,7 @@ impl WorkflowJobStatus {
         }
         let assignment = Assignment::parse(self.runner_name.as_deref(), self.runner_id);
         Some(match self.status {
+            JobStatus::Other => LiveJob::Other,
             JobStatus::Queued => LiveJob::Queued,
             JobStatus::InProgress => LiveJob::Running(assignment),
             JobStatus::Completed => LiveJob::Completed(assignment),

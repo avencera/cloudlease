@@ -16,7 +16,8 @@ A single-use registration does not reserve that runner for a specific job ID.
    If a queued delivery returns `500` or `queue_full`, fix the error or wait for
    capacity. Open the GitHub App or repository webhook settings. Under
    **Advanced → Recent deliveries**, select the failed delivery and click **Redeliver**.
-3. The alarm takes the oldest ready jobs up to the concurrency limit. It checks
+3. Each alarm claims up to four ready jobs, oldest first. If more jobs can start,
+   the next alarm runs immediately. Each alarm uses one installation token per repository. It checks
    the workflow run, the live PR when applicable, and the job's queued status.
    It requests a single-use registration for each attempt.
 4. A `Run` object reserves hourly capacity and starts one Spot VM. The launcher
@@ -27,16 +28,22 @@ A single-use registration does not reserve that runner for a specific job ID.
    runner name and registration from `in_progress` and `completed`. The alarm
    releases the VM that ran the job. For cancellation without an assignment,
    it first asks GitHub to delete the idle registration. A busy VM stays up.
-   After ten minutes without pickup, the Worker checks the registration and
-   the launcher stops an idle runner. The Worker checks a busy response again
-   after two minutes. If registration fails, it can find the runner by name.
+   The VM stops an idle runner ten minutes after `run.sh` starts. The coordinator checks
+   pickup 15 minutes after the claim to allow for boot time. If creation is
+   uncertain, it checks the registration by ID or name before release. A busy
+   runner supplies no free capacity, even if the assignment event is missing.
    Permanent GitHub cleanup errors send one alert. Release retries continue independently.
-   The Worker saves release requests and retries them until the run confirms.
+   The Worker retries saved machine releases even if you remove GitHub settings.
 6. The alarm checks active leases and recovers abandoned claims after five
-   minutes. If a VM fails before assignment, the Worker checks GitHub again.
+   minutes. If a busy VM ends, the Worker checks whether GitHub queued the job again.
    A still-queued job can retry from the first Spot class until its original
    queue deadline. Each retry gets a new runner name. Heartbeat expiry and
    the hard deadline limit VM lifetime. A five-minute sweep removes orphans.
+
+Capacity and API failures delay retries by 60, 120, 240 and then 300 seconds.
+A longer GitHub rate limit takes precedence. Policy rejections stop retries.
+The Worker sends one ntfy alert for a GitHub setup error and one if a job
+exceeds its queue deadline.
 
 ## Register the GitHub App
 
@@ -100,10 +107,12 @@ digests for `actions/runner` v2.339.0. Keep `allow_non_spot` false and check
 `allowed_repos`, `allowed_actors`, `required_pr_label` and `allowed_push_refs`
 against the workflow rules below.
 
-For Warpspec, add `"prepare": {"toolchain": "build-tools"}` to both the
+The example sets `"prepare": {"toolchain": "build-tools"}` on both the
 `cloudlease-64c` and `cloudlease-32c` routes. This installs Git and the native
 build tools before checkout. Keep the workflow's pinned Rust setup step so
-the runner user gets its own toolchain. Use Ubuntu images with Python 3.
+the runner user gets its own toolchain. Use Ubuntu images with Python 3 and procps.
+Push events require at least one allowed ref. The Worker only advertises
+`x64` or `arm64` when all candidate classes guarantee that architecture.
 
 Each secret update can publish a Worker version. Health can return 503 until the
 configuration and all required secrets are present. From `apps/machines`, deploy
@@ -132,8 +141,8 @@ the full limit is free and the primary classes are available.
 | `cloudlease-64c` | `gcp-64c-n4d` at $1.10/hour | `gcp-60c` at $1.15, then `aws-64c-x86` at $3.63/hour | 10 CI or release builds at $11/hour |
 | `cloudlease-32c` | `gcp-32c-n4d` at $0.60/hour | `gcp-30c` at $0.60, then `aws-32c-x86` at $1.83/hour | All 18 audit shards at $10.80/hour |
 
-The example allows 18 concurrent jobs. A lower `max_concurrent_jobs`, other runs,
-or costlier fallback classes can force jobs to wait. Set `max_pending_jobs` and
+The example allows 18 concurrent jobs and a 3,600-second queue wait. A lower
+`max_concurrent_jobs`, other runs or costlier fallback classes can force jobs to wait. Set `max_pending_jobs` and
 `max_queue_wait_secs` for bursts (defaults 32 jobs and 1,800 seconds). Set each
 route's optional `spend_cap_cents` for a tighter per-run budget. The example sets
 `max_job_minutes` to 140 on the 32-core and 64-core routes. This gives the
@@ -155,7 +164,8 @@ lists go to the job outputs.
 ### CI and soundness audit
 
 In `ci.yml`, set `on` and `concurrency` as follows. This keeps the existing
-`run_soundness_audit` input. Label changes start a new run with the new selection.
+`run_soundness_audit` input. Only changes to the `cloudlease-ci` label
+start the CI jobs again.
 
 ```yaml
 on:
@@ -177,7 +187,9 @@ on:
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || (github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id)) || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'pull_request' &&
+        (!github.event.label || github.event.label.name == 'cloudlease-ci') }}
 ```
 
 In `soundness-audit.yml`, set `on` and `concurrency` as follows. It keeps the reusable
@@ -199,7 +211,9 @@ on:
 
 concurrency:
   group: soundness-audit-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'pull_request' &&
+        (!github.event.label || github.event.label.name == 'cloudlease-ci') }}
 ```
 
 Paste this job under `jobs` in **both** files. The first output selects 64 cores
@@ -207,7 +221,10 @@ for CI. The second selects 32 cores for the audit.
 
 ```yaml
   choose-runner:
-    runs-on: ubuntu-latest
+    if: >-
+      (github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
+      github.event.label.name == 'cloudlease-ci'
+    runs-on: ubuntu-24.04
     permissions: {}
     outputs:
       runs-on: ${{ steps.pick.outputs.ci }}
@@ -229,8 +246,8 @@ for CI. The second selects 32 cores for the audit.
             echo 'ci=["self-hosted","linux","cloudlease-64c"]' >> "$GITHUB_OUTPUT"
             echo 'audit=["self-hosted","linux","cloudlease-32c"]' >> "$GITHUB_OUTPUT"
           else
-            echo 'ci=["ubuntu-latest"]' >> "$GITHUB_OUTPUT"
-            echo 'audit=["ubuntu-latest"]' >> "$GITHUB_OUTPUT"
+            echo 'ci=["ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
+            echo 'audit=["ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
           fi
 ```
 
@@ -242,8 +259,10 @@ In `ci.yml`, use these keys in each of `lint` and `host`.
 ```
 
 In `ci.yml`, replace the keys from `needs` through `runs-on` in `tests`.
-Keep `test-plan`, the aggregate `test`, macOS, Windows and the action matrix on
-their existing runners.
+Keep the existing runners for the other jobs. Add `needs: choose-runner` to
+`test-plan`, `macos`, `windows` and `action` so unrelated label changes skip
+them. For the aggregate `test`, add `choose-runner` to its dependencies and
+use `if: always() && needs.choose-runner.result == 'success'`.
 
 ```yaml
     needs: [test-plan, choose-runner]
@@ -307,16 +326,71 @@ event. Do not add a second publishing trigger.
           fi
 ```
 
-In `upload-assets`, replace `needs` and `runs-on` with these keys. Keep the
-existing `if`, `strategy.matrix.include` and steps. Only the x86-64 Linux row
-changes. The ARM64 Linux row needs `ubuntu-24.04-arm`. Keep macOS and Windows
-on their own images. The upload job retains its existing `contents: write`
-permission for release assets. Use only reviewed tags.
+Move the Linux x86-64 row out of `upload-assets`. Keep the other rows on their
+existing hosted images. Add `attach-linux` to the dependencies of
+`publish-release` so it waits for the archive and checksum. Keep the Linux
+glibc, library, spec and npm checks in the read-only build job before artifact
+upload. Use `archive.tar.gz` as their archive path and replace `matrix.target`
+in those checks with `x86_64-unknown-linux-gnu`. Install `jq` and Node.js on
+the Spot VM before those checks.
 
 ```yaml
-    needs: [check-versions, create-release, choose-runner]
-    runs-on: ${{ matrix.os == 'ubuntu-24.04' && fromJSON(needs.choose-runner.outputs.runs-on) || matrix.os }}
+  build-linux:
+    needs: [check-versions, choose-runner]
+    if: github.event_name != 'workflow_dispatch' && needs.check-versions.outputs.tested-sha != ''
+    runs-on: ${{ fromJSON(needs.choose-runner.outputs.runs-on) }}
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ needs.check-versions.outputs.tested-sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-gnu
+      - uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2
+        with:
+          tool: cargo-zigbuild@0.24.0
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.17.0
+          use-cache: false
+      - run: |
+          set -euo pipefail
+          cargo zigbuild --locked --release --bin warpspec --target x86_64-unknown-linux-gnu.2.28
+          tar -czf archive.tar.gz LICENSE THIRD_PARTY_LICENSES.md -C target/x86_64-unknown-linux-gnu/release warpspec
+          sha256sum archive.tar.gz > archive.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: linux-x64
+          path: |
+            archive.tar.gz
+            archive.sha256
+          if-no-files-found: error
+
+  attach-linux:
+    needs: [build-linux, create-release]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions: { contents: write }
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: linux-x64
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(sha256sum archive.tar.gz)" = "$(cat archive.sha256)"
+          asset="warpspec-$GITHUB_REF_NAME-x86_64-unknown-linux-gnu.tar.gz"
+          mv archive.tar.gz "$asset"
+          sha256sum "$asset" > "$asset.sha256"
+          gh release upload "$GITHUB_REF_NAME" "$asset" "$asset.sha256" --repo "$GITHUB_REPOSITORY" --clobber
 ```
+
+The checksum verifies that the archive arrived intact. The hosted job never runs the binary.
+Use only reviewed tags.
 
 Manual release runs republish npm and crates.io from an existing release and
 skip `upload-assets`. Keep that guard. Add this read-only job under `jobs` for
@@ -344,17 +418,6 @@ republishing, dispatch CI instead.
       - run: cargo build --locked --release --bin warpspec
 ```
 
-In `upload-assets`, add this step first under `steps`. The archive checks use
-`jq`. The upload action also needs the GitHub CLI on a fresh Ubuntu VM.
-
-```yaml
-      - name: Install Linux release tools
-        if: runner.environment == 'self-hosted' && runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gh jq zip xz-utils
-```
-
 ### Keep ordinary PRs fast
 
 Warpspec normally skips the standalone audit on PRs. To keep this behavior for
@@ -362,6 +425,7 @@ unlabelled PRs, add this key to `plan` in `soundness-audit.yml`. The existing
 `shards` dependency skips the matrix when the plan is skipped.
 
 ```yaml
+    needs: choose-runner
     if: >-
       github.event_name != 'pull_request' ||
       contains(github.event.pull_request.labels.*.name, 'cloudlease-ci')

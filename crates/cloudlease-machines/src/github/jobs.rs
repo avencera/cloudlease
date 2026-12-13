@@ -20,6 +20,22 @@ use std::{
     time::Duration,
 };
 
+/// GitHub demand observed after the executor stopped
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaseOutcome {
+    /// The same job still needs a runner
+    Queued(WorkflowJobId),
+    /// Live status could not be read before the next alarm
+    Unverified,
+    /// No queued execution remains
+    Ended,
+}
+
+/// Retry delay for repeated capacity or authorization failures
+pub fn retry_backoff(attempt: u16) -> Duration {
+    Duration::from_secs((60 << attempt.saturating_sub(1).min(3)).min(300))
+}
+
 /// Replay protection after a terminal transition
 pub const TOMBSTONE_TTL: Duration = Duration::from_secs(86400);
 /// Maximum time for an interrupted provisioning call to hold capacity
@@ -48,6 +64,9 @@ pub struct PendingJob {
     pub expires_at: UnixMillis,
     /// Provisioning attempts started
     pub attempts: u16,
+    /// An authorization failure has already triggered an alert
+    #[serde(default)]
+    pub api_alerted: bool,
 }
 impl PendingJob {
     /// Reconstructs the job only while its original route and actor remain allowed
@@ -84,6 +103,8 @@ pub enum JobCompletionReason {
     JobNoLongerQueued,
     /// Queue deadline elapsed
     QueueExpired,
+    /// Execution ended without a queued replacement
+    LeaseEnded,
 }
 
 /// Seed and registration attempt encoded in the runner name
@@ -129,17 +150,6 @@ pub enum Pickup {
     Assigned(WorkflowJobId),
 }
 
-/// GitHub controls whether an idle machine can be released
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum IdleCheck {
-    /// Initial pickup deadline
-    PickupBy(UnixMillis),
-    /// Last deletion returned busy
-    RetryAt(UnixMillis),
-    /// Cleanup owns the check or GitHub refused access
-    Suspended,
-}
-
 /// Machine lifecycle
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RunnerState {
@@ -159,7 +169,17 @@ pub enum RunnerState {
         /// Confirmed registration
         jit_runner_id: NonZeroU64,
         /// Next registration check
-        check: IdleCheck,
+        pickup_by: UnixMillis,
+    },
+    /// Registration deletion must succeed before release
+    Checking {
+        /// Registration number when creation returned it
+        jit_runner_id: Option<NonZeroU64>,
+    },
+    /// GitHub confirmed execution before delivering the assignment
+    BusyUnknown {
+        /// Registration number when known
+        jit_runner_id: Option<NonZeroU64>,
     },
     /// GitHub confirmed execution
     Busy {
@@ -232,8 +252,8 @@ pub struct Claim {
     pub run_id: RunId,
 }
 
-/// Maximum time to wait for pickup after VM creation
-pub const IDLE_PICKUP_TIMEOUT: Duration = Duration::from_secs(600);
+/// Maximum time from claim to pickup, including boot
+pub const IDLE_PICKUP_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// Outcome of a failed cleanup request
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -326,10 +346,10 @@ pub enum Admission {
 /// Changes made by a timer pass
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ExpiredJobs {
-    /// Abandoned claims and runs to release
+    /// Expired claims to check before release
     pub provisioning: Vec<(WorkflowJobId, RunId)>,
     /// Jobs whose queue time ran out
-    pub deferred: Vec<WorkflowJobId>,
+    pub deferred: Vec<(WorkflowJobId, RepoSlug)>,
     /// Tombstones to remove from storage
     pub pruned: Vec<WorkflowJobId>,
 }
@@ -464,6 +484,7 @@ impl<'a> GithubJobs<'a> {
             expires_at: now
                 .saturating_add(Duration::from_secs(self.config.max_queue_wait_secs.get())),
             attempts: 0,
+            api_alerted: false,
         };
         if self.full() {
             return Admission::QueueFull;
@@ -585,7 +606,7 @@ impl<'a> GithubJobs<'a> {
         false
     }
     /// Commits VM ownership or releases a late result
-    pub fn mark_provisioned(&mut self, key: RunnerKey, lease: MachineId, now: UnixMillis) -> bool {
+    pub fn mark_provisioned(&mut self, key: RunnerKey, lease: MachineId) -> bool {
         if let Some(r) = self.runners.get_mut(&key)
             && r.run_id == lease.run
         {
@@ -593,7 +614,10 @@ impl<'a> GithubJobs<'a> {
                 RunnerState::Provisioning {
                     pickup: Pickup::Canceled,
                     ..
-                } => self.abandon(key),
+                } => {
+                    self.check_idle(key);
+                    return false;
+                }
                 RunnerState::Provisioning {
                     pickup: Pickup::Available,
                     jit_runner_id: Some(id),
@@ -601,7 +625,7 @@ impl<'a> GithubJobs<'a> {
                 } => {
                     r.state = RunnerState::Idle {
                         jit_runner_id: id,
-                        check: IdleCheck::PickupBy(now.saturating_add(IDLE_PICKUP_TIMEOUT)),
+                        pickup_by: r.claimed_at.saturating_add(IDLE_PICKUP_TIMEOUT),
                     };
                     return true;
                 }
@@ -616,7 +640,10 @@ impl<'a> GithubJobs<'a> {
                     };
                     return true;
                 }
-                RunnerState::Idle { .. } | RunnerState::Busy { .. } => return true,
+                RunnerState::Checking { .. }
+                | RunnerState::BusyUnknown { .. }
+                | RunnerState::Idle { .. }
+                | RunnerState::Busy { .. } => return true,
                 _ => {}
             }
         }
@@ -649,6 +676,15 @@ impl<'a> GithubJobs<'a> {
                 *pickup = Pickup::Assigned(id);
                 *jit_runner_id = jit_runner_id.or(gh);
             }
+            RunnerState::BusyUnknown { jit_runner_id }
+            | RunnerState::Checking { jit_runner_id }
+                if compatible(*jit_runner_id) =>
+            {
+                r.state = RunnerState::Busy {
+                    job_id: id,
+                    jit_runner_id: jit_runner_id.or(gh),
+                };
+            }
             RunnerState::Idle { jit_runner_id, .. } if compatible(Some(*jit_runner_id)) => {
                 r.state = RunnerState::Busy {
                     job_id: id,
@@ -668,16 +704,18 @@ impl<'a> GithubJobs<'a> {
         self.cleanup
             .retain(|i| !matches!(&i.action,Cleanup::CheckIdle(reg) if reg.key==key));
     }
-    /// Records the actual executing job even if its queue delivery was lost
+    /// Records managed or previously tracked assignments and reports whether the job is tracked
     pub fn in_progress(
         &mut self,
         id: WorkflowJobId,
         repo: &RepoSlug,
         assignment: &Assignment,
         now: UnixMillis,
-    ) {
-        if matches!(self.get(id), Some(JobRecord::Completed { .. })) {
-            return;
+    ) -> bool {
+        match self.get(id) {
+            None if !matches!(assignment, Assignment::Managed(..)) => return false,
+            Some(JobRecord::Completed { .. }) => return true,
+            _ => {}
         }
         let runner = self.assign(id, repo, assignment);
         let (pending, runner, expires_at) = match self.jobs.remove(&id) {
@@ -700,6 +738,7 @@ impl<'a> GithubJobs<'a> {
             },
         );
         self.surplus();
+        true
     }
     /// Completes only the delivered job and releases its executor
     pub fn mark_completed(
@@ -748,19 +787,6 @@ impl<'a> GithubJobs<'a> {
         }
         self.surplus()
     }
-    fn check_idle(&mut self, key: RunnerKey) {
-        if let Some(r) = self.runners.get_mut(&key)
-            && let RunnerState::Idle {
-                jit_runner_id,
-                check,
-            } = &mut r.state
-        {
-            *check = IdleCheck::Suspended;
-            let id = *jit_runner_id;
-            let reg = r.registration(key, Some(id));
-            self.schedule(Cleanup::CheckIdle(reg));
-        }
-    }
     fn surplus(&mut self) {
         let mut pools = BTreeMap::new();
         for (key, r) in self.runners().filter(|(_, r)| r.available()) {
@@ -775,22 +801,39 @@ impl<'a> GithubJobs<'a> {
             for (_, key) in keys.into_iter().take(free.saturating_sub(waiting)) {
                 match &mut self.runners.get_mut(&key).expect("pool member").state {
                     RunnerState::Provisioning { pickup, .. } => *pickup = Pickup::Canceled,
-                    RunnerState::Idle {
-                        check: IdleCheck::PickupBy(_),
-                        ..
-                    } => self.check_idle(key),
+                    RunnerState::Idle { .. } => self.check_idle(key),
                     _ => {}
                 }
             }
         }
     }
-    fn abandon(&mut self, key: RunnerKey) {
-        if let Some(r) = self.runners.remove(&key) {
-            if let RunnerState::Provisioning { jit_runner_id, .. } = r.state {
-                self.schedule(Cleanup::Unregister(r.registration(key, jit_runner_id)));
-            }
-            self.schedule(Cleanup::Release(r.run_id));
+    fn check_idle(&mut self, key: RunnerKey) {
+        let Some(r) = self.runners.get_mut(&key) else {
+            return;
+        };
+        let jit_runner_id = match r.state {
+            RunnerState::Idle { jit_runner_id, .. } => Some(jit_runner_id),
+            RunnerState::Provisioning {
+                jit_runner_id,
+                pickup: Pickup::Available | Pickup::Canceled,
+                ..
+            } => jit_runner_id,
+            _ => return,
+        };
+        r.state = RunnerState::Checking { jit_runner_id };
+        let registration = r.registration(key, jit_runner_id);
+        self.schedule(Cleanup::CheckIdle(registration));
+    }
+    /// Marks the first API failure for the current job
+    pub fn alert_api_once(&mut self, key: RunnerKey) -> Option<RepoSlug> {
+        let JobRecord::Waiting { pending, .. } = self.jobs.get_mut(&key.0)? else {
+            return None;
+        };
+        if pending.api_alerted || pending.attempts != key.1 {
+            return None;
         }
+        pending.api_alerted = true;
+        Some(pending.repo.clone())
     }
     /// Removes a reservation before registration starts
     pub fn discard(&mut self, key: RunnerKey) {
@@ -821,15 +864,7 @@ impl<'a> GithubJobs<'a> {
     }
     /// Defers demand after a failed attempt, recovering uncertain registrations
     pub fn defer(&mut self, key: RunnerKey, delay: Duration, now: UnixMillis) {
-        if matches!(
-            self.runners.get(&key).map(|r| &r.state),
-            Some(RunnerState::Provisioning {
-                pickup: Pickup::Available | Pickup::Canceled,
-                ..
-            })
-        ) {
-            self.abandon(key);
-        }
+        self.check_idle(key);
         if let Some(JobRecord::Waiting {
             pending,
             next_retry_at,
@@ -840,11 +875,10 @@ impl<'a> GithubJobs<'a> {
         }
     }
     /// Removes an ended machine without completing its seed
-    pub fn reconcile_ended(&mut self, key: RunnerKey, now: UnixMillis) {
+    pub fn reconcile_ended(&mut self, key: RunnerKey, outcome: LeaseOutcome, now: UnixMillis) {
         let Some(r) = self.runners.remove(&key) else {
             return;
         };
-        self.cancel_check(key);
         match r.state {
             RunnerState::Idle { jit_runner_id, .. } => {
                 self.schedule(Cleanup::Unregister(
@@ -853,9 +887,38 @@ impl<'a> GithubJobs<'a> {
                 self.defer(key, Duration::from_secs(15), now);
             }
             RunnerState::Busy { job_id, .. } => {
-                if let Some(JobRecord::Running { runner, .. }) = self.jobs.get_mut(&job_id) {
-                    *runner = None
+                if let Some(JobRecord::Running {
+                    runner: Some(owner),
+                    pending,
+                    ..
+                }) = self.jobs.get(&job_id)
+                    && *owner == key
+                {
+                    let next = match pending {
+                        Some(p) if outcome == LeaseOutcome::Unverified && now < p.expires_at => {
+                            self.runners.insert(key, r);
+                            return;
+                        }
+                        Some(p)
+                            if outcome == LeaseOutcome::Queued(job_id) && now < p.expires_at =>
+                        {
+                            JobRecord::Waiting {
+                                pending: p.clone(),
+                                next_retry_at: now,
+                            }
+                        }
+                        _ => JobRecord::Completed {
+                            completed_at: now,
+                            reason: JobCompletionReason::LeaseEnded,
+                        },
+                    };
+                    self.jobs.insert(job_id, next);
                 }
+            }
+            // pending deletion keeps its retry time even after the lease ends
+            RunnerState::Checking { .. } => {}
+            RunnerState::BusyUnknown { jit_runner_id } => {
+                self.schedule(Cleanup::Unregister(r.registration(key, jit_runner_id)));
             }
             RunnerState::Provisioning { .. } => {
                 self.runners.insert(key, r);
@@ -867,8 +930,8 @@ impl<'a> GithubJobs<'a> {
         self.cleanup
             .retain(|i| !matches!(&i.action,Cleanup::Release(r) if r==run));
     }
-    /// A busy registration protects the machine until the next check
-    pub fn confirm_delete(&mut self, reg: &Registration, result: Deletion, now: UnixMillis) {
+    /// A busy registration protects the machine until completion or lease loss
+    pub fn confirm_delete(&mut self, reg: &Registration, result: Deletion) {
         let Some(index) = self.cleanup.iter().position(
             |i| matches!(&i.action,Cleanup::CheckIdle(r)|Cleanup::Unregister(r) if r==reg),
         ) else {
@@ -876,10 +939,12 @@ impl<'a> GithubJobs<'a> {
         };
         if matches!(self.cleanup.remove(index).action, Cleanup::CheckIdle(_))
             && let Some(r) = self.runners.get_mut(&reg.key)
-            && let RunnerState::Idle { check, .. } = &mut r.state
+            && matches!(r.state, RunnerState::Checking { .. })
         {
             if result == Deletion::Busy {
-                *check = IdleCheck::RetryAt(now.saturating_add(Duration::from_secs(120)));
+                r.state = RunnerState::BusyUnknown {
+                    jit_runner_id: reg.id,
+                };
             } else if let Some(r) = self.runners.remove(&reg.key) {
                 self.schedule(Cleanup::Release(r.run_id))
             }
@@ -916,7 +981,7 @@ impl<'a> GithubJobs<'a> {
         for (id, job) in self.iter() {
             match job {
                 JobRecord::Waiting { pending, .. } if pending.expires_at <= now => {
-                    expired.deferred.push(id)
+                    expired.deferred.push((id, pending.repo.clone()))
                 }
                 JobRecord::Running {
                     expires_at,
@@ -931,7 +996,7 @@ impl<'a> GithubJobs<'a> {
                 _ => {}
             }
         }
-        for &id in &expired.deferred {
+        for &(id, _) in &expired.deferred {
             self.jobs.insert(
                 id,
                 JobRecord::Completed {
@@ -962,10 +1027,7 @@ impl<'a> GithubJobs<'a> {
                         self.defer(key, Duration::from_secs(15), now)
                     }
                 }
-                RunnerState::Idle {
-                    check: IdleCheck::PickupBy(t) | IdleCheck::RetryAt(t),
-                    ..
-                } if t <= now => self.check_idle(key),
+                RunnerState::Idle { pickup_by: t, .. } if t <= now => self.check_idle(key),
                 _ => {}
             }
         }
@@ -1001,10 +1063,7 @@ impl<'a> GithubJobs<'a> {
                 RunnerState::Provisioning {
                     claim_expires_at, ..
                 } => claim_expires_at,
-                RunnerState::Idle {
-                    check: IdleCheck::PickupBy(t) | IdleCheck::RetryAt(t),
-                    ..
-                } => t.min(recheck),
+                RunnerState::Idle { pickup_by: t, .. } => t.min(recheck),
                 _ => recheck,
             }))
             .chain(self.cleanup.iter().map(|i| {

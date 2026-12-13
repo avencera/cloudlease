@@ -9,14 +9,13 @@
     "allowed_push_refs": ["refs/tags/v*"],
     "allow_non_spot": false,
     "max_concurrent_jobs": 18,
+    "max_queue_wait_secs": 3600,
     "runner_version": "2.339.0",
     "runner_sha256_x64": "f0838d46be1acab720e7d01fdb60ff7b3b5b6c763c3de9d045aadfcbbb4a1599",
     "runner_sha256_arm64": "e129f0ffb318df105d5bfe077981e1e064fda500be5e9f115574f490d0e21429",
     "labels": {
-      "cloudlease-64c": { "class": "gcp-64c-n4d", "fallback_classes": ["gcp-60c", "aws-64c-x86"], "max_job_minutes": 140 },
-      "cloudlease-32c": { "class": "gcp-32c-n4d", "fallback_classes": ["gcp-30c", "aws-32c-x86"], "max_job_minutes": 140 },
-      "cloudlease-16c": { "class": "gcp-16c", "fallback_classes": ["aws-16c-x86"], "max_job_minutes": 120 },
-      "cloudlease-64c-aws": { "class": "aws-64c-x86", "max_job_minutes": 140 }
+      "cloudlease-64c": { "class": "gcp-64c-n4d", "fallback_classes": ["gcp-60c", "aws-64c-x86"], "max_job_minutes": 140, "prepare": { "toolchain": "build-tools" } },
+      "cloudlease-32c": { "class": "gcp-32c-n4d", "fallback_classes": ["gcp-30c", "aws-32c-x86"], "max_job_minutes": 140, "prepare": { "toolchain": "build-tools" } }
     }
   }
 }

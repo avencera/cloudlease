@@ -12,16 +12,40 @@ use cloudlease_machines::github::{
 };
 use cloudlease_worker::runtime::now;
 use serde::{Deserialize, de::DeserializeOwned};
-use std::{num::NonZeroU64, time::Duration};
+use std::{cell::RefCell, collections::BTreeMap, num::NonZeroU64, time::Duration};
 use worker::{Fetch, Headers, Method, Request, RequestInit, RequestRedirect, Response};
 
-pub(super) struct GithubClient<'a>(pub &'a str);
+pub(super) struct GithubClient<'a> {
+    base: &'a str,
+    tokens: RefCell<BTreeMap<RepoSlug, GithubApiToken>>,
+}
+impl<'a> GithubClient<'a> {
+    pub fn new(base: &'a str) -> Self {
+        Self {
+            base,
+            tokens: RefCell::default(),
+        }
+    }
+}
 
+#[derive(Debug)]
 pub(super) enum GithubClientError {
     Transient(Duration),
-    Permanent,
+    Http(u16),
+    InvalidResponse,
+    Setup,
 }
-use GithubClientError::{Permanent, Transient};
+use GithubClientError::{Setup, Transient};
+impl GithubClientError {
+    pub fn description(&self) -> String {
+        match self {
+            Self::Http(status) => format!("HTTP {status}"),
+            Self::InvalidResponse => "invalid response".into(),
+            Self::Setup => "invalid request or credentials".into(),
+            Self::Transient(delay) => format!("retry after {delay:?}"),
+        }
+    }
+}
 
 #[derive(Deserialize)]
 struct InstallationToken {
@@ -47,20 +71,20 @@ impl GithubClient<'_> {
             ("User-Agent", "cloudlease-machines"),
             ("Authorization", &format!("Bearer {token}")),
         ] {
-            headers.set(key, value).map_err(|_| Permanent)?;
+            headers.set(key, value).map_err(|_| Setup)?;
         }
         let mut init = RequestInit::new();
         if let Some(json) = body {
             headers
                 .set("Content-Type", "application/json")
-                .map_err(|_| Permanent)?;
+                .map_err(|_| Setup)?;
             init.with_body(Some(json.into()));
         }
         init.with_method(method)
             .with_headers(headers)
             .with_redirect(RequestRedirect::Manual);
         let request =
-            Request::new_with_init(&format!("{}{path}", self.0), &init).map_err(|_| Permanent)?;
+            Request::new_with_init(&format!("{}{path}", self.base), &init).map_err(|_| Setup)?;
         let response = Fetch::Request(request)
             .send()
             .await
@@ -91,10 +115,10 @@ impl GithubClient<'_> {
         };
         let mut response = self.send(token, path, body, method).await?;
         if !(200..300).contains(&response.status_code()) {
-            return Err(Permanent);
+            return Err(GithubClientError::Http(response.status_code()));
         }
         let data = response.bytes().await.map_err(|_| transient())?;
-        serde_json::from_slice(&data).map_err(|_| Permanent)
+        serde_json::from_slice(&data).map_err(|_| GithubClientError::InvalidResponse)
     }
 
     pub async fn find_runner_by_name(
@@ -141,7 +165,7 @@ impl GithubClient<'_> {
             )
             .await?
             .status_code();
-        Deletion::from_status(status).ok_or(Permanent)
+        Deletion::from_status(status).ok_or(GithubClientError::Http(status))
     }
 
     pub async fn resolve_token(
@@ -157,10 +181,13 @@ impl GithubClient<'_> {
                 app_id,
                 private_key,
             } => {
-                let id = installation_id.ok_or(Permanent)?;
-                let jwt = sign_app_jwt(*app_id, private_key, now).map_err(|_| Permanent)?;
-                let body = serde_json::to_string(&installation_token_request(repo))
-                    .map_err(|_| Permanent)?;
+                if let Some(token) = self.tokens.borrow().get(repo) {
+                    return Ok(token.clone());
+                }
+                let id = installation_id.ok_or(Setup)?;
+                let jwt = sign_app_jwt(*app_id, private_key, now).map_err(|_| Setup)?;
+                let body =
+                    serde_json::to_string(&installation_token_request(repo)).map_err(|_| Setup)?;
                 let response: InstallationToken = self
                     .request(
                         &jwt,
@@ -168,7 +195,9 @@ impl GithubClient<'_> {
                         Some(body),
                     )
                     .await?;
-                GithubApiToken::parse(&response.token).map_err(|_| Permanent)
+                let token = GithubApiToken::parse(&response.token).map_err(|_| Setup)?;
+                self.tokens.borrow_mut().insert(repo.clone(), token.clone());
+                Ok(token)
             }
         }
     }
@@ -214,7 +243,7 @@ impl GithubClient<'_> {
         repo: &RepoSlug,
         req: &JitConfigRequest,
     ) -> Result<JitConfigResponse, GithubClientError> {
-        let body = serde_json::to_string(req).map_err(|_| Permanent)?;
+        let body = serde_json::to_string(req).map_err(|_| Setup)?;
         self.request(
             token.expose(),
             &format!("/repos/{repo}/actions/runners/generate-jitconfig"),

@@ -22,7 +22,7 @@ spend report, classes and runs of every app (see [Inspection](#inspection)).
 
 | Route | Credential | Answer |
 | --- | --- | --- |
-| `POST /v1/webhooks/github` | `X-Hub-Signature-256` | A new job returns `202` after storage. An alarm checks policy, starts runners and retries releases. Assignment and completion events return `200`. A ping returns `200`. The route returns `404` when disabled |
+| `POST /v1/webhooks/github` | `X-Hub-Signature-256` | A new job returns `202` after storage. An alarm checks policy, starts runners and retries releases. Tracked assignments and completions return `200`. Unrelated assignments return `202`. A ping returns `200`. The route returns `404` when disabled |
 | `POST /v1/runs` | client | `201` run, `200` for a retry of the same request |
 | `GET /v1/runs/{run_id}` | client | `200` run with its machines |
 | `POST /v1/runs/{run_id}/release` | client | `202` run; every lease of the run is released |
@@ -93,10 +93,13 @@ The optional [Linux Spot runner guide](GITHUB_ACTIONS.md) covers GitHub App setu
 deployment, limits and Warpspec workflows. Migration `v3` adds the SQLite Durable
 Object `GithubJobs` through the `GITHUB_JOBS` binding. It tracks job demand separately
 from runner attempts. The limit includes reservations, active machines and runs
-that still need release. The alarm checks idle machines after ten minutes.
+that still need release. The alarm checks idle machines 15 minutes after the claim.
+The VM stops its idle runner 10 minutes after startup. Pending machine releases
+continue if you remove GitHub settings.
 
 `GET /v1/health` reports `github_actions: null` with all GitHub settings absent,
 `true` for valid settings and `false` for incomplete or invalid settings (HTTP 503).
+A client token for the runner app makes the configuration invalid.
 This checks local configuration. Use a manual job to verify GitHub access.
 
 ## How a machine's life is enforced

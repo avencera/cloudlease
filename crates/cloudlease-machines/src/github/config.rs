@@ -182,7 +182,7 @@ pub struct GithubActionsConfig {
     /// Opt-in label, disabled only by explicit null
     pub required_pr_label: Option<String>,
     /// Permitted branch and tag patterns
-    pub allowed_push_refs: Option<Vec<RefPattern>>,
+    pub allowed_push_refs: Vec<RefPattern>,
     /// Concurrent provisioning and active jobs
     pub max_concurrent_jobs: NonZeroU16,
     /// Deferred job limit
@@ -220,7 +220,7 @@ impl GithubActionsConfig {
     /// Applies defaults and checks every route against the owner's caps
     pub fn parse(json: &str, machines: &MachinesConfig) -> Result<Self, GithubConfigError> {
         use GithubConfigError::Invalid;
-        let r: Raw = serde_json::from_str(json)?;
+        let mut r: Raw = serde_json::from_str(json)?;
         // the lease helper appends paths to the literal base from the flat JSON file
         let base = Url::parse(&machines.api_base).map_err(|_| Invalid("invalid lease API base"))?;
         if base.query().is_some()
@@ -238,7 +238,8 @@ impl GithubActionsConfig {
             || r.allowed_actors.is_empty()
             || r.allowed_events.is_empty()
             || r.labels.is_empty()
-            || r.allowed_push_refs.as_ref().is_some_and(Vec::is_empty)
+            || (r.allowed_events.contains(&AllowedWorkflowEvent::Push)
+                && r.allowed_push_refs.as_ref().is_none_or(Vec::is_empty))
         {
             return Err(Invalid("empty allowlist or routes"));
         }
@@ -258,11 +259,19 @@ impl GithubActionsConfig {
         {
             return Err(Invalid("job limits out of range"));
         }
-        for route in r.labels.values() {
+        let routes = r.labels.keys().cloned().collect::<BTreeSet<_>>();
+        for (label, route) in &mut r.labels {
+            if ["x64", "arm64"]
+                .iter()
+                .any(|arch| label.as_str().eq_ignore_ascii_case(arch))
+            {
+                return Err(Invalid("architecture cannot be a routing label"));
+            }
+            let mut architectures = BTreeSet::new();
             if route
                 .extra_labels
                 .iter()
-                .any(|label| r.labels.contains_key(label))
+                .any(|label| routes.contains(label))
             {
                 return Err(Invalid("extra label matches a route"));
             }
@@ -291,8 +300,35 @@ impl GithubActionsConfig {
                 {
                     return Err(Invalid("route exceeds label, time or spend limits"));
                 }
+                match &class.provider {
+                    ProviderClass::Aws(aws) => {
+                        architectures.extend(aws.requirements.architectures().iter().copied())
+                    }
+                    _ => {
+                        architectures.insert(if needs_arm_digest(class) {
+                            Architecture::Arm64
+                        } else {
+                            Architecture::X86_64
+                        });
+                    }
+                }
                 if needs_arm_digest(class) && r.runner_sha256_arm64.is_none() {
                     return Err(Invalid("missing runner_sha256_arm64"));
+                }
+            }
+            // registration precedes capacity selection, so every fallback must match
+            for (name, arch) in [
+                ("x64", Architecture::X86_64),
+                ("arm64", Architecture::Arm64),
+            ] {
+                let capability = RunnerLabel::parse(name).expect("valid architecture");
+                let guaranteed = architectures.len() == 1 && architectures.contains(&arch);
+                if route.extra_labels.contains(&capability) {
+                    if !guaranteed {
+                        return Err(Invalid("architecture conflicts with route"));
+                    }
+                } else if guaranteed {
+                    route.extra_labels.push(capability);
                 }
             }
         }
@@ -303,7 +339,7 @@ impl GithubActionsConfig {
             allowed_actors: r.allowed_actors,
             allowed_events: r.allowed_events,
             required_pr_label: r.required_pr_label,
-            allowed_push_refs: r.allowed_push_refs,
+            allowed_push_refs: r.allowed_push_refs.unwrap_or_default(),
             max_concurrent_jobs: r.max_concurrent_jobs,
             max_pending_jobs: pending,
             max_queue_wait_secs: wait,

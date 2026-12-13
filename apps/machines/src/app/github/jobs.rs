@@ -1,19 +1,20 @@
 //! SQLite is the sole owner of job transitions, including those made by the alarm
 
-use super::Pipeline;
+use super::{Pipeline, Runs, client::GithubClient};
 use crate::{GITHUB_JOBS, GITHUB_JOBS_OBJECT, app::settings};
 use cloudlease_core::{alarm::Alarm, time::UnixMillis};
 use cloudlease_machines::github::{
     config::GithubActionsConfig,
     jobs::{
-        Admission, Assignment, CleanupItem, GithubJobs as Coordinator, JobRecord, RunnerKey,
-        RunnerRecord,
+        Admission, Assignment, Cleanup, CleanupItem, GithubJobs as Coordinator, JobRecord,
+        RunnerKey, RunnerRecord,
     },
     policy::MatchedJob,
     types::{
         CommitSha, GithubLogin, InstallationId, RepoSlug, RunnerLabel, WorkflowJobId, WorkflowRunId,
     },
 };
+use cloudlease_machines::ids::AppName;
 use cloudlease_worker::{
     alarm::ObjectAlarm,
     http::{call_json, json_response},
@@ -113,6 +114,54 @@ struct Work {
 }
 
 impl GithubJobs {
+    fn cleanup_items(&self) -> worker::Result<Vec<CleanupItem>> {
+        let sql = self.state.storage().sql();
+        sql.exec("CREATE TABLE IF NOT EXISTS github_cleanup (singleton INTEGER PRIMARY KEY, items TEXT NOT NULL)",None)?;
+        sql.exec("CREATE TABLE IF NOT EXISTS github_owner (singleton INTEGER PRIMARY KEY, app TEXT NOT NULL)",None)?;
+        let work = sql
+            .exec("SELECT items FROM github_cleanup WHERE singleton=1", None)?
+            .to_array::<Work>()?
+            .pop();
+        Ok(work
+            .map(|row| serde_json::from_str(&row.items))
+            .transpose()?
+            .unwrap_or_default())
+    }
+
+    async fn drain_releases(&self) -> worker::Result<()> {
+        let items = self.cleanup_items()?;
+        let sql = self.state.storage().sql();
+        let app = sql
+            .exec(
+                "SELECT app AS items FROM github_owner WHERE singleton=1",
+                None,
+            )?
+            .to_array::<Work>()?
+            .pop()
+            .map(|row| serde_json::from_str::<AppName>(&row.items))
+            .transpose()?
+            .unwrap_or_else(|| AppName::parse("github-actions").unwrap());
+        let runs = Runs {
+            env: &self.env,
+            app: &app,
+        };
+        for item in items {
+            if let Cleanup::Release(run) = item.action
+                && item.retry_at <= now()
+                && runs.release(&run).await.is_ok()
+            {
+                // preserve work added while the run object was answering
+                let mut current = self.cleanup_items()?;
+                current.retain(|i| !matches!(&i.action,Cleanup::Release(id) if *id==run));
+                sql.exec(
+                    "UPDATE github_cleanup SET items=? WHERE singleton=1",
+                    vec![SqlStorageValue::from(serde_json::to_string(&current)?)],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn apply<T>(
         &self,
         config: &GithubActionsConfig,
@@ -135,15 +184,7 @@ impl GithubJobs {
                 serde_json::from_str::<JobRecord>(&row.phase)?,
             );
         }
-        sql.exec("CREATE TABLE IF NOT EXISTS github_cleanup (singleton INTEGER PRIMARY KEY, items TEXT NOT NULL)",None)?;
-        let work = sql
-            .exec("SELECT items FROM github_cleanup WHERE singleton=1", None)?
-            .to_array::<Work>()?
-            .pop();
-        let cleanup: Vec<CleanupItem> = work
-            .map(|row| serde_json::from_str(&row.items))
-            .transpose()?
-            .unwrap_or_default();
+        let cleanup = self.cleanup_items()?;
         sql.exec("CREATE TABLE IF NOT EXISTS github_runners (runner_key TEXT PRIMARY KEY, record TEXT NOT NULL)",None)?;
         let mut runners = BTreeMap::new();
         for row in sql
@@ -162,7 +203,18 @@ impl GithubJobs {
             Coordinator::restore(config, before.clone(), runners.clone(), cleanup.clone());
         let now = now();
         let result = change(&mut jobs, now);
+        if immediate
+            && jobs.cleanup() == cleanup
+            && jobs.iter().eq(before.iter().map(|(&id, job)| (id, job)))
+            && jobs.runners().eq(runners.iter().map(|(&key, r)| (key, r)))
+        {
+            return Ok(result);
+        }
         if jobs.cleanup() != cleanup {
+            sql.exec(
+                "INSERT OR REPLACE INTO github_owner VALUES(1,?)",
+                vec![SqlStorageValue::from(serde_json::to_string(&config.app)?)],
+            )?;
             sql.exec(
                 "INSERT OR REPLACE INTO github_cleanup VALUES (1,?)",
                 vec![SqlStorageValue::from(serde_json::to_string(
@@ -239,15 +291,21 @@ impl DurableObject for GithubJobs {
                     repo,
                     assignment,
                 } = serde_json::from_slice(&body)?;
-                self.apply(&config, true, |jobs, now| {
-                    if path == "completed" {
-                        jobs.mark_completed(id, &repo, &assignment, now);
-                    } else {
-                        jobs.in_progress(id, &repo, &assignment, now);
-                    }
-                })
-                .await?;
-                json_response(200, &())
+                let tracked = self
+                    .apply(&config, true, |jobs, now| {
+                        if path == "completed" {
+                            jobs.mark_completed(id, &repo, &assignment, now);
+                            true
+                        } else {
+                            jobs.in_progress(id, &repo, &assignment, now)
+                        }
+                    })
+                    .await?;
+                if path == "completed" {
+                    json_response(200, &())
+                } else {
+                    json_response(200, &tracked)
+                }
             }
             _ => Response::error("Not found", 404),
         }
@@ -262,12 +320,18 @@ impl DurableObject for GithubJobs {
         };
         let Some(Ok(settings)) = settings::github_actions(&self.env, &machines) else {
             worker::console_error!("GitHub alarm: runner settings unavailable");
+            self.drain_releases().await?;
             ObjectAlarm(&self.state.storage())
                 .set(now().saturating_add(Duration::from_secs(60)))
                 .await?;
             return Response::empty();
         };
         let pipeline = Pipeline {
+            client: GithubClient::new(&settings.api_base),
+            runs: Runs {
+                env: &self.env,
+                app: &settings.config.app,
+            },
             env: &self.env,
             machines: &machines,
             settings: &settings,

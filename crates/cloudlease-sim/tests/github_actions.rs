@@ -7,7 +7,7 @@ use cloudlease_machines::{
         config::GithubActionsConfig,
         jobs::{
             Admission, Assignment, CLAIM_TTL, Cleanup, CleanupItem, Deletion, GithubJobs,
-            JobRecord, Pickup, RunnerKey, RunnerState,
+            JobCompletionReason, JobRecord, LeaseOutcome, Pickup, RunnerKey, RunnerState,
         },
         policy::{QueuedWebhookDecision, evaluate_queued_webhook},
         types::{RepoSlug, WorkflowJobId, runner_name},
@@ -38,7 +38,7 @@ fn id(n: u64) -> WorkflowJobId {
 
 fn settings(fleet: &Fleet, limit: u16) -> GithubActionsConfig {
     let value = json!({
-        "allowed_repos":[REPO],"allowed_actors":[OWNER],
+        "allowed_push_refs":["refs/tags/v*"],"allowed_repos":[REPO],"allowed_actors":[OWNER],
         "max_concurrent_jobs":limit,"max_pending_jobs":16,"max_queue_wait_secs":7200,
         "runner_version":"2.339.0",
         "runner_sha256_x64":"f0838d46be1acab720e7d01fdb60ff7b3b5b6c763c3de9d045aadfcbbb4a1599",
@@ -226,15 +226,14 @@ impl<'a> Driver<'a> {
     }
 
     fn cleanup(&mut self) {
-        for work in self.jobs.cleanup().to_vec() {
+        while let Some(work) = self.jobs.cleanup().first().cloned() {
             match work.action {
                 Cleanup::Release(run) => {
                     self.release(&run);
                     self.jobs.confirm_release(&run);
                 }
                 Cleanup::Unregister(reg) | Cleanup::CheckIdle(reg) => {
-                    self.jobs
-                        .confirm_delete(&reg, Deletion::Deleted, self.fleet.now())
+                    self.jobs.confirm_delete(&reg, Deletion::Deleted)
                 }
             }
         }
@@ -266,10 +265,7 @@ impl Driver<'_> {
             Stock::Available => {
                 assert!(lease.release.is_none());
                 assert_eq!(self.fleet.counts().2, before + 1);
-                assert!(
-                    self.jobs
-                        .mark_provisioned(key, lease.lease_id, self.fleet.now())
-                );
+                assert!(self.jobs.mark_provisioned(key, lease.lease_id));
             }
             Stock::Empty => {
                 assert!(lease.release.unwrap().out_of_stock);
@@ -309,7 +305,8 @@ impl Driver<'_> {
                 panic!()
             };
             if view.machines[0].release.is_some() {
-                self.jobs.reconcile_ended(job, self.fleet.now());
+                self.jobs
+                    .reconcile_ended(job, LeaseOutcome::Ended, self.fleet.now());
             }
             self.check();
         }
@@ -426,15 +423,12 @@ fn late_create_releases_the_cancelled_run() {
     assert_eq!(d.fleet.counts(), (1, 1, 1));
     d.jobs
         .mark_completed(id(1), &repo(), &Assignment::Unassigned, d.fleet.now());
-    assert!(
-        !d.jobs
-            .mark_provisioned((id(1), 1), lease.lease_id, d.fleet.now())
-    );
+    assert!(!d.jobs.mark_provisioned((id(1), 1), lease.lease_id));
     assert!(
         d.jobs
             .cleanup()
             .iter()
-            .any(|i| i.action == Cleanup::Release(lease.run_id.clone()))
+            .any(|i| matches!(&i.action,Cleanup::CheckIdle(reg) if reg.key==(id(1),1)))
     );
     d.cleanup();
     d.drain();
@@ -499,7 +493,10 @@ fn lost_runner_frees_the_slot_without_a_release_webhook() {
     d.reconcile();
     assert!(matches!(
         d.jobs.get(id(1)),
-        Some(JobRecord::Running { runner: None, .. })
+        Some(JobRecord::Completed {
+            reason: JobCompletionReason::LeaseEnded,
+            ..
+        })
     ));
     d.complete(id(1));
     assert_eq!(d.next(), Some(id(2)));
@@ -665,7 +662,7 @@ fn busy_registration_survives_queue_cancellation() {
         panic!()
     };
     d.jobs
-        .confirm_delete(&reg, Deletion::from_status(422).unwrap(), d.fleet.now());
+        .confirm_delete(&reg, Deletion::from_status(422).unwrap());
     assert!(d.jobs.cleanup().is_empty());
     assert!(
         matches!(d.call(&run,RunAction::Read,None),Ok(Body::Run(view)) if view.state==RunState::Open)
@@ -700,7 +697,8 @@ fn unassigned_spot_loss_retries_a_still_queued_job() {
     d.fleet.advance(Duration::from_secs(900));
     d.fleet.sweep();
     assert_eq!(d.fleet.counts(), (1, 0, 0));
-    d.jobs.reconcile_ended((id(1), 1), d.fleet.now());
+    d.jobs
+        .reconcile_ended((id(1), 1), LeaseOutcome::Ended, d.fleet.now());
     assert!(
         matches!(d.jobs.cleanup(),[CleanupItem{action:Cleanup::Unregister(reg),..}] if reg.id==Some(id(1).0))
     );
@@ -886,10 +884,7 @@ fn interrupted_create_with_pickup_keeps_its_machine() {
     assert!(
         matches!(d.call(&run,RunAction::Read,None),Ok(Body::Run(view)) if view.state==RunState::Open)
     );
-    assert!(
-        d.jobs
-            .mark_provisioned((id(1), 1), lease.lease_id, d.fleet.now())
-    );
+    assert!(d.jobs.mark_provisioned((id(1), 1), lease.lease_id));
     d.complete(id(1));
     d.drain();
 }
@@ -906,7 +901,7 @@ fn idle_machine_reclaimed_after_cancellation_or_missing_delivery() {
             d.jobs
                 .mark_completed(id(1), &repo(), &Assignment::Unassigned, d.fleet.now())
         } else {
-            d.fleet.advance(Duration::from_secs(600));
+            d.fleet.advance(Duration::from_secs(900));
         }
         d.expire();
         d.cleanup();
@@ -916,4 +911,62 @@ fn idle_machine_reclaimed_after_cancellation_or_missing_delivery() {
         d.complete(id(1));
         d.drain();
     }
+}
+
+#[test]
+fn interrupted_create_protects_a_delayed_assignment() {
+    let fleet = Fleet::new(40);
+    let config = settings(&fleet, 1);
+    let mut d = Driver::new(fleet, &config);
+    let run = d.claim(id(1));
+    d.create(id(1), Stock::Available).unwrap();
+    d.fleet.advance(CLAIM_TTL);
+    d.jobs.expire_stale(d.fleet.now());
+    let Cleanup::CheckIdle(reg) = d.jobs.cleanup()[0].action.clone() else {
+        panic!()
+    };
+    d.jobs
+        .confirm_delete(&reg, Deletion::from_status(422).unwrap());
+    assert!(d.jobs.cleanup().is_empty());
+    assert!(
+        matches!(d.call(&run,RunAction::Read,None),Ok(Body::Run(view)) if view.state==RunState::Open)
+    );
+    d.jobs.in_progress(
+        id(1),
+        &repo(),
+        &Assignment::Managed(id(1), 1, None),
+        d.fleet.now(),
+    );
+    assert!(
+        matches!(d.jobs.runners().next().unwrap().1.state,RunnerState::Busy{job_id,..} if job_id==id(1))
+    );
+    d.complete(id(1));
+    d.drain();
+}
+
+#[test]
+fn single_early_requeue_recovers_after_preemption() {
+    let fleet = Fleet::new(41);
+    let config = settings(&fleet, 1);
+    let mut d = Driver::new(fleet, &config);
+    let run = d.claim(id(1));
+    d.provision(id(1), Stock::Available);
+    d.jobs.in_progress(
+        id(1),
+        &repo(),
+        &Assignment::Managed(id(1), 1, None),
+        d.fleet.now(),
+    );
+    assert!(d.fleet.preempt(&run));
+    assert_eq!(d.queue(id(1)), Admission::Duplicate);
+    d.fleet.advance(Duration::from_secs(900));
+    d.fleet.sweep();
+    assert_eq!(d.fleet.counts(), (1, 0, 0));
+    d.jobs
+        .reconcile_ended((id(1), 1), LeaseOutcome::Queued(id(1)), d.fleet.now());
+    assert_eq!(d.next(), Some(id(1)));
+    assert_eq!(d.key(id(1)), (id(1), 2));
+    d.provision(id(1), Stock::Available);
+    d.complete(id(1));
+    d.drain();
 }

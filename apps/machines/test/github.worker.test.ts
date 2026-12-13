@@ -10,6 +10,7 @@ import { BASE, call, gateStub, permits } from "./support";
 declare global {
   namespace Cloudflare {
     interface Env {
+      CLIENT_TOKENS: string;
       GITHUB_JOBS: DurableObjectNamespace;
       MACHINES_CONFIG: { apps: Record<string, { classes: string[] }> };
       GCP_SERVICE_ACCOUNT_KEY: string;
@@ -25,7 +26,7 @@ declare global {
 }
 
 const config = {
-  allowed_repos: [REPO], allowed_actors: [ACTOR], required_pr_label: "cloudlease-ci",
+  allowed_push_refs: ["refs/tags/v*"], allowed_repos: [REPO], allowed_actors: [ACTOR], required_pr_label: "cloudlease-ci",
   max_concurrent_jobs: 1, max_pending_jobs: 1, runner_version: "2.339.0",
   runner_sha256_x64: "f0838d46be1acab720e7d01fdb60ff7b3b5b6c763c3de9d045aadfcbbb4a1599",
   runner_sha256_arm64: "e129f0ffb318df105d5bfe077981e1e064fda500be5e9f115574f490d0e21429",
@@ -248,12 +249,16 @@ it("creates one private Spot runner for a labeled PR, then releases it", async (
   expect(await permits()).toEqual([]);
 });
 
-it("scopes an App installation token for workflow dispatch", async () => {
+function useApp() {
   delete env.GITHUB_ACTIONS_TOKEN;
   env.GITHUB_APP_ID = "1234";
   const key: unknown = JSON.parse(env.GCP_SERVICE_ACCOUNT_KEY);
   if (!key || typeof key !== "object" || !("private_key" in key) || typeof key.private_key !== "string") throw new Error("missing test RSA key");
   env.GITHUB_APP_PRIVATE_KEY = key.private_key;
+}
+
+it("scopes an App installation token for workflow dispatch", async () => {
+  useApp();
   github.run.event = "workflow_dispatch";
   const id = ++seq;
   await expectJob(id, "provisioned");
@@ -365,13 +370,20 @@ it.each([429, 503])("retries GitHub HTTP %s without premature registration", asy
   await retry(id);
 });
 
-it("does not retry a permanent GitHub error", async () => {
+it.each([401, 403, 404, 200])("retries GitHub setup errors and alerts once for HTTP %s", async (status) => {
   const id = ++seq;
-  github.responses.set(PR, { status: 403, body: {} });
-  await expectJob(id, "failed");
-  await expectJob(id, "duplicate");
-  expect(github.paths).toEqual([RUN, PR]);
-  expect(gcp.inserts).toEqual([]);
+  github.responses.set(PR, { status, body: {} });
+  const start = Date.now();
+  await expectJob(id, "waiting");
+  expect(await retryAt(id)).toBeGreaterThanOrEqual(start + 60_000);
+  await makeDue();
+  await alarm();
+  expect(await phase(id)).toBe("waiting");
+  expect(await retryAt(id)).toBeGreaterThanOrEqual(start + 120_000);
+  expect(github.paths).toEqual([RUN, PR, RUN, PR]);
+  expect(ntfy.sent).toEqual([expect.objectContaining({ priority: "3", title: "GitHub runner authorization failed" })]);
+  github.responses.clear();
+  await retry(id);
 });
 
 it("deletes a late registration without creating a machine", async () => {
@@ -394,8 +406,10 @@ it("reconciles a runner's own lease release on the alarm without a completion we
   await expectJob(first, "provisioned");
   await expectJob(second, "waiting");
   expect((await send(payload(first, "in_progress", runnerName(first)))).status).toBe(200);
+  github.responses.set(jobPath(first), { status: 200, body: { id: first, status: "completed" } });
   await releaseVm();
   await alarm();
+  expect(await phase(first)).toBe("completed");
   expect(github.paths.slice(-2)).toEqual([jobPath(second), REGISTER]);
   expect(gcp.inserts).toHaveLength(2);
   expect(gcp.instances.size).toBe(1);
@@ -568,7 +582,7 @@ it("retries a 403 with no requests remaining", async () => {
   await retry(id);
 });
 
-it("keeps a release until the Run object can read its state again", async () => {
+it.each(["enabled", "no-config", "no-token"])("drains release after Run recovery with %s", async (mode) => {
   const id = ++seq;
   await expectJob(id, "provisioned");
   const owner = [...gcp.instances.values()][0]?.labels["clm-owner"];
@@ -588,6 +602,8 @@ it("keeps a release until the Run object can read its state again", async () => 
   await runInDurableObject(stub, (_, state) => {
     state.storage.sql.exec("UPDATE machines_run SET record=?", record);
   });
+  if (mode === "no-config") delete env.GITHUB_ACTIONS_CONFIG;
+  if (mode === "no-token") delete env.GITHUB_ACTIONS_TOKEN;
   await alarm();
   expect(await work()).toBe(1);
   await runInDurableObject(jobs(), (_, state) => {
@@ -671,4 +687,87 @@ it("uses a live job assignment when the in-progress delivery is missing", async 
   expect((await send(payload(b, "completed"))).status).toBe(200);
   await alarm();
   await vi.waitUntil(() => gcp.instances.size === 1);
+});
+
+async function retryAt(id: number) {
+  return runInDurableObject(jobs(), (_, state) =>
+    state.storage.sql.exec("SELECT json_extract(phase,'$.next_retry_at') AS at FROM github_jobs WHERE job_id=?", String(id)).one().at);
+}
+
+async function makeDue() {
+  await runInDurableObject(jobs(), (_, state) => {
+    state.storage.sql.exec("UPDATE github_jobs SET phase=json_set(phase,'$.next_retry_at',0)");
+  });
+}
+
+it("refuses a client token for the runner app", async () => {
+  const saved = env.CLIENT_TOKENS;
+  try {
+    env.CLIENT_TOKENS = JSON.stringify({ "github-actions": "a".repeat(64) });
+    const response = await call("GET", "/v1/health", null);
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ github_actions: false });
+  } finally {
+    env.CLIENT_TOKENS = saved;
+  }
+});
+
+it("ignores unrelated hosted jobs without a row or alarm", async () => {
+  const job = payload(++seq, "in_progress", "GitHub Actions 1");
+  job.workflow_job.labels = ["ubuntu-24.04"];
+  expect(await (await send(job)).json()).toEqual({ status: "ignored" });
+  await runInDurableObject(jobs(), async (_, state) => {
+    expect(state.storage.sql.exec("SELECT count(*) AS n FROM github_jobs").one().n).toBe(0);
+    expect(await state.storage.getAlarm()).toBeNull();
+  });
+});
+
+it("limits alarm work to four claims and shares each installation token for one pass", async () => {
+  useApp();
+  env.GITHUB_ACTIONS_CONFIG = { ...config, max_concurrent_jobs: 5, max_pending_jobs: 5 };
+  await runInDurableObject(gateStub(), (_, state) => {
+    state.storage.sql.exec("INSERT INTO cloudlease_permits VALUES ('busy','other',1,100,?,'active')", Date.now() + 600_000);
+  });
+  const first = ++seq;
+  for (let i = 0; i < 5; i++) expect((await send(payload(first + i))).status).toBe(202);
+  seq += 4;
+  const start = Date.now();
+  await alarm();
+  expect(github.paths.filter(p => p === INSTALL)).toHaveLength(1);
+  expect(github.paths.filter(p => p === RUN)).toHaveLength(4);
+  expect(github.paths).not.toContain(REGISTER);
+  expect(await retryAt(first)).toBeGreaterThanOrEqual(start + 60_000);
+  expect(await retryAt(first + 4)).toBeLessThanOrEqual(start);
+  await alarm();
+  expect(github.paths.filter(p => p === INSTALL)).toHaveLength(2);
+  expect(github.paths.filter(p => p === RUN)).toHaveLength(5);
+  await makeDue();
+  await alarm();
+  expect(await retryAt(first)).toBeGreaterThanOrEqual(start + 120_000);
+  expect(gcp.inserts).toHaveLength(0);
+});
+
+it("alerts once at queue expiry and retries unknown statuses", async () => {
+  const id = ++seq;
+  github.responses.set(jobPath(id), { status: 200, body: { id, status: "waiting" } });
+  await expectJob(id, "waiting");
+  expect(ntfy.sent).toHaveLength(0);
+  await runInDurableObject(jobs(), (_, state) => {
+    state.storage.sql.exec("UPDATE github_jobs SET phase=json_set(phase,'$.pending.expires_at',0)");
+  });
+  await alarm();
+  await alarm();
+  expect(await phase(id)).toBe("completed");
+  expect(ntfy.sent).toEqual([expect.objectContaining({ priority: "3", title: "GitHub queue expired", body: `${REPO} job ${id} expired before pickup` })]);
+});
+
+it("recovers a lost busy runner after one early queued delivery", async () => {
+  const id = ++seq;
+  await expectJob(id, "provisioned");
+  expect((await send(payload(id, "in_progress", runnerName(id)))).status).toBe(200);
+  await releaseVm();
+  await expectJob(id, "duplicate");
+  await alarm();
+  expect(github.runners.get(12)).toBe(runnerName(id, 2));
+  expect(github.paths.slice(-5)).toEqual([jobPath(id), RUN, PR, jobPath(id), REGISTER]);
 });

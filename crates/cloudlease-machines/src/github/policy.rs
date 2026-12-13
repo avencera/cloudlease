@@ -101,7 +101,7 @@ pub fn evaluate_queued_webhook(
         Err(e) => return Ignore(e),
     };
     if payload.workflow_job.labels.iter().any(|s| {
-        !["self-hosted", "linux", "x64", "arm64"]
+        !["self-hosted", "linux"]
             .iter()
             .any(|v| v.eq_ignore_ascii_case(s))
             && !label.as_str().eq_ignore_ascii_case(s)
@@ -235,6 +235,8 @@ pub struct PullRequestDetails {
 /// Why verification failed
 #[derive(Debug, PartialEq, Eq)]
 pub enum PolicyRejectReason {
+    /// The signed delivery no longer has an authorized route
+    RouteRemoved,
     /// Unexpected repository
     RepositoryMismatch,
     /// Wrong workflow or finished run
@@ -307,7 +309,7 @@ pub fn evaluate_workflow_run(
         || run
             .triggering_actor
             .as_ref()
-            .is_some_and(|a| actor(config, a).is_none())
+            .is_none_or(|a| actor(config, a).is_none())
     {
         return Reject(R::ActorNotAllowed);
     }
@@ -320,10 +322,8 @@ pub fn evaluate_workflow_run(
                 pr_number: p.number,
             }),
         AllowedWorkflowEvent::Push
-            if config.allowed_push_refs.as_ref().is_some_and(|patterns| {
-                run.head_branch
-                    .as_ref()
-                    .is_none_or(|branch| !patterns.iter().any(|p| p.matches(branch)))
+            if run.head_branch.as_ref().is_none_or(|branch| {
+                !config.allowed_push_refs.iter().any(|p| p.matches(branch))
             }) =>
         {
             Reject(R::PushRefNotAllowed)

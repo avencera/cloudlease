@@ -52,23 +52,26 @@ For pushes, the workflow run API supplies an unqualified `head_branch`.
 A branch and a tag with the same short name can both match. Keep the full ref
 check in the workflow. This avoids granting the GitHub App Contents read access.
 
-**Protect job assignment too.** GitHub assigns jobs by matching runner labels. A JIT
+On public repositories, **Require approval for all outside contributors** is
+the primary gate before assignment. GitHub assigns jobs by matching runner labels. A JIT
 registration accepts one job but does not bind it to the job ID in the webhook.
-Restrict who can change workflows, require approval for all outside contributors,
-and never approve untrusted code for a self-hosted runner. Review other workflows
-that can request even a subset of these labels. If you cannot control which jobs
+Restrict who can change workflows. Never approve untrusted code for a self-hosted
+runner. Review other workflows that can request even a subset of these labels. If you cannot control which jobs
 can match, keep self-hosted runners off for the public repository.
 
 As a second check, `ACTIONS_RUNNER_HOOK_JOB_STARTED` checks the assigned job
 before its first step. It requires an allowed repository, actor and triggering
 actor. It checks `allowed_events` and rejects `pull_request_target`. Push jobs require
 a full `GITHUB_REF` that matches `allowed_push_refs`. For PRs, it also checks the event's
-head repository, author and required label. A failed check stops the job.
-Keep outside-contributor approval enabled.
+head repository, author and required label. On a mismatch, the hook terminates the
+runner listener and worker before later steps can run. This check provides
+defense in depth. Keep outside-contributor approval enabled.
 
 Assume a job can read the entire VM. Cloudlease supplies only that runner's single-use
 `encoded_jit_config` and the single-lease token in `/etc/cloudlease/lease.json`.
 The launcher unlinks the JIT file as soon as it reads it, before starting the runner.
+Cloud project readers with instance metadata access can read VM user data.
+Limit GCP `compute.instances.get` and AWS `ec2:DescribeInstanceAttribute` access.
 Root job code can still read the JIT value in cloud-init user data and
 `/proc/*/cmdline`. Isolation depends on each JIT configuration being valid for
 one runner and one job only. Keep shell tracing off. The VM receives no cloud provider
