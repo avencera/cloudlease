@@ -29,6 +29,7 @@ spend report, classes and runs of every app (see [Inspection](#inspection)).
 | `GET /v1/leases/{lease_id}` | client, or the lease's token | `200` lease; `410` to the lease token once the lease ended |
 | `POST /v1/leases/{lease_id}/release` | client, or the lease's token | `202` lease, `200` if it had already ended |
 | `POST /v1/leases/{lease_id}/renew` | the lease's token only | `200` with `heartbeat_deadline_at`, `hard_deadline_at` and `idle_hold_until`; `410` once ended |
+| `POST /v1/leases/{lease_id}/cpu` | the live lease's token only | `201` with the recorded check, or `410` after expiry or release |
 | `GET /v1/spend?since=<RFC 3339>` | operator | `200` spend report (see [Spend report](#spend-report)); a client token answers `403` |
 | `GET /v1/classes` | operator or client | `200` caps and the classes the caller may see (see [Inspection](#inspection)) |
 | `GET /v1/runs?state=active\|all&since=<RFC 3339>` | operator or client | `200` the runs the caller may see, newest first (see [Inspection](#inspection)) |
@@ -59,6 +60,14 @@ Bodies:
 - run release: `{"reason": "requested"}`
 - lease release: `{"reason": "requested" | "idle" | "done"}`
 - renew: `{}`
+- CPU check: `{"logical_cpus":16,"samples":30,"average_millicpus":4100,"p90_millicpus":5800,"peak_millicpus":9200,"peak_memory_mib":7168}`.
+  CPU counts use thousandths of a logical CPU. Peak memory can be null.
+  The [opt-in CLI check](../../crates/cloudlease-cli/README.md#check-cpu-use-during-a-job)
+  sends only these numbers. The run object adds `lease_id` and `recorded_at`
+  to the submitted `window` and keeps the latest 16 checks in its SQLite run
+  record. `GET /v1/runs` includes them in `cpu_checks`, newest first, under
+  the same access rules as the run. The field is absent until the first check.
+  These self-reported measurements have no effect on heartbeats, billing or alerts.
 
 A lease is `provisioning` until its droplet or server exists or it first renews, then
 `running`, `releasing` once it ended, and `released` only after the provider confirms every

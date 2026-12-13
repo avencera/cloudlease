@@ -645,6 +645,34 @@ impl Report for RunsOutput {
             ]);
         }
         table(out, &rows);
+        let mut checks = vec![
+            [
+                "LEASE", "RECORDED", "SAMPLES", "CPUS", "AVG", "P90", "PEAK", "RAM_GiB",
+            ]
+            .map(ToOwned::to_owned)
+            .to_vec(),
+        ];
+        for check in self.runs.iter().flat_map(|run| run.cpu_checks.checks()) {
+            let reading = check.window.reading();
+            let cpus = |milli| format!("{:.1}", f64::from(milli) / 1000.0);
+            checks.push(vec![
+                check.lease_id.to_string(),
+                check.recorded_at.to_rfc3339(),
+                reading.samples.to_string(),
+                reading.logical_cpus.to_string(),
+                cpus(reading.average_millicpus),
+                cpus(reading.p90_millicpus),
+                cpus(reading.peak_millicpus),
+                reading.peak_memory_mib.map_or_else(
+                    || "-".to_owned(),
+                    |mib| format!("{:.1}", f64::from(mib) / 1024.0),
+                ),
+            ]);
+        }
+        if checks.len() > 1 {
+            out.push_str("\nSaved host CPU checks (busy logical CPUs and peak RAM)\n");
+            table(out, &checks);
+        }
         write_unanswered(out, self.complete, &self.unanswered);
     }
 }

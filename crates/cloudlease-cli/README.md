@@ -2,7 +2,8 @@
 
 The `cloudlease` binary has three families of commands:
 
-- `status` diagnoses the binary, its config and both Workers, and `machines` reads the
+- `cpu` measures the local Linux host during a job. `status` diagnoses the binary,
+  its config and both Workers, and `machines` reads the
   machines Worker (`apps/machines`): the classes a token may rent, its runs and, for the
   operator, accrued spend. Renting machines goes through `homebased pool`; cloudlease only
   shows what the Worker holds
@@ -40,7 +41,7 @@ file name:
 
 ```sh
 set -eu
-tag=cli-v0.2.0
+tag=cli-v0.3.0
 target=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl
 sha256='<64-hex-sha256>'
 dir=$(mktemp -d)
@@ -58,6 +59,68 @@ Keep the digest literal in the job or boot data rather than fetching `SHA256SUMS
 the binary, so a replaced release asset cannot swap what runs. A machine's boot mounts scratch
 with its own embedded helper before this binary is installed (`infra/aws-machines/README.md`,
 "Large scratch").
+
+## Check CPU use during a job
+
+Run `cloudlease cpu` on the Linux machine doing the work. It takes ten one-second
+samples by default. Use `cloudlease cpu --seconds 30 --json` for a longer check.
+The command needs no Worker configuration and sends nothing by default. It
+rejects `--config` and `--context`.
+
+For a pool job or a GitHub Actions step, [install the binary](#on-a-machine)
+and run the check in the same shell as a representative phase. For example,
+use this block for a build that usually takes more than 30 seconds.
+
+```sh
+cloudlease cpu --seconds 30 >&2 &
+sampler=$!
+status=0
+cargo build --release || status=$?
+wait "$sampler" || true
+exit "$status"
+```
+
+The report appears in the log when sampling ends. A short build leaves idle
+time in the sample. Pick a shorter window in that case. Repeat during the
+busiest phase before changing the machine size.
+
+- **Busy CPUs** are equivalent fully busy logical CPUs across the host.
+  The mean uses CPU time over the whole window. The p90 is the value at or
+  below which at least 90% of samples fall. The peak is the busiest sample.
+  I/O wait and time taken by the hypervisor (steal) are shown separately.
+  If Linux moves time between idle and I/O wait and either counter drops,
+  the check uses their combined time and marks the wait percentage unavailable.
+- **Peak host RAM** is the largest sampled difference between total and
+  available memory. Missing readings give an unavailable peak. Short spikes
+  can fall between samples.
+- Other jobs count too. On a shared host or in a container, check job limits
+  before using host figures. The process parallelism estimate can differ
+  from the host count. It does not change the host percentage.
+
+For example, if a 64-CPU job averages 5 busy CPUs and stays below 8 for 90%
+of samples, try a smaller class with enough RAM, storage and bandwidth.
+Compare time and cost for the same work and outputs. A brief peak alone
+does not tell you whether more CPUs save time.
+
+### Save and read a check
+
+On an active Cloudlease machine, add `--save` to send one summary using the
+machine's owner-only lease file. The process needs permission to read that
+file. Other Linux hosts can use the local check. A failed save returns a
+nonzero exit code and leaves the measurement on stdout.
+
+```sh
+cloudlease cpu --seconds 30 --save
+# later, on a host with machines read access
+cloudlease machines runs --all --since 7d
+```
+
+Cloudflare keeps the latest 16 checks per run, across all its machines.
+The listing includes the lease, receipt time, sample count, logical CPUs,
+average, p90, peak and sampled peak RAM. In `machines runs --json`, see
+`runs[].cpu_checks`. The saved CPU counts use thousandths of a CPU and RAM
+uses MiB. Runs without saved checks omit this field. A check never renews
+the lease, changes the machine size or sends an alert.
 
 ## Status and machines
 

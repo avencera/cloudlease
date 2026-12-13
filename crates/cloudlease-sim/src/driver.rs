@@ -1011,6 +1011,7 @@ fn outcome(
             Body::Run(view) => format!("{} run {:?}", reply.status, view.state),
             Body::Lease(view) => format!("{} lease {}", reply.status, view.lease_id),
             Body::Renew(_) => format!("{} renewed", reply.status),
+            Body::Cpu(check) => format!("{} CPU check for {}", reply.status, check.lease_id),
         },
         Some(Err(error)) => format!("{} {}", error.code.as_str(), error.message),
     }

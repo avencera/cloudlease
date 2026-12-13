@@ -1,5 +1,4 @@
-//! The binary's Worker-facing surface: `status`, `machines`, `queue profiles`, the config
-//! layout and `--version`, against local fake Workers
+//! The binary's local diagnostics and Worker-facing commands against local fake Workers
 
 use std::{
     collections::BTreeMap,
@@ -328,6 +327,46 @@ fn machines_env<'a>(url: &'a str, token: &'a str) -> Vec<(&'a str, &'a str)> {
         "CLOUDLEASE_MACHINES_CLIENT_TOKEN"
     };
     vec![("CLOUDLEASE_MACHINES_URL", url), (variable, token)]
+}
+
+#[test]
+fn cpu_samples_this_host_without_loading_worker_config() {
+    let home = Home::new();
+    home.write_config("invalid TOML", 0o600);
+    let output = home.run(&["cpu", "--seconds", "1", "--json"], &[]);
+    if cfg!(target_os = "linux") {
+        assert!(output.status.success(), "{}", stderr(&output));
+        let report = json_out(&output);
+        assert_eq!(report["scope"], "linux_host");
+        assert_eq!(report["samples"], 1);
+        assert!(report["elapsed_seconds"].as_f64().unwrap() >= 1.0);
+        let cpus = report["logical_cpus"].as_u64().unwrap();
+        assert!(cpus > 0);
+        let busy = report["average_busy_cpus"].as_f64().unwrap();
+        assert!((0.0..=cpus as f64).contains(&busy));
+        assert_eq!(report["average_busy_cpus"], report["peak_busy_cpus"]);
+        assert_eq!(report["average_busy_cpus"], report["p90_busy_cpus"]);
+    } else {
+        assert_eq!(output.status.code(), Some(6));
+        assert!(output.stdout.is_empty());
+        assert!(stderr(&output).contains("Linux"));
+    }
+}
+
+#[test]
+fn cpu_rejects_worker_selection() {
+    let output = Home::new().run(&["--context", "lab", "cpu", "--json"], &[]);
+    assert_eq!(output.status.code(), Some(2));
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"], "invalid_request");
+    assert!(error["message"].as_str().unwrap().contains("--context"));
+}
+
+#[test]
+fn cpu_rejects_an_empty_sample_window() {
+    let output = Home::new().run(&["cpu", "--seconds", "0"], &[]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("--seconds"));
 }
 
 #[test]
@@ -742,6 +781,43 @@ fn empty_machines_listings_name_their_scope() {
     assert_eq!(report["endpoint"], machines.url);
     assert_eq!(report["filter"], json!({"state": "active"}));
     assert_eq!(report["runs"], json!([]));
+}
+
+#[test]
+fn machines_runs_keeps_saved_cpu_windows_with_their_lease() {
+    let machines = FakeWorker::start(|_, _| {
+        let mut run = run_summary();
+        run["cpu_checks"] = json!([{
+            "lease_id": format!("{RUN_ID}-2"), "recorded_at": "2026-12-07T15:30:00Z",
+            "window": { "logical_cpus": 64, "samples": 30, "average_millicpus": 4300,
+                "p90_millicpus": 5600, "peak_millicpus": 9200, "peak_memory_mib": 7680 }
+        }]);
+        (
+            200,
+            json!({
+                "version":"0.3.0", "scope":{"role":"operator"}, "filter":{"state":"active"},
+                "as_of":"2026-12-07T16:00:00Z", "complete":true, "runs":[run], "unanswered":[]
+            }),
+        )
+    });
+    let home = Home::new();
+    let vars = machines_env(&machines.url, MACHINES_OPERATOR);
+    let output = home.run(&["machines", "runs"], &vars);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    let row = text
+        .lines()
+        .find(|line| line.starts_with(&format!("{RUN_ID}-2")))
+        .unwrap();
+    assert_eq!(
+        row.split_whitespace().skip(2).collect::<Vec<_>>(),
+        ["30", "64", "4.3", "5.6", "9.2", "7.5"]
+    );
+    let output = home.run(&["machines", "runs", "--json"], &vars);
+    assert_eq!(
+        json_out(&output)["runs"][0]["cpu_checks"][0]["window"]["average_millicpus"],
+        4300
+    );
 }
 
 #[test]
