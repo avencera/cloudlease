@@ -7,6 +7,7 @@ use cloudlease_core::capacity::CapacityLimit;
 use cloudlease_machines::{
     config::{MachinesConfig, ProviderClass},
     ids::{AppName, ClassName},
+    money::MicroUsd,
 };
 use cloudlease_provider::gcp::{GcpDiskType, GcpProvisioningModel};
 use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
@@ -180,6 +181,14 @@ fn the_committed_machines_config_parses_and_offers_its_classes() {
         vars.get(name).map(Value::to_string)
     })
     .expect("MACHINES_CONFIG parses");
+
+    assert_eq!(config.max_machines_per_run, 8);
+    assert_eq!(config.hourly_spend_cap.get(), 1_600);
+    assert_eq!(
+        config.run_spend_cap,
+        MicroUsd::parse_dollars("120.00").unwrap()
+    );
+    assert_eq!(config.max_run_lifetime, Duration::from_secs(12 * 3600));
 
     let apps = raw["apps"].as_object().expect("MACHINES_CONFIG.apps");
     assert!(!apps.is_empty());
@@ -512,6 +521,17 @@ fn committed_gcp_build_nvme_and_gpu_classes_match_hardware_requirements() {
             class.max_lifetime,
             Duration::from_secs(12 * 3600),
             "{name} overnight max_hours"
+        );
+    }
+
+    // the runners use separate runs but share the hourly gate with the pool
+    let cents = |name| u32::from(gcp_class(name).0.gate_units.get());
+    let runners = 2 * cents("gcp-60c").max(cents("gcp-64c-n4d"));
+    for name in ["gcp-60c", "gcp-90c", "gcp-64c-n4d"] {
+        let pool = u32::from(config.max_machines_per_run) * cents(name);
+        assert!(
+            pool + runners <= u32::from(config.hourly_spend_cap.get()),
+            "{name} pool and two runners must fit"
         );
     }
 
