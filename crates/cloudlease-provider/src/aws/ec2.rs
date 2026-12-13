@@ -652,10 +652,25 @@ pub enum Gp3Error {
 /// its performance, and the throughput is checked against the IOPS actually provisioned.
 /// IOPS above 3,000 with throughput left at 125 MiB/s, or the reverse, is still a valid
 /// pair: name the baseline value for the half that does not change.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(try_from = "RawGp3Performance")]
 pub struct Gp3Performance {
     iops: u32,
     throughput_mibps: u32,
+}
+
+#[derive(serde::Deserialize)]
+struct RawGp3Performance {
+    iops: u32,
+    throughput_mibps: u32,
+}
+
+impl TryFrom<RawGp3Performance> for Gp3Performance {
+    type Error = Gp3Error;
+
+    fn try_from(raw: RawGp3Performance) -> Result<Self, Self::Error> {
+        Self::new(raw.iops, raw.throughput_mibps)
+    }
 }
 
 impl Gp3Performance {
@@ -756,6 +771,18 @@ impl Gp3RootVolume {
     #[must_use]
     pub const fn performance(self) -> Option<Gp3Performance> {
         self.performance
+    }
+
+    /// Returns the configured performance or the gp3 baseline when omitted
+    #[must_use]
+    pub const fn effective_performance(self) -> Gp3Performance {
+        match self.performance {
+            Some(performance) => performance,
+            None => Gp3Performance {
+                iops: GP3_BASELINE_IOPS,
+                throughput_mibps: GP3_BASELINE_THROUGHPUT_MIBPS,
+            },
+        }
     }
 }
 

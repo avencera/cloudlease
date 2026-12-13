@@ -84,7 +84,7 @@ pub enum Since {
 impl Since {
     const DEFAULT: Self = Self::Ago(Duration::from_secs(24 * 60 * 60));
 
-    fn resolve(self, now: UnixMillis) -> Timestamp {
+    pub(crate) fn resolve(self, now: UnixMillis) -> Timestamp {
         match self {
             Self::At(time) => time,
             Self::Ago(duration) => {
@@ -98,7 +98,7 @@ impl Since {
     }
 }
 
-fn parse_since(raw: &str) -> Result<Since, String> {
+pub(crate) fn parse_since(raw: &str) -> Result<Since, String> {
     if let Ok(time) = Timestamp::parse(raw) {
         return Ok(Since::At(time));
     }
@@ -153,6 +153,7 @@ pub(crate) enum MachinesOutput {
     Runs(RunsOutput),
     /// `machines spend`
     Spend(SpendOutput),
+    Saved(crate::usage::Saved),
 }
 
 /// Takes the machines Worker settings, or the usage error that says what to set
@@ -162,6 +163,32 @@ pub(crate) fn require(config: WorkerConfig<MachinesAccess>) -> Result<MachinesAc
         WorkerConfig::Unconfigured { reason, .. } => Err(CliError::usage(reason)),
         WorkerConfig::Invalid { error, .. } => Err(CliError::usage(error)),
     }
+}
+
+pub(crate) fn read_classes(
+    reader: &Reader,
+    access: &MachinesAccess,
+) -> Result<ClassesReport, CliError> {
+    let endpoint = &access.endpoint;
+    let (role, token) = access.tokens.reader();
+    reader
+        .get_json(url(endpoint, "/v1/classes")?, Some(token))
+        .map_err(|failure| read_error(endpoint, "/v1/classes", role, &failure))
+}
+pub(crate) fn read_runs(
+    reader: &Reader,
+    access: &MachinesAccess,
+    filter: RunFilter,
+) -> Result<RunsReport, CliError> {
+    let endpoint = &access.endpoint;
+    let (role, token) = access.tokens.reader();
+    let path = match filter {
+        RunFilter::Active => "/v1/runs?state=active".to_owned(),
+        RunFilter::All { since } => format!("/v1/runs?state=all&since={}", since.to_rfc3339()),
+    };
+    reader
+        .get_json(url(endpoint, &path)?, Some(token))
+        .map_err(|failure| read_error(endpoint, "/v1/runs", role, &failure))
 }
 
 /// Runs one machines command
@@ -174,10 +201,7 @@ pub(crate) fn run(
     let endpoint = &access.endpoint;
     match command {
         MachinesCommand::Classes(args) => {
-            let (role, token) = access.tokens.reader();
-            let report: ClassesReport = reader
-                .get_json(url(endpoint, "/v1/classes")?, Some(token))
-                .map_err(|failure| read_error(endpoint, "/v1/classes", role, &failure))?;
+            let report = read_classes(&reader, access)?;
             Ok(MachinesOutput::Classes(ClassesOutput::new(
                 endpoint.clone(),
                 args.provider,
@@ -185,23 +209,20 @@ pub(crate) fn run(
             )))
         }
         MachinesCommand::Runs(args) => {
-            let path = match (args.all, args.since) {
+            let filter = match (args.all, args.since) {
                 (false, Some(_)) => {
                     return Err(CliError::usage(
                         "--since needs --all: active runs are listed as of now, while --all \
                          lists every run since a time",
                     ));
                 }
-                (false, None) => "/v1/runs?state=active".to_owned(),
+                (false, None) => RunFilter::Active,
                 (true, since) => {
                     let since = since.unwrap_or(Since::DEFAULT).resolve(now);
-                    format!("/v1/runs?state=all&since={}", since.to_rfc3339())
+                    RunFilter::All { since }
                 }
             };
-            let (role, token) = access.tokens.reader();
-            let report: RunsReport = reader
-                .get_json(url(endpoint, &path)?, Some(token))
-                .map_err(|failure| read_error(endpoint, "/v1/runs", role, &failure))?;
+            let report = read_runs(&reader, access, filter)?;
             Ok(MachinesOutput::Runs(RunsOutput::new(
                 endpoint.clone(),
                 report,
@@ -577,7 +598,7 @@ impl RunsOutput {
     }
 }
 
-fn write_unanswered(out: &mut String, complete: bool, unanswered: &[UnansweredRun]) {
+pub(crate) fn write_unanswered(out: &mut String, complete: bool, unanswered: &[UnansweredRun]) {
     if complete {
         return;
     }

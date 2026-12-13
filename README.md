@@ -6,6 +6,14 @@ retrying until the provider confirms the resources are gone. A scheduled sweep d
 tagged resource that no live lease claims. That includes resources whose owner object never
 existed, such as leftovers from a crashed create.
 
+## Measure a job
+
+Run `cloudlease report usage --seconds 30` during a Linux job. It saves the
+check when it can read the machine lease. With machines read access, use
+`cloudlease report history --since 7d` and `cloudlease report sizing --since 7d`
+to review checks and compare CPU and RAM needs by lease. All three accept
+`--json`. See [sampling and sizing](crates/cloudlease-cli/README.md#check-cpu-use-during-a-job).
+
 ## Crates
 
 | Crate | What it holds | Runtime |
@@ -16,7 +24,7 @@ existed, such as leftovers from a crashed create.
 | `cloudlease-queue` | The leased-work queue: units, leases, progress, artifacts, capability handshakes, worker profiles, managed pools with optional spend caps, the external adapter contract, and the Vast.ai profile-to-`VastInstanceSpec` conversion. Work protocols v2 and v3 match CloudDeck's byte for byte | any, including `wasm32-unknown-unknown` |
 | `cloudlease-client` | Async HTTP client for workers and operators over the work protocols, including managed bootstrap | native |
 | `cloudlease-worker-runtime` | A reusable worker loop: claim, renew, heartbeat, artifacts, observations and log push. See its [README](crates/cloudlease-worker-runtime/README.md) | native |
-| `cloudlease-cli` | The `cloudlease` binary: [opt-in CPU checks](crates/cloudlease-cli/README.md#check-cpu-use-during-a-job) on Linux machines and GitHub Actions runners, `status` and the `machines` views of the machines Worker (classes, runs, spend), the operator commands for queues, workers, units, managed pools, worker profiles and provider cleanup, and the operations commands for staging and pulling runs, scratch disks on AWS machines and the guarded machines Worker deploy. See its [README](crates/cloudlease-cli/README.md) | native Linux and macOS |
+| `cloudlease-cli` | The `cloudlease` binary: [CPU and RAM checks, history and sizing advice](crates/cloudlease-cli/README.md#check-cpu-use-during-a-job) on Linux machines and GitHub Actions runners, `status` and the `machines` views of the machines Worker (classes, runs, spend), the operator commands for queues, workers, units, managed pools, worker profiles and provider cleanup, and the operations commands for staging and pulling runs, scratch disks on AWS machines and the guarded machines Worker deploy. See its [README](crates/cloudlease-cli/README.md) | native Linux and macOS |
 | `cloudlease-smoke` | `cloudlease-smoke`, which drives a live queue deployment over real HTTP | native |
 | `cloudlease-sim` | Deterministic simulation of the machines run objects, the sweep and the capacity gate over the real provider adapters and faulty fake provider APIs; tests only | any |
 

@@ -333,7 +333,10 @@ fn machines_env<'a>(url: &'a str, token: &'a str) -> Vec<(&'a str, &'a str)> {
 fn cpu_samples_this_host_without_loading_worker_config() {
     let home = Home::new();
     home.write_config("invalid TOML", 0o600);
-    let output = home.run(&["cpu", "--seconds", "1", "--no-save", "--json"], &[]);
+    let output = home.run(
+        &["report", "usage", "--seconds", "1", "--no-save", "--json"],
+        &[],
+    );
     if cfg!(target_os = "linux") {
         assert!(output.status.success(), "{}", stderr(&output));
         let report = json_out(&output);
@@ -356,14 +359,14 @@ fn cpu_samples_this_host_without_loading_worker_config() {
 
 #[test]
 fn cpu_rejects_conflicting_save_options() {
-    let output = Home::new().run(&["cpu", "--save", "--no-save"], &[]);
+    let output = Home::new().run(&["report", "usage", "--save", "--no-save"], &[]);
     assert_eq!(output.status.code(), Some(2));
     assert!(stderr(&output).contains("--no-save"));
 }
 
 #[test]
 fn cpu_rejects_worker_selection() {
-    let output = Home::new().run(&["--context", "lab", "cpu", "--json"], &[]);
+    let output = Home::new().run(&["--context", "lab", "report", "usage", "--json"], &[]);
     assert_eq!(output.status.code(), Some(2));
     let error: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(error["error"], "invalid_request");
@@ -372,7 +375,7 @@ fn cpu_rejects_worker_selection() {
 
 #[test]
 fn cpu_rejects_an_empty_sample_window() {
-    let output = Home::new().run(&["cpu", "--seconds", "0"], &[]);
+    let output = Home::new().run(&["report", "usage", "--seconds", "0"], &[]);
     assert_eq!(output.status.code(), Some(2));
     assert!(stderr(&output).contains("--seconds"));
 }
@@ -408,6 +411,7 @@ fn removed_names_fail_as_usage_errors() {
     let home = Home::new();
     let queue = "00000000-0000-7000-8000-000000000000";
     for args in [
+        &["cpu"][..],
         &["--profile", "prod", "queue", "status", queue][..],
         &["profile", "list"][..],
         &["pool", "status", queue][..],
@@ -1150,5 +1154,331 @@ fn status_reports_a_config_path_that_is_not_utf8() {
     assert_eq!(
         report["config"]["resolved_path"],
         path.to_string_lossy().as_ref()
+    );
+}
+
+const REPORT_START: &str = "2026-12-07T15:00:00Z";
+const REPORT_END: &str = "2026-12-07T16:00:00Z";
+
+fn saved_check(lease: u16, at: &str) -> Value {
+    json!({"lease_id":format!("{RUN_ID}-{lease}"),"recorded_at":at,
+        "window":{"logical_cpus":16,"samples":30,"average_millicpus":2150,
+        "p90_millicpus":2900,"peak_millicpus":3201,"peak_memory_mib":6401}})
+}
+
+fn report_worker(checks: Vec<Value>, complete: bool, aws: Option<Value>) -> FakeWorker {
+    FakeWorker::start(move |target, bearer| {
+        let Some(scope) = scope_for(bearer) else {
+            return unauthorized();
+        };
+        if target == "/v1/classes" {
+            return (200, aws.clone().unwrap());
+        }
+        let Some(since) = target.strip_prefix("/v1/runs?state=all&since=") else {
+            return (404, json!({}));
+        };
+        let mut run = run_summary();
+        run["class"] = json!(if aws.is_some() { "aws-16c" } else { "gcp-16c" });
+        run["provider"] = json!(if aws.is_some() { "aws" } else { "gcp" });
+        run["state"] = json!("released");
+        run["ended_at"] = json!(REPORT_END);
+        run["live_machines"] = json!(0);
+        run["per_hour_usd"] = json!("0.000000");
+        run["cpu_checks"] = json!(checks);
+        let mut missing = unanswered();
+        missing["error"] = json!(format!("timeout {MACHINES_CLIENT}"));
+        (
+            200,
+            json!({"scope":scope,"version":"0.4.0","as_of":REPORT_END,"complete":complete,
+            "filter":{"state":"all","since":since},"runs":[run],
+            "unanswered":if complete{json!([])}else{json!([missing])}}),
+        )
+    })
+}
+
+fn saved_report(worker: &FakeWorker, view: &str) -> Value {
+    let output = Home::new().run(
+        &["report", view, "--since", REPORT_START, "--json"],
+        &machines_env(&worker.url, MACHINES_CLIENT),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!stdout(&output).contains(MACHINES_CLIENT));
+    json_out(&output)
+}
+
+#[test]
+fn history_filters_receipt_times_inclusively_and_keeps_missing_ram() {
+    let mut end = saved_check(1, REPORT_END);
+    end["window"]["peak_memory_mib"] = Value::Null;
+    let worker = report_worker(
+        vec![
+            saved_check(1, "2026-12-07T16:00:00.001Z"),
+            end,
+            saved_check(1, REPORT_START),
+            saved_check(2, "2026-12-07T14:59:59.999Z"),
+        ],
+        true,
+        None,
+    );
+    let report = saved_report(&worker, "history");
+    assert_eq!(report["check_count"], 2);
+    assert_eq!(report["runs_with_checks"], 1);
+    assert_eq!(report["leases"].as_array().unwrap().len(), 1);
+    let row = &report["leases"][0];
+    assert_eq!(row["run_id"], RUN_ID);
+    assert_eq!(row["class"], "gcp-16c");
+    assert_eq!(row["app"], "homebased");
+    assert_eq!(row["state"], "released");
+    assert_eq!(row["checks"][0]["recorded_at"], REPORT_END);
+    assert_eq!(row["checks"][0]["window"]["peak_memory_mib"], Value::Null);
+    assert_eq!(row["checks"][1], saved_check(1, REPORT_START));
+    let text = stdout(&Home::new().run(
+        &["report", "history", "--since", REPORT_START],
+        &machines_env(&worker.url, MACHINES_CLIENT),
+    ));
+    assert!(
+        text.contains("peak RAM unknown") && text.contains("p90 2.900"),
+        "{text}"
+    );
+}
+
+#[test]
+fn sizing_separates_leases_and_protects_peaks_and_missing_data() {
+    let mut checks = Vec::new();
+    for lease in 1..=7 {
+        let mut end = saved_check(lease, REPORT_END);
+        let window = &mut end["window"];
+        match lease {
+            1 => {
+                window["p90_millicpus"] = json!(3000);
+                window["average_millicpus"] = json!(2500);
+            }
+            2 => window["peak_millicpus"] = json!(15900),
+            3 => window["peak_memory_mib"] = Value::Null,
+            4 => window["samples"] = json!(10),
+            5 => window["logical_cpus"] = json!(8),
+            6 => {
+                window["average_millicpus"] = json!(14000);
+                window["p90_millicpus"] = json!(15000);
+                window["peak_millicpus"] = json!(15800);
+            }
+            _ => {}
+        }
+        checks.push(end);
+        if lease != 7 {
+            checks.push(saved_check(lease, REPORT_START));
+        }
+    }
+    let worker = report_worker(checks, true, None);
+    let report = saved_report(&worker, "sizing");
+    let leases = &report["leases"];
+    let trial = &leases[0]["sizing"];
+    assert_eq!(trial["action"], "try_smaller");
+    assert_eq!(trial["windows"], 2);
+    assert_eq!(trial["samples"], 60);
+    assert_eq!(trial["max_average_millicpus"], 2500);
+    assert_eq!(trial["max_p90_millicpus"], 3000);
+    assert_eq!(trial["peak_millicpus"], 3201);
+    assert_eq!(trial["candidate_cpus"], 5);
+    assert_eq!(trial["minimum_ram_mib"], 8002);
+    assert_eq!(trial["candidate_class"], Value::Null);
+    for index in [1, 5] {
+        assert_eq!(leases[index]["sizing"]["action"], "retain");
+    }
+    for index in [2, 3, 4, 6] {
+        assert_eq!(leases[index]["sizing"]["action"], "collect_more");
+    }
+    assert_eq!(leases[2]["sizing"]["peak_memory_mib"], Value::Null);
+    assert_eq!(leases[4]["sizing"]["logical_cpus"], Value::Null);
+    let text = stdout(&Home::new().run(
+        &["report", "sizing", "--since", REPORT_START],
+        &machines_env(&worker.url, MACHINES_CLIENT),
+    ));
+    assert!(
+        text.contains("Try 5 CPUs and at least 8002 MiB RAM")
+            && text.contains("Retain.")
+            && text.contains("Collect more data."),
+        "{text}"
+    );
+}
+
+#[test]
+fn reports_show_incomplete_empty_and_bounded_history() {
+    let worker = report_worker(
+        vec![saved_check(1, REPORT_END), saved_check(1, REPORT_START)],
+        false,
+        None,
+    );
+    let report = saved_report(&worker, "sizing");
+    assert_eq!(report["complete"], false);
+    assert_eq!(report["unanswered"].as_array().unwrap().len(), 1);
+    assert_eq!(report["leases"][0]["sizing"]["action"], "collect_more");
+    let worker = report_worker(vec![saved_check(1, REPORT_END); 200], true, None);
+    let report = saved_report(&worker, "sizing");
+    assert_eq!(report["possibly_truncated_runs"], json!([RUN_ID]));
+    assert!(
+        report["leases"][0]["sizing"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("200")
+    );
+    let worker = report_worker(vec![], true, None);
+    for view in ["history", "sizing"] {
+        let report = saved_report(&worker, view);
+        assert_eq!(report["check_count"], 0);
+        assert!(
+            report["next_step"]
+                .as_str()
+                .unwrap()
+                .contains("report usage")
+        );
+    }
+}
+
+fn aws_class(name: &str, price: &str, cpus: u32, memory: u32) -> Value {
+    json!({"name":name,"provider":"aws","apps":["homebased"],"max_hours":12,"boot_grace_secs":600,
+    "needs_raised_cap":false,"price_per_hour_usd":price,"specs":{
+    "region":"us-east-1","architectures":["x86_64","arm64"],"vcpus":{"min":cpus,"max":cpus},
+    "memory_gib":{"min":memory},"local_storage":{"mode":"excluded"},"min_network_gbps":null,
+    "allow_burstable":false,"allow_bare_metal":false,"allow_accelerators":false,"exclude_types":[],
+    "instance_types":["c6a.2xlarge"],"zones":["us-east-1a"],"pools":1,"root_volume_gib":200,
+    "root_volume_performance":{"iops":6000,"throughput_mibps":500},
+    "spot_max_price_usd":price}})
+}
+
+#[test]
+fn sizing_only_names_a_cheaper_eligible_aws_class_with_proven_capacity() {
+    let catalog = classes(scope_for(Some(MACHINES_CLIENT)).unwrap(), false);
+    let mut choices = vec![
+        aws_class("aws-16c", "0.930000", 16, 32),
+        aws_class("aws-8c", "0.530000", 8, 16),
+        aws_class("too-small", "0.280000", 4, 8),
+        aws_class("low-ram", "0.290000", 8, 7),
+    ];
+    for (index, (path, value)) in [
+        ("/apps", json!(["other"])),
+        ("/needs_raised_cap", json!(true)),
+        ("/specs/root_volume_gib", json!(50)),
+        ("/specs/root_volume_performance/iops", json!(3000)),
+        (
+            "/specs/root_volume_performance/throughput_mibps",
+            json!(125),
+        ),
+        ("/specs/architectures", json!(["arm64"])),
+        ("/specs/allow_accelerators", json!(true)),
+        ("/specs/local_storage", json!({"mode":"any"})),
+        ("/specs/vcpus/max", Value::Null),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut class = aws_class(&format!("mismatch-{index}"), "0.300000", 8, 16);
+        *class.pointer_mut(path).unwrap() = value;
+        choices.push(class);
+    }
+    let check = |choices: &[Value]| {
+        let mut catalog = catalog.clone();
+        catalog["classes"] = json!(choices);
+        let worker = report_worker(
+            vec![saved_check(1, REPORT_END), saved_check(1, REPORT_START)],
+            true,
+            Some(catalog),
+        );
+        let report = saved_report(&worker, "sizing");
+        assert_eq!(worker.seen()[1].bearer.as_deref(), Some(MACHINES_CLIENT));
+        report["leases"][0]["sizing"].clone()
+    };
+    assert_eq!(check(&choices)["candidate_class"], "aws-8c");
+    let mut pair = choices[..2].to_vec();
+    pair[1]["specs"]["root_volume_performance"] = json!({"iops":8000,"throughput_mibps":750});
+    assert_eq!(check(&pair)["candidate_class"], "aws-8c");
+    for index in 0..2 {
+        let mut legacy = pair.clone();
+        legacy[index]["specs"]
+            .as_object_mut()
+            .unwrap()
+            .remove("root_volume_performance");
+        let trial = check(&legacy);
+        assert_eq!(trial["candidate_cpus"], 5);
+        assert_eq!(trial["candidate_class"], Value::Null);
+    }
+    choices[1]["price_per_hour_usd"] = json!("0.930000");
+    let trial = check(&choices);
+    assert_eq!(trial["candidate_class"], Value::Null);
+    assert_eq!(trial["candidate_cpus"], 5);
+}
+
+#[test]
+fn saved_reports_use_a_week_by_default_and_surface_read_errors() {
+    use cloudlease_machines::time::Timestamp;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let worker = FakeWorker::start(|_, _| unauthorized());
+    let home = Home::new();
+    let vars = machines_env(&worker.url, MACHINES_CLIENT);
+    let week_ago = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            - 604_800_000
+    };
+    for view in ["history", "sizing"] {
+        let before = week_ago();
+        let output = home.run(&["report", view, "--json"], &vars);
+        assert_eq!(output.status.code(), Some(3));
+        assert!(!stderr(&output).contains(MACHINES_CLIENT));
+        let seen = worker.seen();
+        let since = seen
+            .last()
+            .unwrap()
+            .target
+            .strip_prefix("/v1/runs?state=all&since=")
+            .unwrap();
+        let millis = Timestamp::parse(since).unwrap().0.as_millis();
+        assert!((before..=week_ago()).contains(&u128::from(millis)));
+        assert_eq!(
+            home.run(&["report", view, "--since", "0d"], &vars)
+                .status
+                .code(),
+            Some(2)
+        );
+    }
+    assert_eq!(worker.seen().len(), 2);
+}
+
+#[test]
+fn overlapping_receipts_and_failed_catalog_reads_have_distinct_outcomes() {
+    let overlap = report_worker(
+        vec![
+            saved_check(1, REPORT_END),
+            saved_check(1, "2026-12-07T15:59:31Z"),
+        ],
+        true,
+        None,
+    );
+    let report = saved_report(&overlap, "sizing");
+    assert!(
+        report["leases"][0]["sizing"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("overlap")
+    );
+    let separate = report_worker(
+        vec![
+            saved_check(1, REPORT_END),
+            saved_check(1, "2026-12-07T15:59:30Z"),
+        ],
+        true,
+        Some(json!({})),
+    );
+    let report = saved_report(&separate, "sizing");
+    let advice = &report["leases"][0]["sizing"];
+    assert_eq!(advice["candidate_cpus"], 5);
+    assert!(
+        advice["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Catalog unavailable")
     );
 }
