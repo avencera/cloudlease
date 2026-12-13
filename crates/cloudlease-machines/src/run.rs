@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     config::Heartbeat,
+    cpu::CpuHistory,
     ids::{AppName, ClassName, Hostname, MachineId, RequestId, RunId, RunName},
     money::{BilledLife, Billing, Dollars, MicroUsd, Spend, TEARDOWN_RESERVE},
     provider::{MachineKind, ProviderName},
@@ -78,7 +79,7 @@ impl RunEnd {
     }
 }
 
-/// One run, fixed at create except for its end
+/// One run and its lifecycle and measurement history
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RunRecord {
     /// The run
@@ -119,6 +120,9 @@ pub struct RunRecord {
     /// asking does not flood the topic
     #[serde(default)]
     pub create_failure_alerted: bool,
+    /// Recent CPU checks submitted by the run’s machines
+    #[serde(default, skip_serializing_if = "CpuHistory::is_empty")]
+    pub cpu_checks: CpuHistory,
 }
 
 impl RunRecord {
@@ -906,6 +910,7 @@ mod tests {
             requested_spend_cap_cents: None,
             ended: None,
             create_failure_alerted: false,
+            cpu_checks: Default::default(),
         }
     }
 

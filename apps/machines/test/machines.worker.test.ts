@@ -211,6 +211,46 @@ describe("cloudlease machines in miniflare", () => {
     await expectError(await call("GET", `/v1/leases/${first.lease_id}`, OTHER_CLIENT), 404, "lease_not_found");
   });
 
+  it("keeps only the last 16 CPU checks and never renews a lease to record one", async () => {
+    const run = await createRun();
+    const lease = await createMachine(run, "hb-cpu");
+    const token = leaseToken("hb-cpu");
+    const path = `/v1/leases/${lease.lease_id}/cpu`;
+    const reading = {
+      logical_cpus: 8, samples: 10, average_millicpus: 1250, p90_millicpus: 3000,
+      peak_millicpus: 6000, peak_memory_mib: 3510,
+    };
+    await expectError(await call("POST", path, CLIENT, reading), 403, "forbidden");
+    await expectError(await call("POST", path, "wrong", reading), 401, "unauthorized");
+    await expectError(await call("POST", path, token, { ...reading, peak_millicpus: 8001 }), 400, "invalid_request");
+    await expectError(await call("POST", path, token, { ...reading, command: "extra" }), 400, "invalid_request");
+    await expectError(
+      await call("POST", path, token, { ...reading, samples: 1, p90_millicpus: 6000 }), 400, "invalid_request",
+    );
+    await expectError(await call("POST", path, token, { ...reading, samples: 9 }), 400, "invalid_request");
+    for (let samples = 10; samples <= 26; samples++) {
+      const saved = await call("POST", path, token, { ...reading, samples });
+      expect(saved.status).toBe(201);
+      expect(await saved.json()).toMatchObject({ lease_id: lease.lease_id, window: { ...reading, samples } });
+    }
+    expect((await readLease(lease.lease_id)).heartbeat_deadline_at).toBe(lease.heartbeat_deadline_at);
+    expect((await call("POST", `/v1/runs/${run.run_id}/release`, CLIENT, { reason: "requested" })).status).toBe(202);
+    await expectError(await call("POST", path, token, reading), 410, "lease_ended");
+    const list = "/v1/runs?state=all";
+    const own = await call("GET", list, CLIENT);
+    expect(await own.json()).toMatchObject({
+      runs: expect.arrayContaining([expect.objectContaining({
+        run_id: run.run_id,
+        cpu_checks: Array.from({ length: 16 }, (_, index) => expect.objectContaining({
+          lease_id: lease.lease_id, recorded_at: expect.any(String), window: { ...reading, samples: 26 - index },
+        })),
+      })]),
+    });
+    const other = await call("GET", list, OTHER_CLIENT);
+    expect(other.status).toBe(200);
+    expect(await other.text()).not.toContain(lease.lease_id);
+  });
+
   it("deletes a machine whose heartbeat lapsed", async () => {
     const run = await createRun();
     const lease = await createMachine(run, "hb-lapse-1");

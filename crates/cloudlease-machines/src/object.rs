@@ -52,6 +52,7 @@ use crate::{
         AwsClass, DigitalOceanClass, GcpClass, LatitudeClass, MAX_RUN_LIFETIME, MachineClass,
         MachinesConfig, PhoenixNapClass, ProviderClass, aws_overhead_per_hour,
     },
+    cpu::{CpuCheck, CpuWindow},
     ids::{AppName, ClassName, RequestId, RunId},
     inspect::{RunSummary, SummaryRequest, run_summary},
     money::MicroUsd,
@@ -281,6 +282,8 @@ pub enum Body {
     Lease(LeaseView),
     /// A renewed lease's deadlines
     Renew(RenewView),
+    /// The saved check with its server timestamp
+    Cpu(CpuCheck),
 }
 
 type Answer = Result<Reply, ApiError>;
@@ -873,7 +876,44 @@ where
                 self.release_lease(&caller, generation, request, now).await
             }
             RunAction::RenewLease(generation) => self.renew_lease(&caller, generation, now).await,
+            RunAction::RecordCpu(generation, window) => {
+                self.record_cpu(&caller, generation, window, now)
+            }
         }
+    }
+
+    fn record_cpu(
+        &self,
+        caller: &Caller,
+        generation: Generation,
+        window: CpuWindow,
+        now: UnixMillis,
+    ) -> Answer {
+        let mut loaded = self.loaded_for(caller, ErrorCode::LeaseNotFound)?;
+        let (machine, by) = lease_access(&loaded, caller, generation)?;
+        if by != ReleasedBy::Machine {
+            return Err(ApiError::new(
+                ErrorCode::Forbidden,
+                "only the lease's own token can submit CPU checks",
+            ));
+        }
+        if loaded.run.ended.is_some()
+            || machine.admitted.release.is_some()
+            || machine
+                .holding
+                .lease()
+                .is_none_or(|lease| lease.expiry(now).is_some())
+        {
+            return Err(lease_ended());
+        }
+        let check = CpuCheck {
+            lease_id: machine.record.machine_id(&loaded.run.run_id),
+            recorded_at: Timestamp(now),
+            window,
+        };
+        loaded.run.cpu_checks.record(check.clone());
+        self.storage.put_run(&loaded.run).map_err(internal)?;
+        reply(201, Body::Cpu(check))
     }
 
     async fn create_run(
@@ -931,6 +971,7 @@ where
             requested_spend_cap_cents: request.spend_cap_cents,
             ended: None,
             create_failure_alerted: false,
+            cpu_checks: Default::default(),
         };
         self.storage.put_run(&run).map_err(internal)?;
         // after the write, so a concurrent retry finds the run; a failure here answers 500
@@ -2265,6 +2306,7 @@ mod tests {
             requested_spend_cap_cents: None,
             ended: None,
             create_failure_alerted: false,
+            cpu_checks: Default::default(),
         };
 
         // still accepted while the queue window stays immediate

@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     catalog::{LocalStorage, Range},
     config::{MachineClass, MachinesConfig, ProviderClass},
+    cpu::CpuHistory,
     ids::{AppName, ClassName, RunId},
     money::Dollars,
     provider::ProviderName,
@@ -521,6 +522,9 @@ pub struct SummaryRequest {
 /// A run as its run object summarizes it for the runs report
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RunSummary {
+    /// Checks voluntarily saved by this run’s machines, newest first
+    #[serde(default, skip_serializing_if = "CpuHistory::is_empty")]
+    pub cpu_checks: CpuHistory,
     /// Its identity, state and spend over its whole life up to the summary
     #[serde(flatten)]
     pub spend: RunSpend,
@@ -560,6 +564,7 @@ pub fn run_summary(run: &RunRecord, machines: &[MachineEntry<'_>], now: UnixMill
         .count();
 
     RunSummary {
+        cpu_checks: run.cpu_checks.clone(),
         spend: run_spend_within(run, machines, window),
         deadline_at: Timestamp(run.deadline_at),
         max_machines: run.max_machines,
@@ -886,6 +891,7 @@ mod tests {
     fn summary(entry: &IndexEntry, state: RunState) -> RunAnswer<RunSummary> {
         let run = &entry.run;
         RunAnswer::Answered(RunSummary {
+            cpu_checks: Default::default(),
             spend: RunSpend {
                 run_id: run.run_id.clone(),
                 app: run.app.clone(),

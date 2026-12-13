@@ -2,8 +2,8 @@
 //!
 //! It has three families of subcommands behind one binary:
 //!
-//! - `status` and `machines`, which diagnose the CLI, its config and both Workers, and read
-//!   the machines Worker's classes, runs and spend
+//! - `cpu` samples the local Linux host, `status` diagnoses the CLI and both Workers, and
+//!   `machines` reads the machines Worker's classes, runs and spend
 //! - the queue operator commands (`cleanup`, `queue`, `worker` and `unit`), which talk to the
 //!   queue Worker and exit with an [`ExitClass`]. The binary keeps transport and command policy
 //!   in this crate. Requests use the typed core protocol. Result export also reads the raw
@@ -27,6 +27,7 @@ pub mod types;
 
 mod build_info;
 mod config;
+mod cpu;
 mod http;
 mod provider_cleanup;
 mod report;
@@ -54,6 +55,7 @@ use std::{
     ffi::OsString,
     fs::{self, OpenOptions},
     io::{self, Write},
+    num::NonZeroU16,
     path::{Path, PathBuf},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -127,6 +129,7 @@ impl ExitClass {
 const AFTER_HELP: &str = "\
 Start here:
   cloudlease status            diagnose this binary, its config and both Workers (exits 0)
+  cloudlease cpu               sample CPU use on this Linux host during a job
 
 Temporary cloud machines (the machines Worker, apps/machines):
   cloudlease machines classes  classes a token may rent, with prices, caps and specs
@@ -178,6 +181,15 @@ pub struct CliArgs {
 pub enum Command {
     /// Diagnose this binary, its config and both Workers; exits 0 once diagnosed
     Status,
+    /// Measure whole-host CPU use on Linux during a job, locally by default
+    Cpu {
+        /// Number of one-second samples
+        #[arg(long, default_value = "10")]
+        seconds: NonZeroU16,
+        /// Save this window to the current Cloudlease run using the machine's lease file
+        #[arg(long)]
+        save: bool,
+    },
     /// Inspect the machines Worker: machine classes, runs and spend (rent with `homebased
     /// pool`)
     Machines {
@@ -611,6 +623,32 @@ pub fn run(args: CliArgs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> Exi
     if let Command::Cleanup(cleanup) = &command {
         return run_cleanup_command(cleanup, stdout, stderr, json_output);
     }
+    if let Command::Cpu { seconds, save } = command {
+        if config.is_some() || context.is_some() {
+            return fail(
+                stderr,
+                json_output,
+                &CliError::usage("cpu measures this host and does not take --config or --context"),
+                None,
+            );
+        }
+        let result = cpu::measure(seconds).and_then(|report| {
+            write_report(stdout, json_output, &report, &[])
+                .map_err(|error| CliError::internal(format!("cannot write CPU report: {error}")))?;
+            if save {
+                let receipt = report.save()?;
+                if !json_output {
+                    writeln!(stdout, "Saved for lease {}", receipt.lease_id)
+                        .map_err(|error| CliError::internal(error.to_string()))?;
+                }
+            }
+            Ok(())
+        });
+        return match result {
+            Ok(()) => ExitClass::Success,
+            Err(error) => fail(stderr, json_output, &error, None),
+        };
+    }
     let lookup = |name: &str| std::env::var_os(name);
     let request = ConfigRequest {
         flag_path: config.as_deref(),
@@ -911,9 +949,11 @@ fn dispatch(
     command: &Command,
 ) -> Result<Outcome, CliError> {
     match command {
-        Command::Status | Command::Machines { .. } | Command::Cleanup(_) | Command::Ops(_) => {
-            Err(CliError::internal("command is not a queue Worker command"))
-        }
+        Command::Status
+        | Command::Cpu { .. }
+        | Command::Machines { .. }
+        | Command::Cleanup(_)
+        | Command::Ops(_) => Err(CliError::internal("command is not a queue Worker command")),
         Command::Queue { command } => dispatch_queue(client, access, command),
         Command::Worker { command } => dispatch_worker(client, command),
         Command::Unit { command } => dispatch_unit(client, command),
