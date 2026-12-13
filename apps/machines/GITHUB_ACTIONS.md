@@ -132,13 +132,14 @@ Health alone cannot verify GitHub permissions or Spot availability.
 
 ## Size the jobs
 
-The shared rate limit is `HOURLY_SPEND_CAP_CENTS=1200` ($12/hour). Each VM
+The shared rate limit is `HOURLY_SPEND_CAP_CENTS=1600` ($16/hour). Each VM
 reserves its class ceiling until deletion is confirmed. These estimates assume
-the full limit is free and the primary classes are available.
+the full limit is free, the primary classes are available, and provider vCPU
+quotas allow the parallel launches.
 
 | Label | Primary | Fallback order after a stockout | Capacity |
 | --- | --- | --- | --- |
-| `cloudlease-64c` | `gcp-64c-n4d` at $1.10/hour | `gcp-60c` at $1.15, then `aws-64c-x86` at $3.63/hour | 10 CI or release builds at $11/hour |
+| `cloudlease-64c` | `gcp-64c-n4d` at $1.10/hour | `gcp-60c` at $1.15, then `aws-64c-x86` at $3.63/hour | Up to 14 CI or release builds at $15.40/hour |
 | `cloudlease-32c` | `gcp-32c-n4d` at $0.60/hour | `gcp-30c` at $0.60, then `aws-32c-x86` at $1.83/hour | All 18 audit shards at $10.80/hour |
 
 The example allows 18 concurrent jobs and a 3,600-second queue wait. A lower
