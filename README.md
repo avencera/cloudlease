@@ -51,6 +51,18 @@ those keys: a leaked worker credential or a malicious Vast.ai host reaches at mo
 Worker's own state. [SECURITY.md](SECURITY.md) has the rules for what an untrusted worker may
 receive.
 
+## GitHub Actions Linux runners
+
+`cloudlease-machines` can start a Linux Spot VM for one GitHub Actions job. A signed
+webhook starts the request. The Worker checks the repository and actor, then gets a
+just-in-time (JIT) runner configuration. If a class is out of stock, it tries the next
+Spot class in order. The VM is released when the job ends.
+
+The [Warpspec setup and workflows](apps/machines/GITHUB_ACTIONS.md) keep jobs on GitHub
+by default. Only Praveen can opt in. Forks cannot request machines. Read the
+[public repository security rules](SECURITY.md#github-actions-on-public-repositories)
+before you enable runners.
+
 ## Lifetime rules
 
 - A **lease** has a heartbeat deadline and a hard deadline. Clients extend it with

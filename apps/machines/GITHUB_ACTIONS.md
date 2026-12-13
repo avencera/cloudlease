@@ -1,0 +1,395 @@
+# Linux Spot runners for GitHub Actions
+
+Use these settings for `praveenperera/warpspec`. Jobs stay on GitHub-hosted runners
+unless **praveenperera** opts in. Start with a manual CI run. Check the
+[public repository security rules](../../SECURITY.md#github-actions-on-public-repositories)
+before enabling the webhook. GitHub can assign any matching job to an idle runner.
+A single-use registration does not reserve that runner for a specific job ID.
+
+## How one job runs
+
+1. GitHub sends a signed `workflow_job` delivery to `POST /v1/webhooks/github`.
+   The Worker checks the signature, repository, sender and routing label.
+2. The `GithubJobs` Durable Object records the job ID. Duplicate deliveries do not
+   start more runners. Provisioning and active jobs use the same slots. When full,
+   it queues jobs by arrival time, then job ID.
+3. The Worker checks the workflow run and, for PRs, the live PR through GitHub's
+   REST API. It requests a single-use registration with
+   `POST /repos/praveenperera/warpspec/actions/runners/generate-jitconfig`.
+4. A `Run` object reserves hourly capacity and starts one Spot VM. The launcher
+   verifies the runner archive, starts the runner and renews the lease. The runner
+   accepts one job. On exit or SIGTERM the launcher requests immediate release.
+5. A completion delivery releases the run, even if provisioning finishes late.
+   A five-minute claim timeout frees abandoned slots. If a VM disappears without
+   sending a release, lease checks, heartbeat expiry and the hard deadline end
+   the lease. A five-minute tag sweep removes orphaned machines. The coordinator
+   reconciles ended leases and drains the queue.
+
+## Register the GitHub App
+
+1. In GitHub, open **Settings → Developer settings → GitHub Apps → New GitHub App**.
+   Choose a unique name. Use `https://github.com/praveenperera/warpspec` for the
+   homepage. Limit installation to this account.
+2. Enable the webhook. Keep SSL verification on. Set the URL to
+   `https://cloudlease-machines.avencera.workers.dev/v1/webhooks/github`.
+   Generate a random secret in a password manager. Use the same value for the App
+   and the Worker.
+3. Under **Repository permissions**, set the following permissions.
+
+   | Permission | Access | Use |
+   | --- | --- | --- |
+   | Administration | Read and write | Generate JIT runner configurations |
+   | Actions | Read-only | Check workflow runs and queued jobs |
+   | Pull requests | Read-only | Check author, head revision, repository and label |
+
+4. Subscribe to **Workflow job** (`workflow_job`). Create the App. Save its numeric
+   **App ID** and generate a private key. Keep the downloaded PEM outside the repo.
+5. Open **Install App**, select **Only select repositories** and install on
+   **praveenperera/warpspec** only. In the repository's **Settings → Actions →
+   General**, require approval for all outside contributors. Review any workflow
+   changes before authorizing a run. Do not approve untrusted self-hosted jobs.
+
+## Configure and deploy the Worker
+
+Start with a working [machines deployment](README.md#deploy) and configured GCP
+and AWS credentials. Use a checkout with the `v3` migration and `GITHUB_JOBS`
+binding. Leave `github-actions` out of `CLIENT_TOKENS`. From the cloudlease root,
+build the Worker and check the deployment directory.
+
+```sh
+pnpm install --frozen-lockfile
+CARGO_BUILD_JOBS=2 pnpm run build:machines
+cd apps/machines
+cloudlease deploy check .
+```
+
+With Wrangler signed in to the target account, set the secrets. At the first two
+prompts enter the webhook secret and numeric App ID. Set `GITHUB_APP_PEM` to the
+path of the downloaded key. GitHub's PKCS#1 and PKCS#8 RSA PEM formats both work
+with keys of at least 2048 bits.
+
+```sh
+wrangler secret put GITHUB_WEBHOOK_SECRET
+wrangler secret put GITHUB_APP_ID
+wrangler secret put GITHUB_APP_PRIVATE_KEY < "${GITHUB_APP_PEM:?Set the PEM path}"
+```
+
+Alternatively, use a fine-grained PAT scoped to this repository with the same
+permissions. Set `wrangler secret put GITHUB_ACTIONS_TOKEN` and omit both App
+secrets. Create a repository webhook under **Settings → Webhooks** with the same
+URL, secret, JSON content type and **Workflow jobs** event. Use one delivery source.
+
+Copy the `GITHUB_ACTIONS_CONFIG` entry from
+[wrangler.github-actions.example.jsonc](wrangler.github-actions.example.jsonc)
+into the existing `vars` object in `wrangler.jsonc`, beside `MACHINES_CONFIG`.
+Keep the other variables and migrations. The example includes both Linux SHA-256
+digests for `actions/runner` v2.339.0. Keep `allow_non_spot` false and check
+`allowed_repos`, `allowed_actors`, `required_pr_label` and `allowed_push_refs`
+against the workflow rules below.
+
+For Warpspec, add `"prepare": {"toolchain": "build-tools"}` to both the
+`cloudlease-64c` and `cloudlease-32c` routes. This installs Git and the native
+build tools before checkout. Keep the workflow's pinned Rust setup step so
+the runner user gets its own toolchain. Use Ubuntu images with Python 3.
+
+Each secret update can publish a Worker version. Health can return 503 until the
+configuration and all required secrets are present. From `apps/machines`, deploy
+and check the result.
+
+```sh
+cloudlease deploy deploy . --message "Enable Warpspec Spot runners"
+curl -fsS https://cloudlease-machines.avencera.workers.dev/v1/health |
+  jq -e '.ok == true and .github_actions == true'
+```
+
+Expect HTTP 200 and `"github_actions": true`. Redeliver the App ping under
+**Advanced → Recent deliveries** if it arrived before deployment. Check for
+`200` and `pong`. A 401 indicates a signature mismatch. A 404 indicates that the
+integration is off. Check for missing settings or mixed credentials on 503.
+Health alone cannot verify GitHub permissions or Spot availability.
+
+## Size the jobs
+
+The shared rate limit is `HOURLY_SPEND_CAP_CENTS=1200` ($12/hour). Each VM
+reserves its class ceiling until deletion is confirmed. These estimates assume
+the full limit is free and the primary classes are available.
+
+| Label | Primary | Fallback order after a stockout | Capacity |
+| --- | --- | --- | --- |
+| `cloudlease-64c` | `gcp-64c-n4d` at $1.10/hour | `gcp-60c` at $1.15, then `aws-64c-x86` at $3.63/hour | 10 CI or release builds at $11/hour |
+| `cloudlease-32c` | `gcp-32c-n4d` at $0.60/hour | `gcp-30c` at $0.60, then `aws-32c-x86` at $1.83/hour | All 18 audit shards at $10.80/hour |
+
+The example allows 18 concurrent jobs. A lower `max_concurrent_jobs`, other runs,
+or costlier fallback classes can force jobs to wait. Set `max_pending_jobs` and
+`max_queue_wait_secs` for bursts (defaults 32 jobs and 1,800 seconds). Set each
+route's optional `spend_cap_cents` for a tighter per-run budget. The example's
+120-minute `max_job_minutes` includes boot time. Leave enough time for setup.
+
+A stockout returns the permit before trying the next class. If every class is
+out of stock, the job can retry from the primary while still eligible. Spot
+preemption can fail a running job. In **Actions**, open the run and select
+**Re-run failed jobs**. A queued job cannot automatically move to a GitHub-hosted
+runner. To change the selection, cancel it and start a new run without the opt-in.
+
+## Warpspec v0.5.0 workflow edits
+
+Apply these fragments in `.github/workflows`. Replace existing keys where shown.
+Keep the rest of each workflow, including its permissions, steps and timeouts.
+The selectors run on GitHub without checking out code. Only fixed JSON label
+lists go to the job outputs.
+
+### CI and soundness audit
+
+In `ci.yml`, replace `on` with the following block. This keeps the existing
+`run_soundness_audit` input. Label changes start a new run with the new selection.
+
+```yaml
+on:
+  pull_request:
+    branches: [master]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  push:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      run_soundness_audit:
+        description: Include the soundness_audit shards in the Linux test matrix
+        type: boolean
+        default: true
+      use_cloudlease:
+        description: Use Linux Spot runners
+        type: boolean
+        default: false
+```
+
+In `soundness-audit.yml`, replace `on` with this block. It keeps the reusable
+workflow for releases and adds a PR trigger. The `plan` job
+still generates all 18 shards. A tag call from `release.yml` stays on GitHub.
+
+```yaml
+on:
+  workflow_call:
+  pull_request:
+    branches: [master]
+    types: [labeled, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      use_cloudlease:
+        description: Use Linux Spot runners
+        type: boolean
+        default: false
+```
+
+Paste this job under `jobs` in **both** files. The first output selects 64 cores
+for CI. The second selects 32 cores for the audit.
+
+```yaml
+  choose-runner:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      runs-on: ${{ steps.pick.outputs.ci }}
+      audit: ${{ steps.pick.outputs.audit }}
+    steps:
+      - id: pick
+        env:
+          OPT_IN: >-
+            ${{ github.repository == 'praveenperera/warpspec' &&
+                github.actor == 'praveenperera' &&
+                github.triggering_actor == 'praveenperera' &&
+                ((github.event_name == 'pull_request' &&
+                  github.event.pull_request.head.repo.full_name == github.repository &&
+                  github.event.pull_request.user.login == 'praveenperera' &&
+                  contains(github.event.pull_request.labels.*.name, 'cloudlease-ci')) ||
+                 (github.event_name == 'workflow_dispatch' && inputs.use_cloudlease == true)) }}
+        run: |
+          if [ "$OPT_IN" = true ]; then
+            echo 'ci=["self-hosted","linux","cloudlease-64c"]' >> "$GITHUB_OUTPUT"
+            echo 'audit=["self-hosted","linux","cloudlease-32c"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'ci=["ubuntu-latest"]' >> "$GITHUB_OUTPUT"
+            echo 'audit=["ubuntu-latest"]' >> "$GITHUB_OUTPUT"
+          fi
+```
+
+In `ci.yml`, use these keys in each of `lint` and `host`.
+
+```yaml
+    needs: choose-runner
+    runs-on: ${{ fromJSON(needs.choose-runner.outputs.runs-on) }}
+```
+
+In `ci.yml`, replace the keys from `needs` through `runs-on` in `tests`.
+Keep `test-plan`, the aggregate `test`, macOS, Windows and the action matrix on
+their existing runners.
+
+```yaml
+    needs: [test-plan, choose-runner]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.test-plan.outputs.matrix) }}
+    runs-on: ${{ fromJSON(needs.choose-runner.outputs.runs-on) }}
+```
+
+In `soundness-audit.yml`, replace the same keys in `shards`. Leave `plan` on
+GitHub. To use 64 cores, change the output reference from `audit` to `runs-on`.
+
+```yaml
+    needs: [plan, choose-runner]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ fromJSON(needs.choose-runner.outputs.audit) }}
+```
+
+### Release
+
+In `release.yml`, keep the existing `v*` push trigger, PR path filters and
+required manual `tag` input. Add this sibling of `tag` under
+`on.workflow_dispatch.inputs`.
+
+```yaml
+      use_cloudlease:
+        description: Also build the published tag on Linux Spot
+        type: boolean
+        default: false
+```
+
+Add this job under `jobs`. The current workflow starts releases on a tag push.
+The `release` clause also checks the version tag if you already use a release
+event. Do not add a second publishing trigger.
+
+```yaml
+  choose-runner:
+    runs-on: ubuntu-24.04
+    permissions: {}
+    outputs:
+      runs-on: ${{ steps.pick.outputs.runs-on }}
+    steps:
+      - id: pick
+        env:
+          OPT_IN: >-
+            ${{ github.repository == 'praveenperera/warpspec' &&
+                github.actor == 'praveenperera' &&
+                github.triggering_actor == 'praveenperera' &&
+                ((github.event_name == 'workflow_dispatch' && inputs.use_cloudlease == true) ||
+                 (vars.CLOUDLEASE_RELEASE_CI == 'true' &&
+                  ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+                    !github.event.deleted) ||
+                   (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v'))))) }}
+        run: |
+          if [ "$OPT_IN" = true ]; then
+            echo 'runs-on=["self-hosted","linux","cloudlease-64c"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'runs-on=["ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
+          fi
+```
+
+In `upload-assets`, replace `needs` and `runs-on` with these keys. Keep the
+existing `if`, `strategy.matrix.include` and steps. Only the x86-64 Linux row
+changes. The ARM64 Linux row needs `ubuntu-24.04-arm`. Keep macOS and Windows
+on their own images. The upload job retains its existing `contents: write`
+permission for release assets. Use only reviewed tags.
+
+```yaml
+    needs: [check-versions, create-release, choose-runner]
+    runs-on: ${{ matrix.os == 'ubuntu-24.04' && fromJSON(needs.choose-runner.outputs.runs-on) || matrix.os }}
+```
+
+Manual release runs republish npm and crates.io from an existing release and
+skip `upload-assets`. Keep that guard. Add this read-only job under `jobs` for
+the extra opt-in build. It uses the exact commit that passed `check-versions`.
+It does not upload an archive or change the publish jobs. For a build without
+republishing, dispatch CI instead.
+
+```yaml
+  manual-linux-build:
+    needs: [check-versions, choose-runner]
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      fromJSON(needs.choose-runner.outputs.runs-on)[0] == 'self-hosted'
+    runs-on: ${{ fromJSON(needs.choose-runner.outputs.runs-on) }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ needs.check-versions.outputs.tested-sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+      - run: cargo build --locked --release --bin warpspec
+```
+
+In `upload-assets`, add this step first under `steps`. The archive checks use
+`jq`. The upload action also needs the GitHub CLI on a fresh Ubuntu VM.
+
+```yaml
+      - name: Install Linux release tools
+        if: runner.environment == 'self-hosted' && runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gh jq zip xz-utils
+```
+
+### Keep ordinary PRs fast
+
+Warpspec normally skips the standalone audit on PRs. To keep this behavior for
+unlabelled PRs, add this key to `plan` in `soundness-audit.yml`. The existing
+`shards` dependency skips the matrix when the plan is skipped.
+
+```yaml
+    if: >-
+      github.event_name != 'pull_request' ||
+      contains(github.event.pull_request.labels.*.name, 'cloudlease-ci')
+```
+
+### Opt in and verify
+
+As **praveenperera**, create the label once. Set `PR` to your same-repository
+PR number. In the UI, use **Issues → Labels → New label**, then **Labels** on
+the PR. Adding the label can start both CI and the standalone audit. They share
+the same hourly limit.
+
+```sh
+repo=praveenperera/warpspec
+gh label create cloudlease-ci --repo "$repo" --color 1D76DB --description "Opt in to Linux Spot runners"
+gh pr edit "${PR:?Set the PR number}" --repo "$repo" --add-label cloudlease-ci
+```
+
+To opt out later, remove the label in the UI or run this command.
+
+```sh
+gh pr edit "${PR:?Set the PR number}" --repo praveenperera/warpspec --remove-label cloudlease-ci
+```
+
+For a manual test, select **Actions → CI → Run workflow** and check **Use Linux
+Spot runners**, or run one of these commands after the workflow is on `master`.
+
+```sh
+gh workflow run ci.yml -R praveenperera/warpspec --ref master -f use_cloudlease=true -f run_soundness_audit=false
+gh workflow run soundness-audit.yml -R praveenperera/warpspec --ref master -f use_cloudlease=true
+```
+
+Check the runner name and labels on the job page. In the App's recent deliveries,
+check the queued and completed events. Use [machine inspection](README.md#inspection)
+to confirm the run ended and its capacity returned. Run once without the box
+checked to verify the hosted default.
+
+For `v0.5.0`, first complete the normal release checks. In **Settings → Secrets
+and variables → Actions → Variables**, create the repository variable
+`CLOUDLEASE_RELEASE_CI` with value `true` just before pushing the reviewed tag.
+
+```sh
+gh variable set CLOUDLEASE_RELEASE_CI --repo praveenperera/warpspec --body true
+gh variable get CLOUDLEASE_RELEASE_CI --repo praveenperera/warpspec
+```
+
+Push `v0.5.0` through the normal release process. The switch applies to every
+matching tag while enabled. After the run, delete the variable in the same UI or
+run the following command. An absent variable selects GitHub-hosted runners.
+
+```sh
+gh variable delete CLOUDLEASE_RELEASE_CI --repo praveenperera/warpspec
+```

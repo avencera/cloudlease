@@ -15,13 +15,14 @@ that wires them to the `Run` Durable Object.
 
 ## API
 
-Every route but health takes `Authorization: Bearer <token>`. A client token belongs to one
+Except for health and the GitHub webhook, routes take `Authorization: Bearer <token>`. A client token belongs to one
 app and sees only that app's runs; a lease token is written into its machine's
 `/etc/cloudlease/lease.json` and works only on that lease. The operator token only reads: the
 spend report, classes and runs of every app (see [Inspection](#inspection)).
 
 | Route | Credential | Answer |
 | --- | --- | --- |
+| `POST /v1/webhooks/github` | `X-Hub-Signature-256` | Signed `workflow_job` events queue or complete a job. A ping returns `200`. The route returns `404` when disabled |
 | `POST /v1/runs` | client | `201` run, `200` for a retry of the same request |
 | `GET /v1/runs/{run_id}` | client | `200` run with its machines |
 | `POST /v1/runs/{run_id}/release` | client | `202` run; every lease of the run is released |
@@ -85,6 +86,18 @@ Errors are `{"error": {"code", "message", "retryable"}}`: `invalid_request`,
 IDs route themselves: a run ID is `run_` and 24 hex digits derived from the app and its
 `request_id`, and a lease ID is `{run_id}-{generation}`. A run's generations only go up:
 one given to a create that was refused or expired is never given out again.
+
+## GitHub Actions
+
+The optional [Linux Spot runner guide](GITHUB_ACTIONS.md) covers GitHub App setup,
+deployment, limits and Warpspec workflows. Migration `v3` adds the SQLite Durable
+Object `GithubJobs` through the `GITHUB_JOBS` binding. It records each job once,
+counts provisioning and active jobs against the same limit, and starts eligible
+waiting jobs in queue order. Its alarm expires abandoned claims and checks leases.
+
+`GET /v1/health` reports `github_actions: null` with all GitHub settings absent,
+`true` for valid settings and `false` for incomplete or invalid settings (HTTP 503).
+This checks local configuration. Use a manual job to verify GitHub access.
 
 ## How a machine's life is enforced
 
@@ -677,6 +690,10 @@ alarm for every priority 5 message.
 
 | Name | Kind | What |
 | --- | --- | --- |
+| `GITHUB_ACTIONS_CONFIG` | optional JSON var | Repository, actor, event and label rules, runner hashes and job limits, separate from `MACHINES_CONFIG` |
+| `GITHUB_WEBHOOK_SECRET` | secret | Required for signed GitHub webhooks when enabled |
+| `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY` | secrets | App ID and RSA PEM key for installation tokens |
+| `GITHUB_ACTIONS_TOKEN` | secret | Alternative fine-grained PAT. Omit both App secrets when using this token |
 | `DIGITALOCEAN_TOKEN` | secret | droplet create, read and delete |
 | `PNAP_CLIENT_ID`, `PNAP_CLIENT_SECRET` | secrets, optional | phoenixNAP OAuth client credentials (BMC servers and Tag Manager); set both or neither |
 | `LATITUDE_API_KEY`, `LATITUDE_PROJECT` | secrets, optional | a Latitude.sh API key and the project ID (`proj_…`) the Worker creates and sweeps in; set both or neither |
