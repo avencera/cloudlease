@@ -333,11 +333,12 @@ fn machines_env<'a>(url: &'a str, token: &'a str) -> Vec<(&'a str, &'a str)> {
 fn cpu_samples_this_host_without_loading_worker_config() {
     let home = Home::new();
     home.write_config("invalid TOML", 0o600);
-    let output = home.run(&["cpu", "--seconds", "1", "--json"], &[]);
+    let output = home.run(&["cpu", "--seconds", "1", "--no-save", "--json"], &[]);
     if cfg!(target_os = "linux") {
         assert!(output.status.success(), "{}", stderr(&output));
         let report = json_out(&output);
         assert_eq!(report["scope"], "linux_host");
+        assert_eq!(report["history"]["status"], "local");
         assert_eq!(report["samples"], 1);
         assert!(report["elapsed_seconds"].as_f64().unwrap() >= 1.0);
         let cpus = report["logical_cpus"].as_u64().unwrap();
@@ -351,6 +352,13 @@ fn cpu_samples_this_host_without_loading_worker_config() {
         assert!(output.stdout.is_empty());
         assert!(stderr(&output).contains("Linux"));
     }
+}
+
+#[test]
+fn cpu_rejects_conflicting_save_options() {
+    let output = Home::new().run(&["cpu", "--save", "--no-save"], &[]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("--no-save"));
 }
 
 #[test]

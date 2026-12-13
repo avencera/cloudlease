@@ -688,7 +688,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cloudlease-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aws-config",
  "aws-sdk-sts",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "cloudlease-client"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cloudlease-queue",
  "reqwest",
@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "cloudlease-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -743,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "cloudlease-machines"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -758,7 +758,7 @@ dependencies = [
 
 [[package]]
 name = "cloudlease-machines-worker"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cloudlease-core",
  "cloudlease-machines",
@@ -775,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "cloudlease-provider"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -793,7 +793,7 @@ dependencies = [
 
 [[package]]
 name = "cloudlease-queue"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "cloudlease-provider",
@@ -809,7 +809,7 @@ dependencies = [
 
 [[package]]
 name = "cloudlease-queue-worker"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cloudlease-core",
  "cloudlease-provider",
@@ -826,7 +826,7 @@ dependencies = [
 
 [[package]]
 name = "cloudlease-sim"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "cloudlease-core",
@@ -841,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "cloudlease-smoke"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cloudlease-client",
  "cloudlease-queue",
@@ -856,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "cloudlease-test-worker"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cloudlease-core",
  "cloudlease-provider",
@@ -870,7 +870,7 @@ dependencies = [
 
 [[package]]
 name = "cloudlease-worker"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cloudlease-core",
  "cloudlease-provider",
@@ -884,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "cloudlease-worker-runtime"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cloudlease-client",
  "cloudlease-queue",

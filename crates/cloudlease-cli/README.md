@@ -41,7 +41,7 @@ file name:
 
 ```sh
 set -eu
-tag=cli-v0.3.0
+tag=cli-v0.3.1
 target=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl
 sha256='<64-hex-sha256>'
 dir=$(mktemp -d)
@@ -64,8 +64,10 @@ with its own embedded helper before this binary is installed (`infra/aws-machine
 
 Run `cloudlease cpu` on the Linux machine doing the work. It takes ten one-second
 samples by default. Use `cloudlease cpu --seconds 30 --json` for a longer check.
-The command needs no Worker configuration and sends nothing by default. It
-rejects `--config` and `--context`.
+Sampling starts only when you run the command. It saves one summary to the
+current run if it can read the machine's private Cloudlease lease. Without
+a lease file, the check stays local. The command needs no Worker configuration
+and rejects `--config` and `--context`.
 
 For a pool job or a GitHub Actions step, [install the binary](#on-a-machine)
 and run the check in the same shell as a representative phase. For example,
@@ -104,10 +106,32 @@ does not tell you whether more CPUs save time.
 
 ### Save and read a check
 
-On an active Cloudlease machine, add `--save` to send one summary using the
-machine's owner-only lease file. The process needs permission to read that
-file. Other Linux hosts can use the local check. A failed save returns a
-nonzero exit code and leaves the measurement on stdout.
+The last line of the report shows the result. With `--json`, read
+`history.status` alongside the measurement on stdout.
+
+| Status | Meaning |
+|---|---|
+| `saved` | The service confirmed the lease and measurement. See `history.lease_id`. |
+| `no_lease` | No lease file was present. The measurement stayed local. |
+| `local` | You used `--no-save` to skip all lease access. |
+| `unconfirmed` | The command could not read the lease or confirm the save. See `history.message`. |
+
+By default, a completed measurement succeeds even if the save is unconfirmed.
+Use `--save` to require confirmation. A missing lease or failed upload then
+returns a nonzero exit code and leaves the measurement on stdout with status
+`unconfirmed`. If the reply was lost, the run can already contain the check.
+
+On a Cloudlease GitHub Actions runner, the runner account cannot read
+`/etc/cloudlease/lease.json` directly. After you [install the verified
+binary](#on-a-machine) as root, use this command in the build step to give
+only the check access to the lease. The CLI never invokes sudo or changes
+file permissions.
+
+```sh
+sudo -n /usr/local/bin/cloudlease cpu --seconds 30
+```
+
+To require a save and then look up the result, use these commands.
 
 ```sh
 cloudlease cpu --seconds 30 --save
@@ -115,7 +139,7 @@ cloudlease cpu --seconds 30 --save
 cloudlease machines runs --all --since 7d
 ```
 
-Cloudflare keeps the latest 16 checks per run, across all its machines.
+Cloudflare keeps the latest 200 checks per run, across all its machines.
 The listing includes the lease, receipt time, sample count, logical CPUs,
 average, p90, peak and sampled peak RAM. In `machines runs --json`, see
 `runs[].cpu_checks`. The saved CPU counts use thousandths of a CPU and RAM

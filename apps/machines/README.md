@@ -64,7 +64,7 @@ Bodies:
   CPU counts use thousandths of a logical CPU. Peak memory can be null.
   The [opt-in CLI check](../../crates/cloudlease-cli/README.md#check-cpu-use-during-a-job)
   sends only these numbers. The run object adds `lease_id` and `recorded_at`
-  to the submitted `window` and keeps the latest 16 checks in its SQLite run
+  to the submitted `window` and keeps the latest 200 checks in its SQLite run
   record. `GET /v1/runs` includes them in `cpu_checks`, newest first, under
   the same access rules as the run. The field is absent until the first check.
   These self-reported measurements have no effect on heartbeats, billing or alerts.

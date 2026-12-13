@@ -89,6 +89,6 @@ impl CpuHistory {
     pub(crate) fn record(&mut self, check: CpuCheck) {
         // bound both the SQLite record and the size of each run in a listing
         self.0.insert(0, check);
-        self.0.truncate(16);
+        self.0.truncate(200);
     }
 }
