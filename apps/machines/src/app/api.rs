@@ -11,6 +11,7 @@
 //! | `GET /v1/leases/{lease_id}` | client or that lease's token |
 //! | `POST /v1/leases/{lease_id}/release` | client or that lease's token |
 //! | `POST /v1/leases/{lease_id}/renew` | that lease's token |
+//! | `POST /v1/leases/{lease_id}/cpu` | that lease's token |
 //! | `GET /v1/spend?since=<RFC 3339>` | operator |
 //! | `GET /v1/classes` | operator or client, scoped |
 //! | `GET /v1/runs?state=active\|all&since=<RFC 3339>` | operator or client, scoped |
@@ -121,6 +122,11 @@ async fn route(request: &mut Request, env: &Env) -> Result<Response, ApiError> {
         (Method::Post, ["v1", "leases", lease, "release"]) => {
             let machine = machine_id(lease)?;
             let action = RunAction::ReleaseLease(machine.generation, body(request).await?);
+            lease_call(caller, machine.run, action)
+        }
+        (Method::Post, ["v1", "leases", lease, "cpu"]) => {
+            let machine = machine_id(lease)?;
+            let action = RunAction::RecordCpu(machine.generation, body(request).await?);
             lease_call(caller, machine.run, action)
         }
         (Method::Post, ["v1", "leases", lease, "renew"]) => {

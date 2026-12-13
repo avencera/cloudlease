@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     boot::BootPayload,
+    cpu::CpuWindow,
     ids::{AppName, ClassName, Hostname, MachineId, RequestId, RunId, RunName},
     money::Dollars,
     time::Timestamp,
@@ -519,6 +520,8 @@ pub enum RunAction {
     ReleaseLease(Generation, ReleaseLeaseRequest),
     /// Renew one lease
     RenewLease(Generation),
+    /// Save a CPU window without extending the lease
+    RecordCpu(Generation, CpuWindow),
 }
 
 /// One authenticated call to a run object

@@ -23,7 +23,7 @@
 //! Everything goes to `/var/log/cloudlease-boot.log`. File contents travel base64-encoded and
 //! every path and argument is single-quoted, so nothing the client sends is parsed by the
 //! shell. The metadata service exposes user data. Limit secrets to the lease token,
-//! which can only renew or release this lease, and, on GitHub runners, the single-use
+//! which only acts on its own lease, and, on GitHub runners, the single-use
 //! just-in-time (JIT) runner configuration.
 
 use std::fmt::Write as _;
@@ -87,7 +87,7 @@ pub enum BootError {
 pub struct LeaseFile<'a> {
     /// The lease
     pub lease_id: &'a str,
-    /// The lease token, which can only renew or release this lease
+    /// The token scoped to this lease
     pub token: &'a str,
     /// The API base URL
     pub api_base: &'a str,
