@@ -1240,6 +1240,144 @@ fn quota_permission_and_validation_failures_stop_without_trying_other_zones() {
 }
 
 #[test]
+fn regional_quota_skips_exhausted_region_and_spills_to_next_region() {
+    let attempted_zones = |api: &FakeApi| -> Vec<String> {
+        let prefix = format!("POST compute/v1/projects/{PROJECT}/zones/");
+        api.log
+            .iter()
+            .filter_map(|entry| {
+                let rest = entry.strip_prefix(&prefix)?;
+                let (zone, tail) = rest.split_once('/')?;
+                tail.starts_with("instances").then(|| zone.to_owned())
+            })
+            .collect()
+    };
+
+    // HTTP 403 regional quota in us-central1-a skips us-central1-b and succeeds in us-east1-b
+    let h1 = harness();
+    h1.api.borrow_mut().failures.insert(
+        format!("POST compute/v1/projects/{PROJECT}/zones/us-central1-a/instances"),
+        vec![(
+            403,
+            json!({
+                "error": {
+                    "code": 403,
+                    "message": "Quota 'IN_USE_ADDRESSES' exceeded.  Limit: 8.0 in region us-central1.",
+                    "errors": [{ "reason": "quotaExceeded" }]
+                }
+            }),
+        )],
+    );
+    let mut spec = spec(GcpProvisioningModel::Spot);
+    spec.zones = zones(&["us-central1-a", "us-central1-b", "us-east1-b"]);
+
+    let id = h1.create(&owner("job_1", 1, Some(3_600)), &spec).unwrap();
+    assert!(id.as_str().starts_with("us-east1-b__"), "{}", id.as_str());
+    assert_eq!(
+        attempted_zones(&h1.api.borrow()),
+        ["us-central1-a", "us-east1-b"]
+    );
+
+    // operation-level regional quota in us-central1-a also spills to us-east1-b
+    let h2 = harness();
+    h2.api.borrow_mut().failures.insert(
+        format!("POST compute/v1/projects/{PROJECT}/zones/us-central1-a/instances"),
+        vec![(
+            200,
+            json!({
+                "kind": "compute#operation",
+                "name": "op-quota",
+                "zone": format!("https://www.googleapis.com/compute/v1/projects/{PROJECT}/zones/us-central1-a"),
+                "operationType": "insert",
+                "status": "DONE",
+                "httpErrorStatusCode": 403,
+                "error": {
+                    "errors": [{
+                        "code": "QUOTA_EXCEEDED",
+                        "message": "Quota 'CPUS_PER_VM_FAMILY' exceeded.  Limit: 150.0 in region us-central1."
+                    }]
+                }
+            }),
+        )],
+    );
+    let id = h2.create(&owner("job_2", 1, Some(3_600)), &spec).unwrap();
+    assert!(id.as_str().starts_with("us-east1-b__"), "{}", id.as_str());
+    assert_eq!(
+        attempted_zones(&h2.api.borrow()),
+        ["us-central1-a", "us-east1-b"]
+    );
+
+    // when every region hits a regional quota, return QuotaExceeded after trying each region once
+    let h3 = harness();
+    for region in ["us-central1", "us-east1"] {
+        let zone = if region == "us-central1" {
+            "us-central1-a"
+        } else {
+            "us-east1-b"
+        };
+        h3.api.borrow_mut().failures.insert(
+            format!("POST compute/v1/projects/{PROJECT}/zones/{zone}/instances"),
+            vec![(
+                403,
+                json!({
+                    "error": {
+                        "code": 403,
+                        "message": format!("Quota 'IN_USE_ADDRESSES' exceeded.  Limit: 8.0 in region {region}."),
+                        "errors": [{ "reason": "quotaExceeded" }]
+                    }
+                }),
+            )],
+        );
+    }
+    let error = h3
+        .create(&owner("job_3", 1, Some(3_600)), &spec)
+        .unwrap_err();
+    assert_eq!(error.code, ProviderErrorCode::QuotaExceeded);
+    assert_eq!(
+        attempted_zones(&h3.api.borrow()),
+        ["us-central1-a", "us-east1-b"]
+    );
+}
+
+#[test]
+fn global_quota_stops_without_trying_other_regions() {
+    let harness = harness();
+    harness.api.borrow_mut().failures.insert(
+        format!("POST compute/v1/projects/{PROJECT}/zones/us-central1-a/instances"),
+        vec![(
+            403,
+            json!({
+                "error": {
+                    "code": 403,
+                    "message": "Quota 'CPUS_ALL_REGIONS' exceeded.  Limit: 512.0 globally.",
+                    "errors": [{ "reason": "quotaExceeded" }]
+                }
+            }),
+        )],
+    );
+    let mut spec = spec(GcpProvisioningModel::Spot);
+    spec.zones = zones(&["us-central1-a", "us-east1-b"]);
+
+    let error = harness
+        .create(&owner("job_1", 1, Some(3_600)), &spec)
+        .unwrap_err();
+    assert_eq!(error.code, ProviderErrorCode::QuotaExceeded);
+    let prefix = format!("POST compute/v1/projects/{PROJECT}/zones/");
+    let attempted: Vec<String> = harness
+        .api
+        .borrow()
+        .log
+        .iter()
+        .filter_map(|entry| {
+            let rest = entry.strip_prefix(&prefix)?;
+            let (zone, tail) = rest.split_once('/')?;
+            tail.starts_with("instances").then(|| zone.to_owned())
+        })
+        .collect();
+    assert_eq!(attempted, ["us-central1-a"]);
+}
+
+#[test]
 fn a_retried_insert_repeats_its_request_id() {
     let harness = harness();
     harness.api.borrow_mut().failures.insert(

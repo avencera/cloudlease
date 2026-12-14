@@ -19,7 +19,8 @@
 //! - Create: the spec's zones are tried in order. Each `instances.insert` carries a
 //!   `requestId` derived from the owner, generation and zone, so a retried insert returns
 //!   its first operation. The adapter polls the operation within its create budget, so a
-//!   stockout reported only by the operation still moves on to the next zone. A quota,
+//!   stockout reported only by the operation still moves on to the next zone. A regional quota
+//!   failure skips the remaining zones in that region and tries the next region; a global quota,
 //!   permission or validation failure stops at once; a stockout in every zone is
 //!   [`ProviderErrorCode::NoCapacity`]. A queued Flex-start request returns its instance
 //!   once Compute Engine shows it, without waiting out the queue.
@@ -42,7 +43,7 @@ pub mod auth;
 pub mod client;
 pub mod spec;
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use cloudlease_core::{
     ids::{Generation, OwnerId, ResourceId},
@@ -604,11 +605,17 @@ impl<T: HttpTransport, R: Runtime> Gcp<T, R> {
         self.instance_body(owner, spec, &spec.zones.as_slice()[0], runtime.now_millis())?;
 
         let mut stockouts: Vec<String> = Vec::new();
+        let mut exhausted_regions: BTreeSet<&str> = BTreeSet::new();
+        let mut last_quota: Option<ProviderError> = None;
         for (index, zone) in spec.zones.as_slice().iter().enumerate() {
+            if exhausted_regions.contains(zone.region()) {
+                continue;
+            }
             let left = deadline.saturating_sub(runtime.now_millis());
             if left < millis(MIN_ZONE_BUDGET) {
                 let untried: Vec<&str> = spec.zones.as_slice()[index..]
                     .iter()
+                    .filter(|candidate| !exhausted_regions.contains(candidate.region()))
                     .map(GcpZone::as_str)
                     .collect();
                 let tried = if stockouts.is_empty() {
@@ -642,6 +649,11 @@ impl<T: HttpTransport, R: Runtime> Gcp<T, R> {
                     stockouts.push(format!("{} ({})", zone.as_str(), error.message()));
                     continue;
                 }
+                Err(error) if is_regional_quota(&error, zone.region()) => {
+                    exhausted_regions.insert(zone.region());
+                    last_quota = Some(error);
+                    continue;
+                }
                 Err(error) if error.code == ProviderErrorCode::Conflict => {
                     return self.adopt(owner, &reference, error, deadline).await;
                 }
@@ -656,11 +668,18 @@ impl<T: HttpTransport, R: Runtime> Gcp<T, R> {
                 Settled::Failed(error) if error.code == ProviderErrorCode::NoCapacity => {
                     stockouts.push(format!("{} ({})", zone.as_str(), error.message()));
                 }
+                Settled::Failed(error) if is_regional_quota(&error, zone.region()) => {
+                    exhausted_regions.insert(zone.region());
+                    last_quota = Some(error);
+                }
                 Settled::Failed(error) => return Err(error),
                 Settled::Pending => return self.pending(&reference, deadline).await,
             }
         }
 
+        if let Some(error) = last_quota {
+            return Err(error);
+        }
         Err(no_capacity(spec, &stockouts))
     }
 
@@ -951,6 +970,19 @@ fn no_capacity(spec: &GcpInstanceSpec, stockouts: &[String]) -> ProviderError {
     }
 
     ProviderError::new(ProviderErrorCode::NoCapacity, false, safe_message(&message))
+}
+
+fn is_regional_quota(error: &ProviderError, region: &str) -> bool {
+    if error.code != ProviderErrorCode::QuotaExceeded {
+        return false;
+    }
+    let needle = format!("in region {region}");
+    error.message().match_indices(&needle).any(|(start, _)| {
+        error.message()[start + needle.len()..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '-'))
+    })
 }
 
 fn is_label_key(key: &str) -> bool {

@@ -101,7 +101,8 @@
         "service_account_email": "cloudlease-machines-worker@gen-lang-client-0828469940.iam.gserviceaccount.com",
         "network": "global/networks/cloudlease-machines",
         "vm_service_account": "cloudlease-machines-vm@gen-lang-client-0828469940.iam.gserviceaccount.com",
-        "external_ip": true,
+        // outbound internet goes through Cloud NAT (infra/gcp-machines) so VMs use zero IN_USE_ADDRESSES
+        "external_ip": false,
         "image": "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64",
         "boot_disk_type": "pd-balanced"
       },

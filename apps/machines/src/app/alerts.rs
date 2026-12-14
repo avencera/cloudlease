@@ -7,15 +7,60 @@ use std::time::Duration;
 
 use cloudlease_machines::alert::Alert;
 use cloudlease_provider::http::{HttpMethod, HttpRequest, HttpTransport};
-use cloudlease_worker::runtime::WorkersFetchTransport;
-use worker::Env;
+use cloudlease_worker::{http::call_json, runtime::WorkersFetchTransport};
+use worker::{Env, Method};
 
-use crate::{NTFY_TOKEN, NTFY_URL, app::settings::secret};
+use crate::{
+    MONITOR, MONITOR_OBJECT, NTFY_TOKEN, NTFY_URL,
+    app::{
+        monitor::{COOLDOWN_PATH, CooldownReply, CooldownRequest},
+        settings::secret,
+    },
+};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+async fn allow(env: &Env, alert: &Alert) -> bool {
+    let Some(cooldown) = &alert.cooldown else {
+        return true;
+    };
+    let Ok(namespace) = env.durable_object(MONITOR) else {
+        return true;
+    };
+    let Ok(stub) = namespace.get_by_name(MONITOR_OBJECT) else {
+        return true;
+    };
+    let request = CooldownRequest {
+        key: cooldown.key.clone(),
+        cooldown_ms: u64::try_from(cooldown.duration.as_millis()).unwrap_or(u64::MAX),
+    };
+    match call_json::<_, CooldownReply>(
+        &stub,
+        MONITOR_OBJECT,
+        Method::Post,
+        &format!("https://monitor{COOLDOWN_PATH}"),
+        Some(&request),
+    )
+    .await
+    {
+        Ok(reply) => reply.send,
+        Err(error) => {
+            worker::console_warn!("monitor cooldown check failed, sending alert: {error}");
+            true
+        }
+    }
+}
+
 /// Posts an alert to `NTFY_URL`, and to the log either way
 pub async fn notify(env: &Env, alert: &Alert) {
+    if !allow(env, alert).await {
+        worker::console_warn!(
+            "cloudlease alert (suppressed): {}: {}",
+            alert.title,
+            alert.message
+        );
+        return;
+    }
     worker::console_warn!("cloudlease alert: {}: {}", alert.title, alert.message);
 
     let Some(topic) = secret(env, NTFY_URL) else {

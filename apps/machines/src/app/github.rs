@@ -7,7 +7,7 @@ mod jobs;
 use crate::{GATE, GATE_OBJECT};
 use cloudlease_core::capacity::{AcquireDecision, CapacityLimit, decide_acquire};
 use cloudlease_machines::{
-    alert::{Alert, Priority},
+    alert::{ALERT_COOLDOWN, Alert, AlertCooldown, Priority},
     config::MachinesConfig,
     github::{
         auth::{JitConfigRequest, JitConfigResponse, LiveJob},
@@ -333,14 +333,22 @@ impl Pipeline<'_> {
                 })
                 .await?
             {
-                let message = match item.action {
-                    Cleanup::Release(_) => {
-                        "Run release failed. Check machine permissions. Release will retry hourly."
-                    }
-                    _ => "Check GitHub Actions credentials and remove unused runner registrations.",
+                let (kind, message) = match item.action {
+                    Cleanup::Release(_) => (
+                        "release",
+                        "Run release failed. Check machine permissions. Release will retry hourly.",
+                    ),
+                    _ => (
+                        "unregister",
+                        "Check GitHub Actions credentials and remove unused runner registrations.",
+                    ),
                 };
-                self.notify("GitHub runner cleanup failed", message.into())
-                    .await;
+                self.notify(
+                    "GitHub runner cleanup failed",
+                    message.into(),
+                    Some(format!("github-cleanup:{kind}")),
+                )
+                .await;
             }
         }
         Ok(())
@@ -414,6 +422,7 @@ impl Pipeline<'_> {
             self.notify(
                 "GitHub queue expired",
                 format!("{repo} job {id} expired before pickup"),
+                Some(format!("github-expired:{repo}")),
             )
             .await;
         }
@@ -452,13 +461,17 @@ impl Pipeline<'_> {
         Ok(())
     }
 
-    async fn notify(&self, title: &str, message: String) {
+    async fn notify(&self, title: &str, message: String, cooldown_key: Option<String>) {
         super::alerts::notify(
             self.env,
             &Alert {
                 title: title.into(),
                 message,
                 priority: Priority::Default,
+                cooldown: cooldown_key.map(|key| AlertCooldown {
+                    key,
+                    duration: ALERT_COOLDOWN,
+                }),
             },
         )
         .await;
@@ -585,6 +598,7 @@ impl Pipeline<'_> {
                                     format!(
                                         "Check GitHub settings for {repo} job {id} ({detail}). Will retry until queue expiry."
                                     ),
+                                    format!("github-api:{repo}:auth"),
                                 )
                             } else {
                                 (
@@ -592,6 +606,7 @@ impl Pipeline<'_> {
                                     format!(
                                         "GitHub API error for {repo} job {id} ({detail}). Will retry until queue expiry."
                                     ),
+                                    format!("github-api:{repo}:error"),
                                 )
                             }
                         });
@@ -610,8 +625,8 @@ impl Pipeline<'_> {
                 None
             })
             .await?;
-        if let Some((title, message)) = alert {
-            self.notify(title, message).await
+        if let Some((title, message, cooldown_key)) = alert {
+            self.notify(title, message, Some(cooldown_key)).await
         }
         Ok(())
     }

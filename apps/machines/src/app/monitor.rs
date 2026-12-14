@@ -9,6 +9,7 @@ use cloudlease_machines::alert::Streaks;
 use cloudlease_worker::{
     error::{CloudleaseError, CloudleaseResult},
     http::{HttpError, json_response, read_json},
+    runtime::now,
 };
 use serde::{Deserialize, Serialize};
 use worker::{
@@ -19,12 +20,43 @@ use worker::{
 /// The path a sweep posts its failing keys to
 pub const RECORD_PATH: &str = "/machines/monitor/record";
 
+/// The path an alert posts its cooldown key to before notifying ntfy
+pub const COOLDOWN_PATH: &str = "/machines/monitor/cooldown";
+
 const CREATE: &str = "
     CREATE TABLE IF NOT EXISTS monitor_streaks (
         key TEXT PRIMARY KEY,
         count INTEGER NOT NULL CHECK (count > 0)
     )
 ";
+
+const CREATE_COOLDOWNS: &str = "
+    CREATE TABLE IF NOT EXISTS monitor_cooldowns (
+        key TEXT PRIMARY KEY,
+        until_ms INTEGER NOT NULL
+    )
+";
+
+/// One cross-run alert cooldown check
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CooldownRequest {
+    /// Stable deduplication key
+    pub key: String,
+    /// Cooldown duration in milliseconds
+    pub cooldown_ms: u64,
+}
+
+/// Whether an alert should be sent now or suppressed by an active cooldown
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CooldownReply {
+    /// True when no active cooldown existed and the alert was recorded
+    pub send: bool,
+}
+
+#[derive(Deserialize)]
+struct CooldownRow {
+    until_ms: i64,
+}
 
 /// The keys that failed in one sweep
 #[derive(Debug, Deserialize, Serialize)]
@@ -58,20 +90,62 @@ impl DurableObject for Monitor {
     }
 
     async fn fetch(&self, mut request: Request) -> worker::Result<Response> {
-        if request.method() != Method::Post || request.path() != RECORD_PATH {
+        if request.method() != Method::Post {
             return HttpError::not_found().into_response();
         }
-        let record: Record = match read_json(&mut request).await {
-            Ok(record) => record,
-            Err(error) => return error.into_response(),
-        };
-
-        let due = self.record(&record.failing)?;
-        json_response(200, &Due { due })
+        match request.path().as_str() {
+            RECORD_PATH => {
+                let record: Record = match read_json(&mut request).await {
+                    Ok(record) => record,
+                    Err(error) => return error.into_response(),
+                };
+                let due = self.record(&record.failing)?;
+                json_response(200, &Due { due })
+            }
+            COOLDOWN_PATH => {
+                let check: CooldownRequest = match read_json(&mut request).await {
+                    Ok(check) => check,
+                    Err(error) => return error.into_response(),
+                };
+                let send = self.cooldown(&check)?;
+                json_response(200, &CooldownReply { send })
+            }
+            _ => HttpError::not_found().into_response(),
+        }
     }
 }
 
 impl Monitor {
+    fn cooldown(&self, check: &CooldownRequest) -> CloudleaseResult<bool> {
+        let sql = self.state.storage().sql();
+        sql.exec(CREATE_COOLDOWNS, None)?;
+        let now_ms = i64::try_from(now().as_millis()).unwrap_or(i64::MAX);
+        sql.exec(
+            "DELETE FROM monitor_cooldowns WHERE until_ms <= ?",
+            vec![SqlStorageValue::from(now_ms)],
+        )?;
+        let active = sql
+            .exec(
+                "SELECT until_ms FROM monitor_cooldowns WHERE key = ?",
+                vec![SqlStorageValue::from(check.key.clone())],
+            )?
+            .to_array::<CooldownRow>()?
+            .into_iter()
+            .any(|row| row.until_ms > now_ms);
+        if active {
+            return Ok(false);
+        }
+        let until_ms = now_ms.saturating_add(i64::try_from(check.cooldown_ms).unwrap_or(i64::MAX));
+        sql.exec(
+            "INSERT OR REPLACE INTO monitor_cooldowns (key, until_ms) VALUES (?, ?)",
+            vec![
+                SqlStorageValue::from(check.key.clone()),
+                SqlStorageValue::from(until_ms),
+            ],
+        )?;
+        Ok(true)
+    }
+
     fn record(&self, failing: &BTreeSet<String>) -> CloudleaseResult<Vec<(String, u32)>> {
         let sql = self.state.storage().sql();
         sql.exec(CREATE, None)?;

@@ -82,6 +82,9 @@ beforeEach(async () => {
   await runInDurableObject(gateStub(), (_, state) => {
     state.storage.sql.exec("DELETE FROM cloudlease_permits");
   });
+  await runInDurableObject(env.MONITOR.getByName("global"), async (_, state) => {
+    await state.storage.deleteAll();
+  });
   await runInDurableObject(jobs(), async (_, state) => {
     await state.storage.deleteAll();
     await state.storage.deleteAlarm();
@@ -837,4 +840,29 @@ it("handles unassigned webhooks with runner_id 0 and empty runner_name", async (
   expect((await send(canceled)).status).toBe(200);
   await alarm();
   await vi.waitUntil(() => gcp.instances.size === 0);
+});
+
+it("deduplicates repeated burst create-failure and API alerts across runs", async () => {
+  env.GITHUB_ACTIONS_CONFIG = { ...config, max_concurrent_jobs: 4, max_pending_jobs: 4 };
+  github.responses.set(PR, { status: 401, body: { message: "Bad credentials" } });
+  const a = ++seq;
+  const b = ++seq;
+  expect((await send(payload(a))).status).toBe(202);
+  expect((await send(payload(b))).status).toBe(202);
+  await alarm();
+  expect(ntfy.sent.filter((m) => m.title === "GitHub runner authorization failed")).toHaveLength(1);
+
+  github.responses.clear();
+  ntfy.sent.length = 0;
+  exhaustGcp();
+  aws.noCapacity.add("us-east-1a");
+  aws.noCapacity.add("us-east-1b");
+  const c = ++seq;
+  const d = ++seq;
+  expect((await send(payload(c))).status).toBe(202);
+  expect((await send(payload(d))).status).toBe(202);
+  await alarm();
+  expect(ntfy.sent.filter((m) => m.title.startsWith("cloudlease: machine create failed"))).toHaveLength(2);
+  expect(ntfy.sent.filter((m) => m.body.includes("class gcp-spot"))).toHaveLength(1);
+  expect(ntfy.sent.filter((m) => m.body.includes("class spot"))).toHaveLength(1);
 });

@@ -15,7 +15,7 @@
     "service_account_email": "cloudlease-machines-worker@cloudlease-machines-example.iam.gserviceaccount.com",
     "network": "global/networks/cloudlease-machines",
     "vm_service_account": "cloudlease-machines-vm@cloudlease-machines-example.iam.gserviceaccount.com",
-    "external_ip": true,
+    "external_ip": false,
     "image": "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64",
     "boot_disk_type": "pd-balanced"
   },

@@ -148,6 +148,36 @@ resource "google_compute_firewall" "allow_iap_ssh" {
   depends_on = [terraform_data.account_guard, google_project_service.apis]
 }
 
+# Cloud Router + Cloud NAT per region so ephemeral VMs need no external IPv4 addresses and
+# never exhaust regional IN_USE_ADDRESSES quotas during parallel bursts
+resource "google_compute_router" "nat" {
+  for_each = var.nat_regions
+
+  project     = var.project_id
+  name        = "${var.network_name}-nat-${each.value}"
+  region      = each.value
+  network     = google_compute_network.machines.self_link
+  description = "cloudlease machines: Cloud Router for outbound NAT in ${each.value}"
+
+  depends_on = [terraform_data.account_guard, google_project_service.apis]
+}
+
+resource "google_compute_router_nat" "nat" {
+  for_each = var.nat_regions
+
+  project                            = var.project_id
+  name                               = "${var.network_name}-nat-${each.value}"
+  router                             = google_compute_router.nat[each.value].name
+  region                             = each.value
+  nat_ip_allocate_option             = "AUTO_ONLY"
+  source_subnetwork_ip_ranges_to_nat = "ALL_SUBNETWORKS_ALL_IP_RANGES"
+  enable_dynamic_port_allocation     = true
+  min_ports_per_vm                   = 64
+  max_ports_per_vm                   = 4096
+
+  depends_on = [terraform_data.account_guard, google_project_service.apis]
+}
+
 # Worker service account; keys are minted outside Terraform with mint-key.sh so private keys stay
 # out of Terraform state
 resource "google_service_account" "worker" {
