@@ -69,7 +69,11 @@ GitHub before replacing a lost runner and retries pending machine releases even
 when the integration is disabled.
 
 The [Warpspec setup and workflows](apps/machines/GITHUB_ACTIONS.md) keep jobs on GitHub
-by default. Only Praveen can opt in. Forks cannot request machines. Read the
+by default. Only Praveen can opt in. Forks cannot request machines. Use
+`cloudlease report github --since 7d --provider gcp` (or `GET /v1/github/metrics` with the
+operator token) to inspect queue-to-start latency, CI duration, VM cold start, Spot
+interruptions, retries, wasted compute time, cache step timings and estimated cost per
+successful job. Read the
 [public repository security rules](SECURITY.md#github-actions-on-public-repositories)
 before you enable runners.
 

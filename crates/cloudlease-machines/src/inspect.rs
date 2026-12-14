@@ -27,7 +27,7 @@ use crate::{
     run::{MachineEntry, RunRecord},
     spend::{IndexEntry, RunAnswer, RunSpend, SpendWindow, UnansweredRun, run_spend_within},
     time::Timestamp,
-    wire::RunState,
+    wire::{ReleaseReason, RunState},
 };
 
 /// How far back `GET /v1/runs?state=all` looks when the request names no `since`
@@ -526,12 +526,39 @@ pub struct SummaryRequest {
     pub as_of: UnixMillis,
 }
 
+/// One admitted machine's lifecycle timestamps and release cause within a run summary
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MachineLifecycle {
+    /// When cloudlease admitted the lease, before calling the provider
+    pub created_at: Timestamp,
+    /// When the machine first renewed its lease, once it has booted and called back
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_renewed_at: Option<Timestamp>,
+    /// Why the lease ended, once it has
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_reason: Option<ReleaseReason>,
+    /// When the lease ended, once it has
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released_at: Option<Timestamp>,
+    /// When every provider resource was confirmed gone
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone_at: Option<Timestamp>,
+    /// Whether the provider refused the create for lack of stock, so nothing existed or billed
+    #[serde(default)]
+    pub out_of_stock: bool,
+    /// Elapsed wall-clock seconds from creation until confirmed gone (or summary `as_of`), zero on stockout
+    pub elapsed_secs: u64,
+}
+
 /// A run as its run object summarizes it for the runs report
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RunSummary {
     /// Checks voluntarily saved by this run’s machines, newest first
     #[serde(default, skip_serializing_if = "CpuHistory::is_empty")]
     pub cpu_checks: CpuHistory,
+    /// Lifecycle timestamps of each admitted machine in this run, oldest first
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machines: Vec<MachineLifecycle>,
     /// Its identity, state and spend over its whole life up to the summary
     #[serde(flatten)]
     pub spend: RunSpend,
@@ -570,8 +597,34 @@ pub fn run_summary(run: &RunRecord, machines: &[MachineEntry<'_>], now: UnixMill
         .filter(|machine| machine.takes_a_slot())
         .count();
 
+    let lifecycle = machines
+        .iter()
+        .filter_map(|machine| {
+            let admitted = machine.record.admitted()?;
+            let gone_at = machine.released_at();
+            let end = gone_at.unwrap_or(window.until()).min(window.until());
+            let elapsed_secs = if admitted.out_of_stock {
+                0
+            } else {
+                end.as_millis()
+                    .saturating_sub(admitted.created_at.as_millis())
+                    / 1_000
+            };
+            Some(MachineLifecycle {
+                created_at: Timestamp(admitted.created_at),
+                first_renewed_at: admitted.first_renewed_at.map(Timestamp),
+                release_reason: admitted.release.map(|release| release.reason),
+                released_at: admitted.release.map(|release| Timestamp(release.at)),
+                gone_at: gone_at.map(Timestamp),
+                out_of_stock: admitted.out_of_stock,
+                elapsed_secs,
+            })
+        })
+        .collect();
+
     RunSummary {
         cpu_checks: run.cpu_checks.clone(),
+        machines: lifecycle,
         spend: run_spend_within(run, machines, window),
         deadline_at: Timestamp(run.deadline_at),
         max_machines: run.max_machines,
@@ -919,6 +972,7 @@ mod tests {
         let run = &entry.run;
         RunAnswer::Answered(RunSummary {
             cpu_checks: Default::default(),
+            machines: Vec::new(),
             spend: RunSpend {
                 run_id: run.run_id.clone(),
                 app: run.app.clone(),

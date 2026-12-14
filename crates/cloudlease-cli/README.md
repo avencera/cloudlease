@@ -2,7 +2,10 @@
 
 The `cloudlease` binary has three families of commands:
 
-- `report` measures local Linux usage, lists saved checks and suggests trial sizes.
+- `report` measures local Linux usage (`report usage`), lists saved checks (`report history`),
+  suggests trial sizes (`report sizing`), and summarizes GitHub Actions Spot runner latency,
+  cold start, Spot interruptions, retries, wasted compute, cache steps, and cost per successful
+  job (`report github`, operator token).
   `status` diagnoses the binary,
   its config and both Workers, and `machines` reads the
   machines Worker (`apps/machines`): the classes a token may rent, its runs and, for the

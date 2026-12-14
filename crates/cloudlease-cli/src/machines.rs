@@ -124,7 +124,7 @@ pub(crate) fn parse_since(raw: &str) -> Result<Since, String> {
     }
 }
 
-fn parse_provider(raw: &str) -> Result<ProviderName, String> {
+pub(crate) fn parse_provider(raw: &str) -> Result<ProviderName, String> {
     match raw {
         "digitalocean" => Ok(ProviderName::DigitalOcean),
         "phoenixnap" => Ok(ProviderName::PhoenixNap),
@@ -153,7 +153,10 @@ pub(crate) enum MachinesOutput {
     Runs(RunsOutput),
     /// `machines spend`
     Spend(SpendOutput),
+    /// `report history` and `report sizing`
     Saved(crate::usage::Saved),
+    /// `report github`
+    GithubMetrics(Box<crate::github_metrics::GithubMetricsOutput>),
 }
 
 /// Takes the machines Worker settings, or the usage error that says what to set

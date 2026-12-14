@@ -32,6 +32,7 @@ spend report, classes and runs of every app (see [Inspection](#inspection)).
 | `POST /v1/leases/{lease_id}/renew` | the lease's token only | `200` with `heartbeat_deadline_at`, `hard_deadline_at` and `idle_hold_until`; `410` once ended |
 | `POST /v1/leases/{lease_id}/cpu` | the live lease's token only | `201` with the recorded check, or `410` after expiry or release |
 | `GET /v1/spend?since=<RFC 3339>` | operator | `200` spend report (see [Spend report](#spend-report)); a client token answers `403` |
+| `GET /v1/github/metrics?since=<RFC 3339>&repo=<owner/name>&provider=<provider>` | operator | `200` GitHub Actions runner latency, cold-start, Spot-interruption, retry, wasted-compute, cache-step and cost-per-successful-job metrics (see [View runner metrics](GITHUB_ACTIONS.md#view-runner-metrics)); `404` when GitHub Actions is disabled, `403` to a client token |
 | `GET /v1/classes` | operator or client | `200` caps and the classes the caller may see (see [Inspection](#inspection)) |
 | `GET /v1/runs?state=active\|all&since=<RFC 3339>` | operator or client | `200` the runs the caller may see, newest first (see [Inspection](#inspection)) |
 | `GET /v1/health` | none | `200` or `503` with the build `version` and one boolean per setting; `phoenixnap`, `latitude`, `aws` and `gcp` are `null` when the Worker has no settings for that provider and no class needs them, and `operator` when `OPERATOR_TOKEN_SHA256` is unset |
@@ -99,7 +100,8 @@ one given to a create that was refused or expired is never given out again.
 ## GitHub Actions
 
 The optional [Linux Spot runner guide](GITHUB_ACTIONS.md) covers GitHub App setup,
-deployment, limits and Warpspec workflows. Migration `v3` adds the SQLite Durable
+deployment, limits, runner metrics (`GET /v1/github/metrics` and `cloudlease report github`),
+and Warpspec workflows. Migration `v3` adds the SQLite Durable
 Object `GithubJobs` through the `GITHUB_JOBS` binding. It tracks job demand separately
 from runner attempts. The limit includes reservations, active machines and runs
 that still need release. The alarm checks idle machines 15 minutes after the claim.

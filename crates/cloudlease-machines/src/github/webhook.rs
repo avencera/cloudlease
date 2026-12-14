@@ -1,8 +1,9 @@
 //! Authenticate the unmodified request body before decoding the delivery
 
 use super::types::{CommitSha, InstallationId, RepoSlug, WorkflowJobId, WorkflowRunId};
+use crate::time::Timestamp;
 use hmac::{Hmac, Mac};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use sha2::Sha256;
 use std::{fmt, num::NonZeroU64};
 use subtle::ConstantTimeEq;
@@ -140,6 +141,35 @@ pub struct WorkflowJobPayload {
     /// Job snapshot
     pub workflow_job: WorkflowJobInfo,
 }
+/// One step reported inside a completed `workflow_job` webhook
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct WorkflowJobStep {
+    /// Step display name
+    pub name: String,
+    /// Step outcome such as `success`, `failure`, `skipped` or `cancelled`
+    #[serde(default)]
+    pub conclusion: Option<String>,
+    /// When GitHub started the step
+    #[serde(default, deserialize_with = "deserialize_optional_timestamp")]
+    pub started_at: Option<Timestamp>,
+    /// When GitHub finished the step
+    #[serde(default, deserialize_with = "deserialize_optional_timestamp")]
+    pub completed_at: Option<Timestamp>,
+}
+
+fn deserialize_optional_timestamp<'de, D>(deserializer: D) -> Result<Option<Timestamp>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    match raw.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(value) => Timestamp::parse(value)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
+}
+
 /// Job snapshot at delivery time
 #[derive(Clone, Debug, Deserialize)]
 pub struct WorkflowJobInfo {
@@ -168,6 +198,26 @@ pub struct WorkflowJobInfo {
     pub status: String,
     /// Terminal outcome if available
     pub conclusion: Option<String>,
+    /// When GitHub created the queued job
+    #[serde(default, deserialize_with = "deserialize_optional_timestamp")]
+    pub created_at: Option<Timestamp>,
+    /// When GitHub started running the job
+    #[serde(default, deserialize_with = "deserialize_optional_timestamp")]
+    pub started_at: Option<Timestamp>,
+    /// When GitHub completed the job
+    #[serde(default, deserialize_with = "deserialize_optional_timestamp")]
+    pub completed_at: Option<Timestamp>,
+    /// Step timings delivered on completed jobs
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub steps: Vec<WorkflowJobStep>,
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 /// Invalid event headers or JSON
 #[derive(Debug, Error)]

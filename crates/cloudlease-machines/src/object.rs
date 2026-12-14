@@ -1195,6 +1195,7 @@ where
             release: None,
             out_of_stock: false,
             aws_spot: None,
+            first_renewed_at: None,
         };
         self.put_admitted(&current, admitted.clone())
             .map_err(internal)?;
@@ -1448,6 +1449,14 @@ where
 
         match machine.holding.renew(&lease_id, now, &policy) {
             Ok(renewed) => {
+                if machine.admitted.first_renewed_at.is_none() {
+                    let admitted = Admitted {
+                        first_renewed_at: Some(now),
+                        ..machine.admitted.clone()
+                    };
+                    self.put_admitted(machine.record, admitted)
+                        .map_err(internal)?;
+                }
                 self.save(&renewed, now).await.map_err(internal)?;
                 self.rearm(now).await.map_err(internal)?;
                 let heartbeat = renewed

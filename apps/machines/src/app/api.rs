@@ -13,6 +13,7 @@
 //! | `POST /v1/leases/{lease_id}/renew` | that lease's token |
 //! | `POST /v1/leases/{lease_id}/cpu` | that lease's token |
 //! | `GET /v1/spend?since=<RFC 3339>` | operator |
+//! | `GET /v1/github/metrics?since=<RFC 3339>&repo=<owner/name>&provider=<provider>` | operator |
 //! | `GET /v1/classes` | operator or client, scoped |
 //! | `GET /v1/runs?state=active\|all&since=<RFC 3339>` | operator or client, scoped |
 //! | `GET /v1/health` | none; says only whether each setting works, and the build version |
@@ -71,8 +72,13 @@ async fn route(request: &mut Request, env: &Env) -> Result<Response, ApiError> {
     }
 
     if let (Method::Get, ["v1", "spend"]) = (&method, segments.as_slice()) {
-        authorize_operator(request, env)?;
+        authorize_operator(request, env, "the spend report")?;
         return spend::serve(request, env).await;
+    }
+
+    if let (Method::Get, ["v1", "github", "metrics"]) = (&method, segments.as_slice()) {
+        authorize_operator(request, env, "the GitHub metrics report")?;
+        return github::metrics(request, env).await;
     }
 
     if let (Method::Get, ["v1", "classes"]) = (&method, segments.as_slice()) {
@@ -169,7 +175,7 @@ fn authenticate(request: &Request, env: &Env) -> Result<Caller, ApiError> {
     })
 }
 
-fn authorize_operator(request: &Request, env: &Env) -> Result<(), ApiError> {
+fn authorize_operator(request: &Request, env: &Env, report: &str) -> Result<(), ApiError> {
     let token = bearer(request)?;
     let presented = TokenHash::of(&token);
     // without the setting no bearer is the operator's
@@ -179,7 +185,7 @@ fn authorize_operator(request: &Request, env: &Env) -> Result<(), ApiError> {
     if client_tokens(env)?.app_for(&token).is_some() {
         return Err(ApiError::new(
             ErrorCode::Forbidden,
-            "the spend report needs the operator token",
+            format!("{report} needs the operator token"),
         ));
     }
 

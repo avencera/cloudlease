@@ -1482,3 +1482,186 @@ fn overlapping_receipts_and_failed_catalog_reads_have_distinct_outcomes() {
             .contains("Catalog unavailable")
     );
 }
+
+#[test]
+fn report_github_renders_metrics_and_enforces_operator_token() {
+    let worker = FakeWorker::start(|target, bearer| match (path_of(target), bearer) {
+        ("/v1/github/metrics", Some(MACHINES_OPERATOR)) => (
+            200,
+            json!({
+                "version": "0.4.0+0123456789ab",
+                "since": "2026-12-13T00:00:00Z",
+                "as_of": "2026-12-14T00:00:00Z",
+                "repo": "praveenperera/warpspec",
+                "provider": "gcp",
+                "complete": true,
+                "timing": {
+                    "queue_to_job_start": { "samples": 2, "missing": 0, "p50_secs": 45, "p90_secs": 80, "p95_secs": 80, "max_secs": 80, "mean_secs": 63 },
+                    "coordinator_queue_wait": { "samples": 2, "missing": 0, "p50_secs": 2, "p90_secs": 4, "p95_secs": 4, "max_secs": 4, "mean_secs": 3 },
+                    "webhook_ingest_delay": { "samples": 2, "missing": 0, "p50_secs": 1, "p90_secs": 2, "p95_secs": 2, "max_secs": 2, "mean_secs": 2 },
+                    "job_total_duration": { "samples": 2, "missing": 0, "p50_secs": 210, "p90_secs": 300, "p95_secs": 300, "max_secs": 300, "mean_secs": 255 },
+                    "job_execution_duration": { "samples": 2, "missing": 0, "p50_secs": 165, "p90_secs": 220, "p95_secs": 220, "max_secs": 220, "mean_secs": 193 },
+                    "workflow_run_wall_clock": { "samples": 1, "missing": 0, "p50_secs": 310, "p90_secs": 310, "p95_secs": 310, "max_secs": 310, "mean_secs": 310 },
+                    "completed_workflow_runs": 1,
+                    "in_progress_workflow_runs": 0
+                },
+                "cold_start": {
+                    "claim_to_provisioned": { "samples": 3, "missing": 0, "p50_secs": 9, "p90_secs": 14, "p95_secs": 14, "max_secs": 14, "mean_secs": 11 },
+                    "vm_create_to_first_heartbeat": { "samples": 3, "missing": 0, "p50_secs": 28, "p90_secs": 35, "p95_secs": 35, "max_secs": 35, "mean_secs": 31 },
+                    "vm_create_to_job_pickup": { "samples": 3, "missing": 0, "p50_secs": 40, "p90_secs": 52, "p95_secs": 52, "max_secs": 52, "mean_secs": 45 },
+                    "claim_to_job_pickup": { "samples": 3, "missing": 0, "p50_secs": 43, "p90_secs": 58, "p95_secs": 58, "max_secs": 58, "mean_secs": 49 }
+                },
+                "cost": {
+                    "pricing_basis": "estimated_ceiling_only",
+                    "basis_note": "Estimated from configured class hourly ceilings (for GCP Spot, ceilings are ~2x live Spot rates; live GCP billing is not queried).",
+                    "total_estimated_ceiling_usd": "0.090000",
+                    "cost_per_successful_job_estimated_usd": "0.045000",
+                    "cost_per_successful_job_complete": true,
+                    "successful_job_runs_estimated_usd": "0.060000",
+                    "failed_or_cancelled_job_runs_estimated_usd": "0.000000",
+                    "spot_interrupted_runs_estimated_usd": "0.030000",
+                    "boot_failed_or_idle_runs_estimated_usd": "0.000000",
+                    "in_progress_or_other_runs_estimated_usd": "0.000000"
+                },
+                "compute_time": {
+                    "total_vm_secs": 600,
+                    "productive_success_secs": 380,
+                    "failed_or_cancelled_job_secs": 0,
+                    "in_progress_or_other_secs": 0,
+                    "startup_overhead_secs": 80,
+                    "teardown_overhead_secs": 20,
+                    "spot_interrupted_secs": 120,
+                    "boot_or_provision_failed_secs": 0,
+                    "idle_unassigned_secs": 0,
+                    "wasted_infra_secs": 220,
+                    "productive_share_bps": 6333,
+                    "wasted_infra_share_bps": 3667
+                },
+                "reliability": {
+                    "total_jobs": 2,
+                    "successful_jobs": 2,
+                    "failed_jobs": 0,
+                    "cancelled_jobs": 0,
+                    "other_completed_jobs": 0,
+                    "in_progress_jobs": 0,
+                    "waiting_jobs": 0,
+                    "policy_rejected_jobs": 0,
+                    "queue_expired_jobs": 0,
+                    "total_runner_attempts": 3,
+                    "answered_runner_vms": 3,
+                    "spot_interruptions": 1,
+                    "spot_interruption_rate_bps": 3333,
+                    "jobs_with_retries": 1,
+                    "total_retry_attempts": 1,
+                    "stockout_fallbacks": 0,
+                    "requeued_after_executor_loss": 1,
+                    "boot_or_provision_failures": 0,
+                    "idle_canceled_runners": 0
+                },
+                "cache": {
+                    "jobs_with_step_data": 2,
+                    "jobs_missing_step_data": 0,
+                    "jobs_with_cache_steps": 2,
+                    "restore_duration": { "samples": 2, "missing": 0, "p50_secs": 14, "p90_secs": 18, "p95_secs": 18, "max_secs": 18, "mean_secs": 16 },
+                    "save_duration": { "samples": 2, "missing": 0, "p50_secs": 9, "p90_secs": 12, "p95_secs": 12, "max_secs": 12, "mean_secs": 11 },
+                    "failed_cache_steps": 0,
+                    "hit_rate_measurable": false,
+                    "note": "Derived from completed workflow_job webhook steps."
+                },
+                "by_class": [{
+                    "provider": "gcp",
+                    "class": "gcp-8c",
+                    "runner_attempts": 3,
+                    "successful_jobs": 2,
+                    "spot_interruptions": 1,
+                    "stockouts": 0,
+                    "boot_or_provision_failures": 0,
+                    "estimated_ceiling_usd": "0.090000",
+                    "total_vm_secs": 600,
+                    "wasted_infra_secs": 220,
+                    "vm_create_to_first_heartbeat": { "samples": 3, "missing": 0, "p50_secs": 28, "p90_secs": 35, "p95_secs": 35, "max_secs": 35, "mean_secs": 31 },
+                    "vm_create_to_job_pickup": { "samples": 3, "missing": 0, "p50_secs": 40, "p90_secs": 52, "p95_secs": 52, "max_secs": 52, "mean_secs": 45 }
+                }],
+                "missing_data": {
+                    "unanswered_runs": 0,
+                    "legacy_untracked_runs": 4,
+                    "legacy_untracked_estimated_usd": "0.120000",
+                    "runners_missing_first_heartbeat": 0,
+                    "jobs_missing_github_timestamps": 0,
+                    "jobs_missing_step_data": 0,
+                    "runs_without_actual_billing": 3,
+                    "retention_days": 30
+                },
+                "unanswered": []
+            }),
+        ),
+        _ => unauthorized(),
+    });
+
+    let home = Home::new();
+    // client-only token is refused locally before hitting the Worker
+    let client_vars = machines_env(&worker.url, MACHINES_CLIENT);
+    let refused = home.run(&["report", "github"], &client_vars);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(stderr(&refused).contains("operator token"));
+    assert!(!stderr(&refused).contains(MACHINES_CLIENT));
+    assert!(worker.seen().is_empty());
+
+    // operator token reads /v1/github/metrics with query filters
+    let op_vars = [
+        ("CLOUDLEASE_MACHINES_URL", worker.url.as_str()),
+        ("CLOUDLEASE_MACHINES_OPERATOR_TOKEN", MACHINES_OPERATOR),
+    ];
+    let text = home.run(
+        &[
+            "report",
+            "github",
+            "--since",
+            "2026-12-13T00:00:00Z",
+            "--repo",
+            "praveenperera/warpspec",
+            "--provider",
+            "gcp",
+        ],
+        &op_vars,
+    );
+    assert_eq!(text.status.code(), Some(0), "stderr: {}", stderr(&text));
+    let out = stdout(&text);
+    assert!(out.contains("Queue -> job start"));
+    assert!(out.contains("Total job duration (queue -> complete)"));
+    assert!(out.contains("ESTIMATED CEILING ONLY"));
+    assert!(out.contains("$0.045"));
+    assert!(out.contains("Spot interruptions: 1 / 3 answered VMs (33.3%)"));
+    assert!(out.contains("Cache hit/miss ratio: not measurable from GitHub webhooks"));
+    assert!(out.contains("Legacy pre-metrics runs:         4"));
+
+    let json_out = home.run(
+        &[
+            "report",
+            "github",
+            "--since",
+            "2026-12-13T00:00:00Z",
+            "--repo",
+            "praveenperera/warpspec",
+            "--provider",
+            "gcp",
+            "--json",
+        ],
+        &op_vars,
+    );
+    assert_eq!(json_out.status.code(), Some(0));
+    let parsed: Value = serde_json::from_str(&stdout(&json_out)).unwrap();
+    assert_eq!(
+        parsed["cost"]["cost_per_successful_job_estimated_usd"],
+        "0.045000"
+    );
+    assert_eq!(parsed["reliability"]["spot_interruptions"], 1);
+    assert_eq!(parsed["cache"]["hit_rate_measurable"], false);
+
+    let seen = worker.seen();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(
+        seen[0].target,
+        "/v1/github/metrics?since=2026-12-13T00%3A00%3A00Z&repo=praveenperera%2Fwarpspec&provider=gcp"
+    );
+}

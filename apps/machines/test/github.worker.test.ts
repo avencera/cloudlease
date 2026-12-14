@@ -5,7 +5,7 @@ import { FakeEc2 } from "./fake-ec2";
 import { FakeGcp } from "./fake-gcp";
 import { FakeNtfy } from "./fake-ntfy";
 import { ACTOR, API, FakeGithub, INSTALL, JIT, PR, REGISTER, REPO, ROOT, RUN, SHA, TOKEN } from "./fake-github";
-import { BASE, call, gateStub, permits } from "./support";
+import { BASE, backdateMachine, call, CLIENT, gateStub, MINUTE, permits, runStub } from "./support";
 
 declare global {
   namespace Cloudflare {
@@ -882,4 +882,369 @@ it("clears the alert cooldown when ntfy delivery fails so a later alert can deli
   expect((await send(payload(b))).status).toBe(202);
   await alarm();
   expect(ntfy.sent.filter((m) => m.title === "GitHub runner authorization failed")).toHaveLength(1);
+});
+
+it("exposes operator-only GitHub runner metrics with cold start, cache steps and estimated GCP Spot cost", async () => {
+  const OPERATOR = "operator-test";
+  await runInDurableObject(env.RUN_INDEX.get(env.RUN_INDEX.idFromName("global")), async (_, state) => {
+    await state.storage.deleteAll();
+  });
+
+  // auth and query validation
+  expect((await call("GET", "/v1/github/metrics", null)).status).toBe(401);
+  expect((await call("GET", "/v1/github/metrics", CLIENT)).status).toBe(403);
+  expect((await call("GET", "/v1/github/metrics?provider=bogus", OPERATOR)).status).toBe(400);
+
+  const nowMs = Date.now();
+  const sinceIso = new Date(nowMs - 10 * MINUTE).toISOString();
+  const createdAt = new Date(nowMs - 180_000).toISOString();
+  const startedAt = new Date(nowMs - 120_000).toISOString();
+  const restoreStart = new Date(nowMs - 115_000).toISOString();
+  const restoreEnd = new Date(nowMs - 100_000).toISOString();
+  const saveStart = new Date(nowMs - 20_000).toISOString();
+  const saveEnd = new Date(nowMs - 10_000).toISOString();
+  const completedAt = new Date(nowMs - 5_000).toISOString();
+
+  const id = ++seq;
+  const queued = payload(id, "queued");
+  Object.assign(queued.workflow_job, { created_at: createdAt });
+  expect((await send(queued)).status).toBe(202);
+  await alarm();
+  expect(gcp.instances.size).toBe(1);
+
+  // renew lease to stamp first_renewed_at (VM cold start to heartbeat)
+  const vm = [...gcp.instances.values()][0];
+  const encoded = /cloudlease_write '\/etc\/cloudlease\/lease\.json' 0600 '([A-Za-z0-9+/=]+)'/.exec(vm?.startupScript ?? "")?.[1];
+  expect(encoded).toBeTruthy();
+  const lease = JSON.parse(atob(encoded!)) as { lease_id: string; token: string };
+  expect((await call("POST", `/v1/leases/${lease.lease_id}/renew`, lease.token, {})).status).toBe(200);
+
+  const running = payload(id, "in_progress", runnerName(id), 11);
+  Object.assign(running.workflow_job, { created_at: createdAt, started_at: startedAt });
+  expect((await send(running)).status).toBe(200);
+
+  const completed = payload(id, "completed", runnerName(id), 11);
+  Object.assign(completed.workflow_job, {
+    created_at: createdAt,
+    started_at: startedAt,
+    completed_at: completedAt,
+    conclusion: "success",
+    steps: [
+      { name: "Run Swatinem/rust-cache@d1527c8f", conclusion: "success", started_at: restoreStart, completed_at: restoreEnd },
+      { name: "Run cargo test", conclusion: "success", started_at: restoreEnd, completed_at: saveStart },
+      { name: "Post Run Swatinem/rust-cache@d1527c8f", conclusion: "success", started_at: saveStart, completed_at: saveEnd },
+    ],
+  });
+  expect((await send(completed)).status).toBe(200);
+  await alarm();
+  await vi.waitUntil(() => gcp.instances.size === 0);
+
+  const res = await call(
+    "GET",
+    `/v1/github/metrics?since=${encodeURIComponent(sinceIso)}&repo=${encodeURIComponent(REPO)}&provider=gcp`,
+    OPERATOR,
+  );
+  expect(res.status).toBe(200);
+  const report = await res.json() as {
+    complete: boolean;
+    timing: {
+      queue_to_job_start: { samples: number; p50_secs?: number };
+      job_total_duration: { samples: number; p50_secs?: number };
+      job_execution_duration: { samples: number; p50_secs?: number };
+      workflow_run_wall_clock: { samples: number; p50_secs?: number };
+      completed_workflow_runs: number;
+    };
+    cold_start: {
+      claim_to_provisioned: { samples: number };
+      vm_create_to_first_heartbeat: { samples: number };
+      vm_create_to_job_pickup: { samples: number };
+    };
+    cost: {
+      pricing_basis: string;
+      total_estimated_ceiling_usd: string;
+      total_actual_usd?: string;
+      cost_per_successful_job_estimated_usd?: string;
+      cost_per_successful_job_complete: boolean;
+    };
+    reliability: {
+      total_jobs: number;
+      successful_jobs: number;
+      spot_interruptions: number;
+      answered_runner_vms: number;
+    };
+    cache: {
+      jobs_with_step_data: number;
+      jobs_with_cache_steps: number;
+      restore_duration: { samples: number; p50_secs?: number };
+      save_duration: { samples: number; p50_secs?: number };
+      hit_rate_measurable: boolean;
+    };
+    missing_data: {
+      unanswered_runs: number;
+      runs_without_actual_billing: number;
+      runners_missing_first_heartbeat: number;
+    };
+    by_class: Array<{ provider: string; class: string; successful_jobs: number }>;
+  };
+
+  expect(report.complete).toBe(true);
+  expect(report.timing.queue_to_job_start).toMatchObject({ samples: 1, p50_secs: 60 });
+  expect(report.timing.job_total_duration).toMatchObject({ samples: 1, p50_secs: 175 });
+  expect(report.timing.job_execution_duration).toMatchObject({ samples: 1, p50_secs: 115 });
+  expect(report.timing.workflow_run_wall_clock).toMatchObject({ samples: 1, p50_secs: 175 });
+  expect(report.timing.completed_workflow_runs).toBe(1);
+  expect(report.cold_start.claim_to_provisioned.samples).toBe(1);
+  expect(report.cold_start.vm_create_to_first_heartbeat.samples).toBe(1);
+  expect(report.cost.pricing_basis).toBe("estimated_ceiling_only");
+  expect(report.cost.total_actual_usd).toBeUndefined();
+  expect(Number(report.cost.total_estimated_ceiling_usd)).toBeGreaterThan(0);
+  expect(report.cost.cost_per_successful_job_estimated_usd).toBe(report.cost.total_estimated_ceiling_usd);
+  expect(report.cost.cost_per_successful_job_complete).toBe(true);
+  expect(report.reliability).toMatchObject({
+    total_jobs: 1,
+    successful_jobs: 1,
+    spot_interruptions: 0,
+    answered_runner_vms: 1,
+  });
+  expect(report.cache).toMatchObject({
+    jobs_with_step_data: 1,
+    jobs_with_cache_steps: 1,
+    restore_duration: { samples: 1, p50_secs: 15 },
+    save_duration: { samples: 1, p50_secs: 10 },
+    hit_rate_measurable: false,
+  });
+  expect(report.missing_data).toMatchObject({
+    unanswered_runs: 0,
+    runs_without_actual_billing: 1,
+    runners_missing_first_heartbeat: 0,
+  });
+  expect(report.by_class).toEqual([
+    expect.objectContaining({ provider: "gcp", class: "gcp-spot", successful_jobs: 1 }),
+  ]);
+
+  // unconfigured GitHub Actions returns 404
+  delete env.GITHUB_ACTIONS_CONFIG;
+  delete env.GITHUB_WEBHOOK_SECRET;
+  delete env.GITHUB_ACTIONS_TOKEN;
+  delete env.GITHUB_API_BASE;
+  expect((await call("GET", "/v1/github/metrics", OPERATOR)).status).toBe(404);
+});
+
+it("tracks Spot interruption waste, retries and combined cost per successful job", async () => {
+  const OPERATOR = "operator-test";
+  await runInDurableObject(env.RUN_INDEX.get(env.RUN_INDEX.idFromName("global")), async (_, state) => {
+    await state.storage.deleteAll();
+  });
+  const sinceIso = new Date(Date.now() - 10 * MINUTE).toISOString();
+
+  const id = ++seq;
+  await expectJob(id, "provisioned");
+  expect((await send(payload(id, "in_progress", runnerName(id, 1), 11))).status).toBe(200);
+
+  // simulate GCP Spot preemption on the first runner VM
+  const firstVm = [...gcp.instances.values()][0];
+  if (!firstVm) throw new Error("missing first VM");
+  const encoded = /cloudlease_write '\/etc\/cloudlease\/lease\.json' 0600 '([A-Za-z0-9+/=]+)'/.exec(firstVm.startupScript ?? "")?.[1];
+  const firstLease = JSON.parse(atob(encoded!)) as { lease_id: string };
+  const firstRunId = firstLease.lease_id.slice(0, firstLease.lease_id.lastIndexOf("-"));
+  gcp.instances.delete(firstVm.id);
+  await backdateMachine({ lease_id: firstLease.lease_id, run_id: firstRunId } as never, 3 * MINUTE);
+  await runDurableObjectAlarm(runStub(firstRunId));
+
+  // coordinator reconciles the interrupted runner, re-queues the job and launches attempt 2
+  await alarm();
+  expect(gcp.instances.size).toBe(1);
+  expect(github.runners.get(12)).toBe(runnerName(id, 2));
+
+  // attempt 2 picks up and succeeds
+  expect((await send(payload(id, "in_progress", runnerName(id, 2), 12))).status).toBe(200);
+  const done = payload(id, "completed", runnerName(id, 2), 12);
+  Object.assign(done.workflow_job, { conclusion: "success" });
+  expect((await send(done)).status).toBe(200);
+  await alarm();
+  await vi.waitUntil(() => gcp.instances.size === 0);
+
+  const res = await call(
+    "GET",
+    `/v1/github/metrics?since=${encodeURIComponent(sinceIso)}&provider=gcp`,
+    OPERATOR,
+  );
+  expect(res.status).toBe(200);
+  const report = await res.json() as {
+    complete: boolean;
+    cost: {
+      total_estimated_ceiling_usd: string;
+      cost_per_successful_job_estimated_usd?: string;
+      spot_interrupted_runs_estimated_usd: string;
+      successful_job_runs_estimated_usd: string;
+    };
+    reliability: {
+      successful_jobs: number;
+      answered_runner_vms: number;
+      spot_interruptions: number;
+      spot_interruption_rate_bps?: number;
+      jobs_with_retries: number;
+      total_retry_attempts: number;
+      requeued_after_executor_loss: number;
+    };
+    compute_time: {
+      total_vm_secs: number;
+      spot_interrupted_secs: number;
+      wasted_infra_secs: number;
+      productive_success_secs: number;
+      failed_or_cancelled_job_secs: number;
+      in_progress_or_other_secs: number;
+    };
+  };
+
+  expect(report.complete).toBe(true);
+  expect(report.reliability).toMatchObject({
+    successful_jobs: 1,
+    answered_runner_vms: 2,
+    spot_interruptions: 1,
+    spot_interruption_rate_bps: 5000,
+    jobs_with_retries: 1,
+    total_retry_attempts: 1,
+    requeued_after_executor_loss: 1,
+  });
+  expect(Number(report.cost.spot_interrupted_runs_estimated_usd)).toBeGreaterThan(0);
+  expect(Number(report.cost.successful_job_runs_estimated_usd)).toBeGreaterThan(0);
+  // cost per successful job includes BOTH the interrupted attempt and the successful retry
+  expect(report.cost.cost_per_successful_job_estimated_usd).toBe(report.cost.total_estimated_ceiling_usd);
+  expect(Number(report.cost.total_estimated_ceiling_usd)).toBeGreaterThan(
+    Number(report.cost.successful_job_runs_estimated_usd),
+  );
+  expect(report.compute_time.spot_interrupted_secs).toBeGreaterThan(0);
+  expect(
+    report.compute_time.productive_success_secs +
+      report.compute_time.wasted_infra_secs +
+      report.compute_time.failed_or_cancelled_job_secs +
+      report.compute_time.in_progress_or_other_secs,
+  ).toBe(report.compute_time.total_vm_secs);
+});
+
+it("keeps active jobs across narrow since windows, avoids false boot failures, attributes stockouts to GCP, and closes expired lost-executor jobs", async () => {
+  const OPERATOR = "operator-test";
+  await runInDurableObject(env.RUN_INDEX.get(env.RUN_INDEX.idFromName("global")), async (_, state) => {
+    await state.storage.deleteAll();
+  });
+
+  // 1. Healthy starting VM whose last update is backdated before `since`
+  const activeId = ++seq;
+  await expectJob(activeId, "provisioned");
+  const narrowSince = new Date(Date.now() - 10_000).toISOString();
+  await runInDurableObject(jobs(), (_, state) => {
+    state.storage.sql.exec("UPDATE github_job_metrics SET updated_at = updated_at - 600000");
+    state.storage.sql.exec("UPDATE github_runner_metrics SET updated_at = updated_at - 600000");
+  });
+  const activeRes = await call(
+    "GET",
+    `/v1/github/metrics?since=${encodeURIComponent(narrowSince)}`,
+    OPERATOR,
+  );
+  expect(activeRes.status).toBe(200);
+  const activeReport = await activeRes.json() as {
+    reliability: { total_jobs: number; boot_or_provision_failures: number };
+    compute_time: { boot_or_provision_failed_secs: number; wasted_infra_secs: number };
+    missing_data: { legacy_untracked_runs: number };
+  };
+  expect(activeReport.reliability.total_jobs).toBe(1);
+  expect(activeReport.reliability.boot_or_provision_failures).toBe(0);
+  expect(activeReport.compute_time.boot_or_provision_failed_secs).toBe(0);
+  expect(activeReport.compute_time.wasted_infra_secs).toBe(0);
+  expect(activeReport.missing_data.legacy_untracked_runs).toBe(0);
+
+  // 2. Expire a LostExecutor job and confirm metrics close it cleanly
+  expect((await send(payload(activeId, "in_progress", runnerName(activeId, 1), 11))).status).toBe(200);
+  github.responses.set(jobPath(activeId), {
+    status: 200,
+    body: { id: activeId, status: "in_progress", runner_name: runnerName(activeId, 1) },
+  });
+  await releaseVm();
+  await alarm();
+  expect(await phase(activeId)).toBe("lost_executor");
+  await runInDurableObject(jobs(), (_, state) => {
+    state.storage.sql.exec("UPDATE github_jobs SET phase=json_set(phase,'$.pending.expires_at',0)");
+  });
+  await alarm();
+  const expiredRes = await call(
+    "GET",
+    `/v1/github/metrics?since=${encodeURIComponent(new Date(Date.now() - 10 * MINUTE).toISOString())}`,
+    OPERATOR,
+  );
+  const expiredReport = await expiredRes.json() as {
+    reliability: { in_progress_jobs: number; other_completed_jobs: number };
+    timing: { in_progress_workflow_runs: number; completed_workflow_runs: number };
+  };
+  expect(expiredReport.reliability.in_progress_jobs).toBe(0);
+  expect(expiredReport.reliability.other_completed_jobs).toBe(1);
+  expect(expiredReport.timing.in_progress_workflow_runs).toBe(0);
+  expect(expiredReport.timing.completed_workflow_runs).toBe(1);
+
+  // 3. GCP stockout falling back to AWS credits stockout to GCP (visible under provider=gcp)
+  github.responses.clear();
+  await runInDurableObject(jobs(), async (_, state) => {
+    await state.storage.deleteAll();
+  });
+  await runInDurableObject(env.RUN_INDEX.get(env.RUN_INDEX.idFromName("global")), async (_, state) => {
+    await state.storage.deleteAll();
+  });
+  exhaustGcp();
+  const stockoutId = ++seq;
+  expect((await send(payload(stockoutId, "queued"))).status).toBe(202);
+  await alarm();
+  expect(aws.instances.size).toBe(1);
+
+  const gcpStockoutRes = await call(
+    "GET",
+    `/v1/github/metrics?since=${encodeURIComponent(new Date(Date.now() - 10 * MINUTE).toISOString())}&provider=gcp`,
+    OPERATOR,
+  );
+  expect(gcpStockoutRes.status).toBe(200);
+  const gcpStockout = await gcpStockoutRes.json() as {
+    reliability: { stockout_fallbacks: number };
+    by_class: Array<{ provider: string; class: string; stockouts: number }>;
+  };
+  expect(gcpStockout.reliability.stockout_fallbacks).toBe(1);
+  expect(gcpStockout.by_class).toEqual([
+    expect.objectContaining({ provider: "gcp", class: "gcp-spot", stockouts: 1 }),
+  ]);
+
+  const awsFallbackRes = await call(
+    "GET",
+    `/v1/github/metrics?since=${encodeURIComponent(new Date(Date.now() - 10 * MINUTE).toISOString())}&provider=aws`,
+    OPERATOR,
+  );
+  const awsFallback = await awsFallbackRes.json() as {
+    reliability: { stockout_fallbacks: number };
+    by_class: Array<{ provider: string; class: string; stockouts: number }>;
+  };
+  expect(awsFallback.reliability.stockout_fallbacks).toBe(0);
+  expect(awsFallback.by_class).toEqual([
+    expect.objectContaining({ provider: "aws", class: "spot", stockouts: 0 }),
+  ]);
+
+  // 4. Expired unowned Running job with pending: null (missed queued webhook) closes in metrics and can be pruned
+  await runInDurableObject(jobs(), async (_, state) => {
+    await state.storage.deleteAll();
+  });
+  await runInDurableObject(env.RUN_INDEX.get(env.RUN_INDEX.idFromName("global")), async (_, state) => {
+    await state.storage.deleteAll();
+  });
+  const orphanId = ++seq;
+  expect((await send(payload(orphanId, "in_progress", runnerName(orphanId, 1), 99))).status).toBe(200);
+  await runInDurableObject(jobs(), (_, state) => {
+    state.storage.sql.exec("UPDATE github_jobs SET phase=json_set(phase,'$.expires_at',0)");
+  });
+  await alarm();
+  const orphanRes = await call(
+    "GET",
+    `/v1/github/metrics?since=${encodeURIComponent(new Date(Date.now() - 10 * MINUTE).toISOString())}`,
+    OPERATOR,
+  );
+  const orphanReport = await orphanRes.json() as {
+    reliability: { in_progress_jobs: number; other_completed_jobs: number };
+  };
+  expect(orphanReport.reliability.in_progress_jobs).toBe(0);
+  expect(orphanReport.reliability.other_completed_jobs).toBe(1);
 });

@@ -355,8 +355,14 @@ pub enum Admission {
 pub struct ExpiredJobs {
     /// Expired claims to check before release
     pub provisioning: Vec<(WorkflowJobId, RunId)>,
+    /// Runner keys whose provisioning claim expired
+    pub expired_claims: Vec<RunnerKey>,
     /// Jobs whose queue time ran out
     pub deferred: Vec<(WorkflowJobId, RepoSlug)>,
+    /// Jobs in `LostExecutor` whose queue deadline ran out
+    pub lost: Vec<(WorkflowJobId, RepoSlug)>,
+    /// Unowned `Running` jobs whose retention window elapsed without completion
+    pub stale_running: Vec<WorkflowJobId>,
     /// Tombstones to remove from storage
     pub pruned: Vec<WorkflowJobId>,
 }
@@ -991,18 +997,22 @@ impl<'a> GithubJobs<'a> {
     /// Recovers interrupted claims, expires demand and checks overdue idle machines
     pub fn expire_stale(&mut self, now: UnixMillis) -> ExpiredJobs {
         let mut expired = ExpiredJobs::default();
-        let mut lost = Vec::new();
         for (id, job) in self.iter() {
             match job {
                 JobRecord::Waiting { pending, .. } if pending.expires_at <= now => {
                     expired.deferred.push((id, pending.repo.clone()))
                 }
-                JobRecord::LostExecutor { pending } if pending.expires_at <= now => lost.push(id),
+                JobRecord::LostExecutor { pending } if pending.expires_at <= now => {
+                    expired.lost.push((id, pending.repo.clone()))
+                }
                 JobRecord::Running {
                     expires_at,
                     runner: None,
                     ..
-                } if *expires_at <= now => expired.pruned.push(id),
+                } if *expires_at <= now => {
+                    expired.stale_running.push(id);
+                    expired.pruned.push(id);
+                }
                 JobRecord::Completed { completed_at, .. }
                     if completed_at.saturating_add(TOMBSTONE_TTL) <= now =>
                 {
@@ -1020,7 +1030,7 @@ impl<'a> GithubJobs<'a> {
                 },
             );
         }
-        for id in lost {
+        for &(id, _) in &expired.lost {
             self.jobs.insert(
                 id,
                 JobRecord::Completed {
@@ -1048,6 +1058,7 @@ impl<'a> GithubJobs<'a> {
                         }
                     } else {
                         expired.provisioning.push((key.0, r.run_id.clone()));
+                        expired.expired_claims.push(key);
                         self.defer(key, Duration::from_secs(15), now)
                     }
                 }
