@@ -88,3 +88,14 @@ variable "enable_apis" {
   type        = bool
   default     = true
 }
+
+variable "nat_regions" {
+  description = "GCP regions where Cloud Router and Cloud NAT provide outbound internet for VMs launched with external_ip = false"
+  type        = set(string)
+  default     = ["us-central1", "us-east1", "us-west1"]
+
+  validation {
+    condition     = alltrue([for r in var.nat_regions : can(regex("^[a-z]+-[a-z]+[0-9]+$", r))])
+    error_message = "nat_regions entries must be valid GCP region names (e.g., us-central1, us-east1, us-west1)"
+  }
+}

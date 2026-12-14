@@ -4,9 +4,9 @@
 //! orphan, or a failure that keeps happening:
 //!
 //! - a run reaching its spend cap, once per run, when its machines are released
-//! - a create refused by the hourly spend cap, on each refusal (the client ends its pool on
-//!   the first one, so these do not repeat)
-//! - a provider create failure, once per run
+//! - a create refused by the hourly spend cap, cooled down per app and class for 30 minutes
+//! - a provider create failure, once per run and cooled down per app, class, and error code
+//!   for 30 minutes across runs
 //! - a sweep deleting resources that no owner was releasing, on each sweep that does
 //! - an owner object that fails to answer the sweep, or (while the gate holds at least one
 //!   permit) a provider the sweep cannot list or a sweep that fails outright, on the third
@@ -14,9 +14,15 @@
 //!   permits are held (nothing is running), provider list failures and sweep-level failures
 //!   only log
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
+
+/// Default cooldown window for bursty alert deduplication across runs
+pub const ALERT_COOLDOWN: Duration = Duration::from_secs(1800);
 
 /// Consecutive failures before the first alert
 pub const ALERT_AFTER: u32 = 3;
@@ -57,6 +63,15 @@ impl Priority {
     }
 }
 
+/// Cross-run cooldown window for deduplicating repeated burst alerts
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AlertCooldown {
+    /// Stable deduplication key
+    pub key: String,
+    /// Minimum interval between notifications for this key
+    pub duration: Duration,
+}
+
 /// One notification
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Alert {
@@ -66,6 +81,8 @@ pub struct Alert {
     pub message: String,
     /// The urgency
     pub priority: Priority,
+    /// Optional deduplication cooldown enforced across runs by the monitor object
+    pub cooldown: Option<AlertCooldown>,
 }
 
 /// Consecutive failure counts per key, such as an owner ID or [`SWEEP_KEY`]

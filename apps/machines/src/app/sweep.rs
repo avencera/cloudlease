@@ -152,6 +152,7 @@ async fn alert_orphans(env: &Env, deletes: &[SweepDelete<MachineKind>]) {
                 orphans.join("\n")
             ),
             priority: Priority::Default,
+            cooldown: None,
         },
     )
     .await;
@@ -183,6 +184,7 @@ fn failure_alert(key: &str, count: u32, report: Option<&SweepReport<MachineKind>
                  deleted by tag. Leases still end on their own alarms. See the Worker logs."
             ),
             priority: Priority::High,
+            cooldown: None,
         };
     }
     if let Some(provider) = key.strip_prefix(UNLISTED_KEY_PREFIX) {
@@ -202,6 +204,7 @@ fn failure_alert(key: &str, count: u32, report: Option<&SweepReport<MachineKind>
                  still swept, and leases still end on their own alarms."
             ),
             priority: Priority::High,
+            cooldown: None,
         };
     }
 
@@ -232,6 +235,7 @@ fn failure_alert(key: &str, count: u32, report: Option<&SweepReport<MachineKind>
                  Worker's credentials and permissions."
             ),
             priority: Priority::High,
+            cooldown: None,
         };
     }
 
@@ -250,6 +254,7 @@ fn failure_alert(key: &str, count: u32, report: Option<&SweepReport<MachineKind>
              its resources are kept until it answers."
         ),
         priority: Priority::Default,
+        cooldown: None,
     }
 }
 

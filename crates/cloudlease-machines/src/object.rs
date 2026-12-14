@@ -46,7 +46,7 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::{
-    alert::{Alert, Priority},
+    alert::{ALERT_COOLDOWN, Alert, AlertCooldown, Priority},
     boot::{LeaseFile, MachineReport, TrustedBoot, check_fits, render_user_data},
     config::{
         AwsClass, DigitalOceanClass, GcpClass, LatitudeClass, MAX_RUN_LIFETIME, MachineClass,
@@ -1338,15 +1338,25 @@ where
             );
             return Ok(());
         }
+        let kind = match &error {
+            ObjectError::Provider(provider) => format!("{:?}", provider.code),
+            ObjectError::Config(_) => "config".to_owned(),
+            ObjectError::Gate(_) => "gate".to_owned(),
+            _ => "other".to_owned(),
+        };
         self.host
             .notify(&Alert {
                 title: format!("cloudlease: machine create failed in run {}", run.name),
                 message: format!(
-                    "Run {} ({}, class {}): creating {} failed: {error}. Later failures in \
-                     this run are logged, not alerted.",
+                    "Run {} ({}, class {}): creating {} failed: {error}. Later failures for \
+                     this class and error are logged, not alerted for 30 minutes.",
                     run.run_id, run.name, run.class, record.hostname
                 ),
                 priority: Priority::Default,
+                cooldown: Some(AlertCooldown {
+                    key: format!("create-failed:{}:{}:{kind}", run.app, run.class),
+                    duration: ALERT_COOLDOWN,
+                }),
             })
             .await;
 
@@ -1629,6 +1639,7 @@ where
                     run.run_id, run.name, run.class, spend.accrued, run.spend_cap
                 ),
                 priority: Priority::High,
+                cooldown: None,
             })
             .await;
 
@@ -2208,6 +2219,10 @@ fn hourly_cap_alert(run: &RunRecord) -> Alert {
             run.run_id, run.name, run.class
         ),
         priority: Priority::High,
+        cooldown: Some(AlertCooldown {
+            key: format!("hourly-cap:{}:{}", run.app, run.class),
+            duration: ALERT_COOLDOWN,
+        }),
     }
 }
 

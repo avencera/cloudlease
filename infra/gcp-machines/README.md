@@ -26,6 +26,10 @@ upload them straight into the Worker's Cloudflare secrets.
     their coordinator outbound over iroh, so nothing connects in
   - optional Identity-Aware Proxy SSH rule (`priority = 1000`, `35.235.240.0/20`, TCP/22) created
     only when `allow_iap_ssh = true`
+- **Cloud Router and Cloud NAT per region** (`nat_regions`, defaulting to `us-central1`,
+  `us-east1`, and `us-west1`): provides outbound internet via auto-allocated NAT IPs with dynamic
+  port allocation so VMs can launch with `"external_ip": false` without consuming regional
+  `IN_USE_ADDRESSES` quota.
 - **Two distinct service accounts**:
   - `cloudlease-machines-worker`: the identity the Cloudflare Worker authenticates as
   - `cloudlease-machines-vm`: a zero-privilege runtime identity attached to launched VMs (no

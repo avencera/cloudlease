@@ -13,6 +13,7 @@ export interface Sent {
 
 export class FakeNtfy {
   readonly sent: Sent[] = [];
+  status = 200;
 
   titles(): string[] {
     return this.sent.map((alert) => alert.title);
@@ -34,7 +35,7 @@ export class FakeNtfy {
         authorization: request.headers.get("authorization"),
         body: await request.text(),
       });
-      return Response.json({ id: "fake" });
+      return Response.json({ id: "fake" }, { status: this.status });
     });
   }
 }
