@@ -1043,7 +1043,8 @@ it("tracks Spot interruption waste, retries and combined cost per successful job
 
   // simulate GCP Spot preemption on the first runner VM
   const firstVm = [...gcp.instances.values()][0];
-  const encoded = /cloudlease_write '\/etc\/cloudlease\/lease\.json' 0600 '([A-Za-z0-9+/=]+)'/.exec(firstVm?.startupScript ?? "")?.[1];
+  if (!firstVm) throw new Error("missing first VM");
+  const encoded = /cloudlease_write '\/etc\/cloudlease\/lease\.json' 0600 '([A-Za-z0-9+/=]+)'/.exec(firstVm.startupScript ?? "")?.[1];
   const firstLease = JSON.parse(atob(encoded!)) as { lease_id: string };
   const firstRunId = firstLease.lease_id.slice(0, firstLease.lease_id.lastIndexOf("-"));
   gcp.instances.delete(firstVm.id);
