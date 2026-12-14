@@ -2,8 +2,8 @@
 //!
 //! Each run is its own object, so nothing can list them; the run index records every run
 //! when it is created ([`IndexedRun`]) and when it was found released ([`IndexEntry`]). The
-//! report asks each indexed run that may have lived in its [`SpendWindow`] for its
-//! [`RunSpend`], and [`SpendReport::build`] adds the answers up per provider. A run that did
+//! report combines settled bills with live answers for its [`SpendWindow`], and
+//! [`SpendReport::build`] adds the answers up per provider. A run that did
 //! not answer is listed as such and leaves its provider's total incomplete; it never counts
 //! as nothing.
 
@@ -14,10 +14,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ids::{AppName, ClassName, RunId, RunName},
-    money::{Dollars, MicroUsd},
+    money::{BilledLife, Billing, Dollars, MicroUsd},
     provider::ProviderName,
     run::{MachineEntry, RunEnd, RunRecord, run_state},
-    spot::run_cost_within,
+    spot::{FinalSpotBill, run_cost_within},
     time::Timestamp,
     wire::RunState,
 };
@@ -171,6 +171,127 @@ pub struct RunSpend {
     /// window's end, Spot price and overhead; absent with `actual_accrued_usd`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actual_per_hour_usd: Option<Dollars>,
+}
+
+/// A run object's answer, including reusable billing data only after settlement
+#[derive(Serialize, Deserialize)]
+pub struct SpendAnswer {
+    /// The requested window, also available before settlement
+    #[serde(flatten)]
+    pub spend: RunSpend,
+    /// The complete billing history, independent of the requested window
+    pub history: Option<FinalSpend>,
+}
+
+impl SpendAnswer {
+    pub(crate) fn of(run: &RunRecord, machines: &[MachineEntry<'_>], window: SpendWindow) -> Self {
+        let spend = run_spend_within(run, machines, window);
+        let history = spend.ended_at.and_then(|_| FinalSpend::of(run, machines));
+        Self { spend, history }
+    }
+}
+
+/// Immutable billing inputs for all charged machines of a released run
+#[derive(Serialize, Deserialize)]
+pub struct FinalSpend {
+    billing: Billing,
+    price_per_hour: MicroUsd,
+    machines: ClosedMachines,
+}
+
+#[derive(Serialize, Deserialize)]
+enum ClosedMachines {
+    Standard(Vec<ClosedLife>),
+    Spot(Vec<FinalSpotBill>),
+}
+
+#[derive(Serialize, Deserialize)]
+struct ClosedLife {
+    from: UnixMillis,
+    gone_at: UnixMillis,
+}
+
+impl FinalSpend {
+    fn of(run: &RunRecord, machines: &[MachineEntry<'_>]) -> Option<Self> {
+        let charged = machines.iter().filter_map(|machine| {
+            let admitted = machine.record.admitted().filter(|a| !a.out_of_stock)?;
+            Some((admitted, machine.released_at()))
+        });
+        let machines = if run.provider == ProviderName::Aws {
+            ClosedMachines::Spot(
+                charged
+                    .map(|(admitted, gone)| FinalSpotBill::of(admitted, gone?))
+                    .collect::<Option<_>>()?,
+            )
+        } else {
+            ClosedMachines::Standard(
+                charged
+                    .map(|(admitted, gone)| {
+                        Some(ClosedLife {
+                            from: admitted.created_at,
+                            gone_at: gone?,
+                        })
+                    })
+                    .collect::<Option<_>>()?,
+            )
+        };
+        Some(Self {
+            billing: run.billing,
+            price_per_hour: run.price_per_hour,
+            machines,
+        })
+    }
+
+    /// Reprices the closed lives for a new window, or requests a live read if not applicable
+    #[must_use]
+    pub fn within(&self, entry: &IndexEntry, window: SpendWindow) -> Option<RunSpend> {
+        let ended = entry.ended_at.filter(|at| *at <= window.until)?;
+        let mut accrued = MicroUsd::ZERO;
+        let mut charge = |from, gone_at| {
+            let life = BilledLife {
+                from,
+                gone_at: Some(gone_at),
+            };
+            accrued = accrued.saturating_add(life.billed_within(
+                self.billing,
+                self.price_per_hour,
+                window.since,
+                window.until,
+            ));
+        };
+        let run = &entry.run;
+        let actual = match &self.machines {
+            ClosedMachines::Standard(lives) if run.provider != ProviderName::Aws => {
+                for life in lives {
+                    charge(life.from, life.gone_at);
+                }
+                None
+            }
+            ClosedMachines::Spot(bills) if run.provider == ProviderName::Aws => {
+                let mut total = MicroUsd::ZERO;
+                for bill in bills {
+                    charge(bill.from, bill.gone_at);
+                    total = total.saturating_add(bill.cost_within(window.since, window.until)?);
+                }
+                Some(Dollars(total))
+            }
+            _ => return None,
+        };
+        Some(RunSpend {
+            run_id: run.run_id.clone(),
+            app: run.app.clone(),
+            name: run.name.clone(),
+            class: run.class.clone(),
+            provider: run.provider,
+            state: RunState::Released,
+            created_at: Timestamp(run.created_at),
+            ended_at: Some(Timestamp(ended)),
+            accrued_usd: Dollars(accrued),
+            per_hour_usd: Dollars(MicroUsd::ZERO),
+            actual_accrued_usd: actual,
+            actual_per_hour_usd: actual.map(|_| Dollars(MicroUsd::ZERO)),
+        })
+    }
 }
 
 /// Reports a run's spend within `window`, as of the window's end

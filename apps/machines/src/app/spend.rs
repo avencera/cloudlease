@@ -1,11 +1,10 @@
 //! The operator's spend report: `GET /v1/spend?since=<RFC 3339>`
 //!
-//! It lists the indexed runs that may have had a machine since `since`, asks each run object
-//! for its spend within the window, and adds the answers up per provider. A run that gives no
-//! answer is listed in `unanswered` and marks its provider incomplete.
+//! It combines settled bills from the index with live answers from unresolved runs.
+//! A run that gives no answer is listed in `unanswered` and marks its provider incomplete.
 
 use cloudlease_machines::{
-    spend::{RunSpend, SpendReport, SpendWindow},
+    spend::{RunAnswer, SpendAnswer, SpendReport, SpendWindow, newly_released},
     time::Timestamp,
     wire::{ApiError, ErrorCode},
 };
@@ -13,8 +12,8 @@ use cloudlease_worker::runtime;
 use worker::{Env, Request, Response};
 
 use crate::app::{
-    fanout::{ask_runs, mark_released},
-    index::list_runs,
+    fanout::{ask_runs, persist},
+    index::{Ended, list_spend},
     settings::{answer, internal},
 };
 
@@ -24,9 +23,37 @@ pub const RUN_SPEND_PATH: &str = "/machines/spend";
 /// Serves the report for the window from the request's `since` to now
 pub async fn serve(request: &Request, env: &Env) -> Result<Response, ApiError> {
     let window = window(request)?;
-    let entries = list_runs(env, window).await.map_err(internal)?;
-    let answers = ask_runs::<_, RunSpend>(env, entries, RUN_SPEND_PATH, Some(&window)).await;
-    mark_released(env, "spend", &answers).await;
+    let listed = list_spend(env, window).await.map_err(internal)?;
+    let live = ask_runs::<_, SpendAnswer>(env, listed.runs, RUN_SPEND_PATH, Some(&window)).await;
+    let mut histories = Vec::new();
+    let mut answers = Vec::with_capacity(live.len() + listed.settled.len());
+    for (entry, answer) in live {
+        let answer = match answer {
+            RunAnswer::Answered(SpendAnswer { spend, history }) => {
+                if let Some(history) = history {
+                    histories.push((entry.run.run_id.clone(), history));
+                }
+                RunAnswer::Answered(spend)
+            }
+            RunAnswer::Unanswered(error) => RunAnswer::Unanswered(error),
+        };
+        answers.push((entry, answer));
+    }
+    persist(
+        env,
+        "spend",
+        Ended {
+            runs: newly_released(&answers),
+            histories,
+        },
+    )
+    .await;
+    answers.extend(
+        listed
+            .settled
+            .into_iter()
+            .map(|(entry, spend)| (entry, RunAnswer::Answered(spend))),
+    );
 
     answer(200, &SpendReport::build(window, answers))
 }

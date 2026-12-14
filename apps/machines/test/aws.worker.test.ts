@@ -16,7 +16,6 @@ import {
   dollars,
   expectError,
   gateStub,
-  generationOf,
   HOUR,
   type LeaseView,
   machineBody,
@@ -25,6 +24,7 @@ import {
   permits,
   readLease,
   readRun,
+  retryPricingNow,
   runStub,
   scheduled,
   settle,
@@ -59,17 +59,6 @@ const ALL_POOLS = ["c7g.4xlarge@us-east-1a", "c7g.4xlarge@us-east-1b", "c8a.4xla
 
 async function alarmAt(runId: string): Promise<number | null> {
   return runInDurableObject(runStub(runId), (_instance, state) => state.storage.getAlarm());
-}
-
-// moves a failed price history read's retry into the past, as if its 10 minutes had passed
-async function retryPricingNow(lease: LeaseView): Promise<void> {
-  await runInDurableObject(runStub(lease.run_id), (_instance, state) => {
-    const generation = generationOf(lease.lease_id);
-    const row = state.storage.sql.exec("SELECT record FROM machines_requests WHERE generation = ?", generation).one();
-    const record = JSON.parse(row.record as string);
-    record.admission.aws_spot.pricing.retry_at = Date.now() - 1_000;
-    state.storage.sql.exec("UPDATE machines_requests SET record = ? WHERE generation = ?", JSON.stringify(record), generation);
-  });
 }
 
 async function spotRun(overrides: Record<string, unknown> = {}) {

@@ -290,3 +290,14 @@ export function spotBill(
   const overhead = (BigInt(overheadPerHour) * BigInt(overheadMillis) + 3_599_999n) / 3_600_000n;
   return Number(compute + overhead);
 }
+
+// moves a failed price history read's retry into the past, as if its 10 minutes had passed
+export async function retryPricingNow(lease: LeaseView): Promise<void> {
+  await runInDurableObject(runStub(lease.run_id), (_instance, state) => {
+    const generation = generationOf(lease.lease_id);
+    const row = state.storage.sql.exec("SELECT record FROM machines_requests WHERE generation = ?", generation).one();
+    const record = JSON.parse(row.record as string);
+    record.admission.aws_spot.pricing.retry_at = Date.now() - 1_000;
+    state.storage.sql.exec("UPDATE machines_requests SET record = ? WHERE generation = ?", JSON.stringify(record), generation);
+  });
+}
