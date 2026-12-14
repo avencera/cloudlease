@@ -231,7 +231,12 @@ pub struct JitConfigResponse {
 pub struct WorkflowJobStatus {
     id: WorkflowJobId,
     status: JobStatus,
+    #[serde(default)]
     runner_name: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::types::deserialize_optional_nonzero_u64"
+    )]
     runner_id: Option<NonZeroU64>,
 }
 
@@ -298,4 +303,27 @@ pub fn retry_delay(
         })
         .unwrap_or(30);
     Some(Duration::from_secs(seconds.clamp(5, 3600)))
+}
+
+/// Detects GitHub 403 secondary rate-limit responses that omit retry headers
+pub fn body_retry_delay(status: u16, body: &[u8]) -> Option<Duration> {
+    #[derive(Deserialize)]
+    struct ErrorBody {
+        message: Option<String>,
+    }
+    if status != 403 {
+        return None;
+    }
+    let message = serde_json::from_slice::<ErrorBody>(body)
+        .ok()?
+        .message?
+        .to_ascii_lowercase();
+    if message.contains("secondary rate limit")
+        || message.contains("rate limit exceeded")
+        || message.contains("abuse detection")
+    {
+        Some(Duration::from_secs(60))
+    } else {
+        None
+    }
 }

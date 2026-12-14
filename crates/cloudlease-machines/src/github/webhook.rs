@@ -144,7 +144,10 @@ pub struct WorkflowJobPayload {
 #[derive(Clone, Debug, Deserialize)]
 pub struct WorkflowJobInfo {
     /// GitHub registration that accepted the job
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::types::deserialize_optional_nonzero_u64"
+    )]
     pub runner_id: Option<NonZeroU64>,
     /// Runner name from the assignment, if any
     #[serde(default)]

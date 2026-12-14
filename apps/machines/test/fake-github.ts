@@ -73,7 +73,12 @@ export class FakeGithub {
         if (pathname === RUN) return Response.json(this.run);
         if (pathname === PR) return Response.json(this.pr);
         if (pathname.startsWith(`${ROOT}/actions/jobs/`)) {
-          return Response.json({ id: Number(pathname.split("/").at(-1)), status: "queued" });
+          return Response.json({
+            id: Number(pathname.split("/").at(-1)),
+            status: "queued",
+            runner_id: 0,
+            runner_name: "",
+          });
         }
       }
       return Response.json({}, { status: 404 });

@@ -4,7 +4,7 @@ use cloudlease_core::time::UnixMillis;
 use cloudlease_machines::github::{
     auth::{
         GithubApiToken, GithubCredentials, JitConfigRequest, JitConfigResponse, WorkflowJobStatus,
-        installation_token_request, retry_delay, sign_app_jwt,
+        body_retry_delay, installation_token_request, retry_delay, sign_app_jwt,
     },
     jobs::Deletion,
     policy::{PullRequestDetails, WorkflowRunDetails},
@@ -31,15 +31,20 @@ impl<'a> GithubClient<'a> {
 #[derive(Debug)]
 pub(super) enum GithubClientError {
     Transient(Duration),
+    Auth(u16),
     Http(u16),
     InvalidResponse,
     Setup,
 }
 use GithubClientError::{Setup, Transient};
 impl GithubClientError {
+    pub fn is_auth(&self) -> bool {
+        matches!(self, Self::Auth(_) | Self::Setup)
+    }
+
     pub fn description(&self) -> String {
         match self {
-            Self::Http(status) => format!("HTTP {status}"),
+            Self::Auth(status) | Self::Http(status) => format!("HTTP {status}"),
             Self::InvalidResponse => "invalid response".into(),
             Self::Setup => "invalid request or credentials".into(),
             Self::Transient(delay) => format!("retry after {delay:?}"),
@@ -85,19 +90,27 @@ impl GithubClient<'_> {
             .with_redirect(RequestRedirect::Manual);
         let request =
             Request::new_with_init(&format!("{}{path}", self.base), &init).map_err(|_| Setup)?;
-        let response = Fetch::Request(request)
+        let mut response = Fetch::Request(request)
             .send()
             .await
             .map_err(|_| transient())?;
+        let status = response.status_code();
         let header = |name| response.headers().get(name).ok().flatten();
         if let Some(delay) = retry_delay(
-            response.status_code(),
+            status,
             header("retry-after").as_deref(),
             header("x-ratelimit-remaining").as_deref(),
             header("x-ratelimit-reset").as_deref(),
             now(),
         ) {
             return Err(Transient(delay));
+        }
+        if status == 403 {
+            let data = response.bytes().await.map_err(|_| transient())?;
+            if let Some(delay) = body_retry_delay(status, &data) {
+                return Err(Transient(delay));
+            }
+            return Err(GithubClientError::Auth(status));
         }
         Ok(response)
     }
@@ -114,8 +127,12 @@ impl GithubClient<'_> {
             Method::Get
         };
         let mut response = self.send(token, path, body, method).await?;
-        if !(200..300).contains(&response.status_code()) {
-            return Err(GithubClientError::Http(response.status_code()));
+        let status = response.status_code();
+        if !(200..300).contains(&status) {
+            return Err(match status {
+                401 | 403 | 404 => GithubClientError::Auth(status),
+                _ => GithubClientError::Http(status),
+            });
         }
         let data = response.bytes().await.map_err(|_| transient())?;
         serde_json::from_slice(&data).map_err(|_| GithubClientError::InvalidResponse)
@@ -165,7 +182,10 @@ impl GithubClient<'_> {
             )
             .await?
             .status_code();
-        Deletion::from_status(status).ok_or(GithubClientError::Http(status))
+        Deletion::from_status(status).ok_or(match status {
+            401 | 403 => GithubClientError::Auth(status),
+            _ => GithubClientError::Http(status),
+        })
     }
 
     pub async fn resolve_token(

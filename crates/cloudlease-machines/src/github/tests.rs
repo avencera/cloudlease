@@ -1177,3 +1177,64 @@ fn lost_executor_while_still_in_progress_accepts_later_queued_delivery_and_expir
     ));
     assert_eq!(jobs.enqueue(&j, at(1801)), Admission::AlreadyCompleted);
 }
+
+#[test]
+fn zero_runner_id_and_empty_name_parse_as_unassigned_and_secondary_rate_limits_backoff() {
+    use super::auth::{LiveJob, WorkflowJobStatus, body_retry_delay};
+
+    let queued: WorkflowJobStatus = from_value(json!({
+        "id": 151299263445_u64,
+        "status": "queued",
+        "runner_id": 0,
+        "runner_name": ""
+    }))
+    .unwrap();
+    assert!(matches!(
+        queued.current(from_value(json!(151299263445_u64)).unwrap()),
+        Some(LiveJob::Queued)
+    ));
+
+    let canceled: WorkflowJobStatus = from_value(json!({
+        "id": 151299263445_u64,
+        "status": "completed",
+        "runner_id": 0,
+        "runner_name": ""
+    }))
+    .unwrap();
+    assert!(matches!(
+        canceled.current(from_value(json!(151299263445_u64)).unwrap()),
+        Some(LiveJob::Completed(Assignment::Unassigned))
+    ));
+
+    let mut raw = delivery();
+    raw["workflow_job"]["runner_id"] = json!(0);
+    raw["workflow_job"]["runner_name"] = json!("");
+    let parsed: WorkflowJobPayload = from_value(raw).unwrap();
+    assert_eq!(parsed.workflow_job.runner_id, None);
+    assert!(matches!(
+        Assignment::parse(
+            parsed.workflow_job.runner_name.as_deref(),
+            parsed.workflow_job.runner_id,
+        ),
+        Assignment::Unassigned
+    ));
+
+    assert_eq!(
+        body_retry_delay(
+            403,
+            br#"{"message":"You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}"#,
+        ),
+        Some(Duration::from_secs(60))
+    );
+    assert_eq!(
+        body_retry_delay(
+            403,
+            br#"{"message":"Resource not accessible by integration"}"#,
+        ),
+        None
+    );
+    assert_eq!(
+        body_retry_delay(401, br#"{"message":"secondary rate limit"}"#),
+        None
+    );
+}
