@@ -426,6 +426,11 @@ impl Report for GithubMetricsOutput {
         );
         let _ = writeln!(
             out,
+            "  Jobs without runner metrics:     {} (excluded from cost/job)",
+            md.jobs_without_runner_metrics
+        );
+        let _ = writeln!(
+            out,
             "  Runs without actual billing:     {} (estimated class ceilings only)",
             md.runs_without_actual_billing
         );

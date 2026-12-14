@@ -1121,3 +1121,105 @@ it("tracks Spot interruption waste, retries and combined cost per successful job
       report.compute_time.in_progress_or_other_secs,
   ).toBe(report.compute_time.total_vm_secs);
 });
+
+it("keeps active jobs across narrow since windows, avoids false boot failures, attributes stockouts to GCP, and closes expired lost-executor jobs", async () => {
+  const OPERATOR = "operator-test";
+  await runInDurableObject(env.RUN_INDEX.get(env.RUN_INDEX.idFromName("global")), async (_, state) => {
+    await state.storage.deleteAll();
+  });
+
+  // 1. Healthy starting VM whose last update is backdated before `since`
+  const activeId = ++seq;
+  await expectJob(activeId, "provisioned");
+  const narrowSince = new Date(Date.now() - 10_000).toISOString();
+  await runInDurableObject(jobs(), (_, state) => {
+    state.storage.sql.exec("UPDATE github_job_metrics SET updated_at = updated_at - 600000");
+    state.storage.sql.exec("UPDATE github_runner_metrics SET updated_at = updated_at - 600000");
+  });
+  const activeRes = await call(
+    "GET",
+    `/v1/github/metrics?since=${encodeURIComponent(narrowSince)}`,
+    OPERATOR,
+  );
+  expect(activeRes.status).toBe(200);
+  const activeReport = await activeRes.json() as {
+    reliability: { total_jobs: number; boot_or_provision_failures: number };
+    compute_time: { boot_or_provision_failed_secs: number; wasted_infra_secs: number };
+    missing_data: { legacy_untracked_runs: number };
+  };
+  expect(activeReport.reliability.total_jobs).toBe(1);
+  expect(activeReport.reliability.boot_or_provision_failures).toBe(0);
+  expect(activeReport.compute_time.boot_or_provision_failed_secs).toBe(0);
+  expect(activeReport.compute_time.wasted_infra_secs).toBe(0);
+  expect(activeReport.missing_data.legacy_untracked_runs).toBe(0);
+
+  // 2. Expire a LostExecutor job and confirm metrics close it cleanly
+  expect((await send(payload(activeId, "in_progress", runnerName(activeId, 1), 11))).status).toBe(200);
+  github.responses.set(jobPath(activeId), {
+    status: 200,
+    body: { id: activeId, status: "in_progress", runner_name: runnerName(activeId, 1) },
+  });
+  await releaseVm();
+  await alarm();
+  expect(await phase(activeId)).toBe("lost_executor");
+  await runInDurableObject(jobs(), (_, state) => {
+    state.storage.sql.exec("UPDATE github_jobs SET phase=json_set(phase,'$.pending.expires_at',0)");
+  });
+  await alarm();
+  const expiredRes = await call(
+    "GET",
+    `/v1/github/metrics?since=${encodeURIComponent(new Date(Date.now() - 10 * MINUTE).toISOString())}`,
+    OPERATOR,
+  );
+  const expiredReport = await expiredRes.json() as {
+    reliability: { in_progress_jobs: number; other_completed_jobs: number };
+    timing: { in_progress_workflow_runs: number; completed_workflow_runs: number };
+  };
+  expect(expiredReport.reliability.in_progress_jobs).toBe(0);
+  expect(expiredReport.reliability.other_completed_jobs).toBe(1);
+  expect(expiredReport.timing.in_progress_workflow_runs).toBe(0);
+  expect(expiredReport.timing.completed_workflow_runs).toBe(1);
+
+  // 3. GCP stockout falling back to AWS credits stockout to GCP (visible under provider=gcp)
+  github.responses.clear();
+  await runInDurableObject(jobs(), async (_, state) => {
+    await state.storage.deleteAll();
+  });
+  await runInDurableObject(env.RUN_INDEX.get(env.RUN_INDEX.idFromName("global")), async (_, state) => {
+    await state.storage.deleteAll();
+  });
+  exhaustGcp();
+  const stockoutId = ++seq;
+  expect((await send(payload(stockoutId, "queued"))).status).toBe(202);
+  await alarm();
+  expect(aws.instances.size).toBe(1);
+
+  const gcpStockoutRes = await call(
+    "GET",
+    `/v1/github/metrics?since=${encodeURIComponent(new Date(Date.now() - 10 * MINUTE).toISOString())}&provider=gcp`,
+    OPERATOR,
+  );
+  expect(gcpStockoutRes.status).toBe(200);
+  const gcpStockout = await gcpStockoutRes.json() as {
+    reliability: { stockout_fallbacks: number };
+    by_class: Array<{ provider: string; class: string; stockouts: number }>;
+  };
+  expect(gcpStockout.reliability.stockout_fallbacks).toBe(1);
+  expect(gcpStockout.by_class).toEqual([
+    expect.objectContaining({ provider: "gcp", class: "gcp-spot", stockouts: 1 }),
+  ]);
+
+  const awsFallbackRes = await call(
+    "GET",
+    `/v1/github/metrics?since=${encodeURIComponent(new Date(Date.now() - 10 * MINUTE).toISOString())}&provider=aws`,
+    OPERATOR,
+  );
+  const awsFallback = await awsFallbackRes.json() as {
+    reliability: { stockout_fallbacks: number };
+    by_class: Array<{ provider: string; class: string; stockouts: number }>;
+  };
+  expect(awsFallback.reliability.stockout_fallbacks).toBe(0);
+  expect(awsFallback.by_class).toEqual([
+    expect.objectContaining({ provider: "aws", class: "spot", stockouts: 0 }),
+  ]);
+});

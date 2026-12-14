@@ -18,7 +18,7 @@ use cloudlease_machines::{
         },
         metrics::{
             CacheStepSummary, GithubMetricsReport, JobConclusion, MetricsQuery, MetricsSnapshot,
-            MetricsSnapshotRequest, RunnerMetric, RunnerOutcome,
+            MetricsSnapshotRequest, RunnerMetric, RunnerOutcome, StockoutAttempt,
         },
         policy::{
             CompletedWebhookDecision, MatchedJob, PolicyRejectReason, PrPolicyDecision,
@@ -202,12 +202,24 @@ pub(super) async fn metrics(request: &Request, env: &Env) -> Result<Response, Ap
     )
     .map_err(|message| ApiError::new(ErrorCode::InvalidRequest, message))?;
 
+    let indexed_github_runs: Vec<IndexEntry> = list_runs(env, query.window())
+        .await
+        .map_err(internal)?
+        .into_iter()
+        .filter(|entry| entry.run.app == github_config.app)
+        .collect();
+    let indexed_run_ids: Vec<RunId> = indexed_github_runs
+        .iter()
+        .map(|entry| entry.run.run_id.clone())
+        .collect();
+
     let snapshot: MetricsSnapshot = jobs::send(
         env,
         "metrics",
         &MetricsSnapshotRequest {
             since: query.window().since(),
             repo: query.repo().cloned(),
+            run_ids: indexed_run_ids,
         },
     )
     .await
@@ -228,18 +240,20 @@ pub(super) async fn metrics(request: &Request, env: &Env) -> Result<Response, Ap
         .runners
         .iter()
         .flat_map(|runner| {
-            std::iter::once(runner.run_id.clone()).chain(runner.prior_run_ids.iter().cloned())
+            std::iter::once(runner.run_id.clone()).chain(
+                runner
+                    .stockout_attempts
+                    .iter()
+                    .map(|attempt| attempt.run_id.clone()),
+            )
         })
         .collect();
-    let mut entries: Vec<IndexEntry> = list_runs(env, query.window())
-        .await
-        .map_err(internal)?
+    let mut entries: Vec<IndexEntry> = indexed_github_runs
         .into_iter()
         .filter(|entry| {
-            entry.run.app == github_config.app
-                && query
-                    .provider()
-                    .is_none_or(|provider| entry.run.provider == provider)
+            query
+                .provider()
+                .is_none_or(|provider| entry.run.provider == provider)
                 && (query.repo().is_none() || snapshot_run_ids.contains(&entry.run.run_id))
         })
         .collect();
@@ -592,21 +606,9 @@ impl Pipeline<'_> {
                 _ => {}
             }
         }
-        let (expired, expired_runners, expired_at) = self
+        let (expired, expired_at) = self
             .jobs
-            .apply(config, false, |jobs, at| {
-                let provisioning_before: Vec<RunnerKey> = jobs
-                    .runners()
-                    .filter(|(_, r)| matches!(r.state, RunnerState::Provisioning { .. }))
-                    .map(|(k, _)| k)
-                    .collect();
-                let expired = jobs.expire_stale(at);
-                let expired_runners: Vec<RunnerKey> = provisioning_before
-                    .into_iter()
-                    .filter(|k| !jobs.runners().any(|(rk, _)| rk == *k))
-                    .collect();
-                (expired, expired_runners, at)
-            })
+            .apply(config, false, |jobs, at| (jobs.expire_stale(at), at))
             .await?;
         for (id, repo) in &expired.deferred {
             self.jobs.update_job_metric(*id, repo, expired_at, |job| {
@@ -621,7 +623,14 @@ impl Pipeline<'_> {
             )
             .await;
         }
-        for key in expired_runners {
+        for (id, repo) in expired.lost.iter().chain(&expired.stale_running) {
+            self.jobs.update_job_metric(*id, repo, expired_at, |job| {
+                job.completed_at.get_or_insert(expired_at);
+                job.completion_reason
+                    .get_or_insert(JobCompletionReason::LeaseEnded);
+            })?;
+        }
+        for key in expired.expired_claims {
             self.jobs.update_runner_metric(key, expired_at, |runner| {
                 if runner.outcome == RunnerOutcome::Active {
                     runner.outcome = RunnerOutcome::Expired;
@@ -665,8 +674,7 @@ impl Pipeline<'_> {
                 label: pending.matched_label.clone(),
                 class: pending.class.clone(),
                 run_id: run_id.clone(),
-                prior_run_ids: Vec::new(),
-                stockout_classes: 0,
+                stockout_attempts: Vec::new(),
                 run_created: false,
                 claimed_at,
                 registered_at: None,
@@ -1049,15 +1057,22 @@ impl Pipeline<'_> {
                     })
                     .await?
             {
+                let old_class = candidate.class.clone();
                 let old_run = candidate.run.clone();
                 self.jobs.update_runner_metric(key, fallback_at, |runner| {
-                    if !runner.prior_run_ids.contains(&old_run) {
-                        runner.prior_run_ids.push(old_run);
+                    if !runner
+                        .stockout_attempts
+                        .iter()
+                        .any(|attempt| attempt.run_id == old_run)
+                    {
+                        runner.stockout_attempts.push(StockoutAttempt {
+                            class: old_class,
+                            run_id: old_run,
+                        });
                     }
                     runner.class = class.clone();
                     runner.run_id = next_run.clone();
                     runner.run_created = false;
-                    runner.stockout_classes = runner.stockout_classes.saturating_add(1);
                 })?;
                 self.jobs
                     .update_job_metric(job.job_id, &job.repo, fallback_at, |m| {

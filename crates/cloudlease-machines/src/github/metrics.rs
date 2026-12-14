@@ -265,7 +265,9 @@ impl JobMetric {
         self.github_completed_at.or(self.completed_at)
     }
 
-    fn is_terminal(&self) -> bool {
+    /// Reports whether the job has reached a terminal state
+    #[must_use]
+    pub fn is_terminal(&self) -> bool {
         self.completed_at.is_some()
             || self.github_completed_at.is_some()
             || self.completion_reason.is_some()
@@ -304,6 +306,15 @@ pub enum RunnerOutcome {
     Expired,
 }
 
+/// One candidate machine class attempt that reported out of stock before fallback
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StockoutAttempt {
+    /// Machine class that reported out of stock
+    pub class: ClassName,
+    /// Cloudlease run ID created for that stockout attempt
+    pub run_id: RunId,
+}
+
 /// Persisted lifecycle metrics for one ephemeral runner attempt
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RunnerMetric {
@@ -317,12 +328,9 @@ pub struct RunnerMetric {
     pub class: ClassName,
     /// Current or final cloudlease run ID
     pub run_id: RunId,
-    /// Earlier run IDs abandoned after stockout fallback on this attempt
+    /// Earlier candidate class attempts that ended in stockout before fallback
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub prior_run_ids: Vec<RunId>,
-    /// Number of class stockout fallbacks taken during this attempt
-    #[serde(default)]
-    pub stockout_classes: u16,
+    pub stockout_attempts: Vec<StockoutAttempt>,
     /// Whether `RunAction::Create` was reached for `run_id`
     #[serde(default)]
     pub run_created: bool,
@@ -357,6 +365,9 @@ pub struct MetricsSnapshotRequest {
     /// Optional repository filter
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<RepoSlug>,
+    /// Indexed `github-actions` run IDs that may have lived in the window (for teardown lookback)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_ids: Vec<RunId>,
 }
 
 /// Persisted job and runner records returned by `GithubJobs`
@@ -725,6 +736,9 @@ pub struct MissingDataSummary {
     pub legacy_untracked_runs: u64,
     /// Estimated ceiling spend of answered `legacy_untracked_runs`, kept separate from tracked `cost_per_successful_job`
     pub legacy_untracked_estimated_usd: Dollars,
+    /// Completed successful jobs whose runner has no metrics record (excluded from the cost/job denominator)
+    #[serde(default)]
+    pub jobs_without_runner_metrics: u64,
     /// Answered non-stockout runners with no `first_renewed_at` timestamp (booted before tracking or died before first heartbeat)
     pub runners_missing_first_heartbeat: u64,
     /// Tracked jobs missing one or more GitHub timestamps (`created_at`, `started_at`, `completed_at`)
@@ -822,26 +836,33 @@ impl GithubMetricsReport {
         let mut tracked_run_ids: BTreeSet<RunId> = BTreeSet::new();
         for runner in &snapshot.runners {
             tracked_run_ids.insert(runner.run_id.clone());
-            for prior in &runner.prior_run_ids {
-                tracked_run_ids.insert(prior.clone());
+            for attempt in &runner.stockout_attempts {
+                tracked_run_ids.insert(attempt.run_id.clone());
             }
         }
 
-        // filter runners to the requested window, repo and provider
+        // filter runners to the requested window and repo first so stockouts on earlier classes
+        // remain visible even when provider_filter selects the stocked-out provider
         let resolve_runner_provider = |runner: &RunnerMetric| -> Option<ProviderName> {
             answered_runs
                 .get(&runner.run_id)
                 .map(|summary| summary.spend.provider)
                 .or_else(|| class_providers.get(&runner.class).copied())
         };
-        let runners: Vec<&RunnerMetric> = snapshot
+        let repo_runners: Vec<&RunnerMetric> = snapshot
             .runners
             .iter()
             .filter(|runner| {
-                runner_in_window(runner, since, until)
+                runner_in_window(runner, answered_runs.get(&runner.run_id), since, until)
                     && repo_filter.is_none_or(|repo| &runner.repo == repo)
-                    && provider_filter
-                        .is_none_or(|provider| resolve_runner_provider(runner) == Some(provider))
+            })
+            .collect();
+        let runners: Vec<&RunnerMetric> = repo_runners
+            .iter()
+            .copied()
+            .filter(|runner| {
+                provider_filter
+                    .is_none_or(|provider| resolve_runner_provider(runner) == Some(provider))
             })
             .collect();
         let runner_by_key: BTreeMap<RunnerKey, &RunnerMetric> = runners
@@ -859,7 +880,7 @@ impl GithubMetricsReport {
             .jobs
             .iter()
             .filter(|job| {
-                if !job_in_window(job, since, until) {
+                if !job_in_window(job, &runner_by_key, since, until) {
                     return false;
                 }
                 if repo_filter.is_some_and(|repo| &job.repo != repo) {
@@ -947,6 +968,8 @@ impl GithubMetricsReport {
             ..ReliabilitySummary::default()
         };
         let mut jobs_missing_github_timestamps = 0u64;
+        let mut jobs_without_runner_metrics = 0u64;
+        let mut costed_successful_jobs = 0u64;
 
         // cache metrics
         let mut jobs_with_step_data = 0u64;
@@ -985,7 +1008,17 @@ impl GithubMetricsReport {
                 (Some(JobCompletionReason::QueueExpired), _) => {
                     reliability.queue_expired_jobs += 1;
                 }
-                (_, Some(JobConclusion::Success)) => reliability.successful_jobs += 1,
+                (_, Some(JobConclusion::Success)) => {
+                    reliability.successful_jobs += 1;
+                    if job
+                        .assigned_runner
+                        .is_some_and(|key| runner_by_key.contains_key(&key))
+                    {
+                        costed_successful_jobs += 1;
+                    } else {
+                        jobs_without_runner_metrics += 1;
+                    }
+                }
                 (_, Some(JobConclusion::Failure | JobConclusion::TimedOut)) => {
                     reliability.failed_jobs += 1;
                 }
@@ -1172,6 +1205,45 @@ impl GithubMetricsReport {
             pickup_missing: u64,
         }
         let mut classes: BTreeMap<(ProviderName, ClassName), ClassAccum> = BTreeMap::new();
+        let new_class_accum = || ClassAccum {
+            runner_attempts: 0,
+            successful_jobs: 0,
+            spot_interruptions: 0,
+            stockouts: 0,
+            boot_or_provision_failures: 0,
+            estimated_usd: MicroUsd::ZERO,
+            actual_usd: MicroUsd::ZERO,
+            all_have_actual: true,
+            any_answered: false,
+            total_vm_secs: 0,
+            wasted_infra_secs: 0,
+            hb_samples: Vec::new(),
+            hb_missing: 0,
+            pickup_samples: Vec::new(),
+            pickup_missing: 0,
+        };
+
+        // attribute prior stockout fallbacks to the stocked-out class before provider filtering
+        for runner in &repo_runners {
+            for attempt in &runner.stockout_attempts {
+                let attempt_provider = answered_runs
+                    .get(&attempt.run_id)
+                    .map(|summary| summary.spend.provider)
+                    .or_else(|| class_providers.get(&attempt.class).copied());
+                if provider_filter.is_some_and(|wanted| attempt_provider != Some(wanted)) {
+                    continue;
+                }
+                reliability.stockout_fallbacks += 1;
+                reliability.total_runner_attempts += 1;
+                if let Some(p) = attempt_provider {
+                    let acc = classes
+                        .entry((p, attempt.class.clone()))
+                        .or_insert_with(new_class_accum);
+                    acc.runner_attempts += 1;
+                    acc.stockouts += 1;
+                }
+            }
+        }
 
         for runner in &runners {
             let summary = answered_runs.get(&runner.run_id);
@@ -1182,27 +1254,9 @@ impl GithubMetricsReport {
             if let Some(p) = provider {
                 let acc = classes
                     .entry((p, runner.class.clone()))
-                    .or_insert_with(|| ClassAccum {
-                        runner_attempts: 0,
-                        successful_jobs: 0,
-                        spot_interruptions: 0,
-                        stockouts: 0,
-                        boot_or_provision_failures: 0,
-                        estimated_usd: MicroUsd::ZERO,
-                        actual_usd: MicroUsd::ZERO,
-                        all_have_actual: true,
-                        any_answered: false,
-                        total_vm_secs: 0,
-                        wasted_infra_secs: 0,
-                        hb_samples: Vec::new(),
-                        hb_missing: 0,
-                        pickup_samples: Vec::new(),
-                        pickup_missing: 0,
-                    });
+                    .or_insert_with(new_class_accum);
                 acc.runner_attempts += 1;
-                acc.stockouts += u64::from(runner.stockout_classes);
             }
-            reliability.stockout_fallbacks += u64::from(runner.stockout_classes);
 
             if let Some(prov_at) = runner.provisioned_at {
                 if let Some(secs) = elapsed_rounded_secs(runner.claimed_at, prov_at) {
@@ -1292,12 +1346,22 @@ impl GithubMetricsReport {
             let interrupted = non_stockout
                 .iter()
                 .any(|machine| machine.release_reason == Some(ReleaseReason::Interrupted));
+            let still_starting = runner.assigned_job_id.is_none()
+                && runner.outcome == RunnerOutcome::Active
+                && !non_stockout.is_empty()
+                && non_stockout
+                    .iter()
+                    .all(|machine| machine.release_reason.is_none() && machine.gone_at.is_none());
             let boot_lapsed_without_pickup = runner.assigned_job_id.is_none()
+                && !still_starting
                 && non_stockout.iter().any(|machine| {
                     matches!(
                         machine.release_reason,
                         Some(ReleaseReason::HeartbeatLapsed | ReleaseReason::CreateFailed)
-                    ) || machine.first_renewed_at.is_none()
+                    ) || (machine.release_reason.is_some()
+                        && machine.first_renewed_at.is_none()
+                        && machine.release_reason != Some(ReleaseReason::Interrupted)
+                        && runner.outcome != RunnerOutcome::CanceledIdle)
                 });
 
             if !non_stockout.is_empty() {
@@ -1319,6 +1383,10 @@ impl GithubMetricsReport {
                 let vm_secs = machine.elapsed_secs;
                 run_vm_secs = run_vm_secs.saturating_add(vm_secs);
                 compute.total_vm_secs = compute.total_vm_secs.saturating_add(vm_secs);
+                let machine_still_starting = runner.assigned_job_id.is_none()
+                    && runner.outcome == RunnerOutcome::Active
+                    && machine.release_reason.is_none()
+                    && machine.gone_at.is_none();
 
                 if let Some(hb) = machine.first_renewed_at {
                     if let Some(secs) = elapsed_rounded_secs(machine.created_at.0, hb.0) {
@@ -1339,7 +1407,7 @@ impl GithubMetricsReport {
                                 .hb_missing += 1;
                         }
                     }
-                } else {
+                } else if !machine_still_starting {
                     runners_missing_first_heartbeat += 1;
                     vm_to_hb_missing += 1;
                     if let Some(p) = provider {
@@ -1379,20 +1447,26 @@ impl GithubMetricsReport {
                         compute.spot_interrupted_secs.saturating_add(vm_secs);
                     run_wasted_infra_secs = run_wasted_infra_secs.saturating_add(vm_secs);
                 } else if runner.assigned_job_id.is_none() {
-                    if matches!(
+                    if machine_still_starting {
+                        compute.in_progress_or_other_secs =
+                            compute.in_progress_or_other_secs.saturating_add(vm_secs);
+                    } else if matches!(
                         machine.release_reason,
                         Some(ReleaseReason::HeartbeatLapsed | ReleaseReason::CreateFailed)
                     ) || runner.outcome == RunnerOutcome::FailedProvision
-                        || machine.first_renewed_at.is_none()
+                        || (machine.release_reason.is_some()
+                            && machine.first_renewed_at.is_none()
+                            && runner.outcome != RunnerOutcome::CanceledIdle)
                     {
                         compute.boot_or_provision_failed_secs = compute
                             .boot_or_provision_failed_secs
                             .saturating_add(vm_secs);
+                        run_wasted_infra_secs = run_wasted_infra_secs.saturating_add(vm_secs);
                     } else {
                         compute.idle_unassigned_secs =
                             compute.idle_unassigned_secs.saturating_add(vm_secs);
+                        run_wasted_infra_secs = run_wasted_infra_secs.saturating_add(vm_secs);
                     }
-                    run_wasted_infra_secs = run_wasted_infra_secs.saturating_add(vm_secs);
                 } else {
                     let vm_start = machine.created_at.0;
                     let vm_end = machine.gone_at.map_or(until, |t| t.0).min(until);
@@ -1460,6 +1534,8 @@ impl GithubMetricsReport {
 
             if interrupted {
                 spot_runs_cost = spot_runs_cost.saturating_add(run_cost_est);
+            } else if still_starting {
+                other_runs_cost = other_runs_cost.saturating_add(run_cost_est);
             } else if runner.assigned_job_id.is_none() {
                 boot_or_idle_runs_cost = boot_or_idle_runs_cost.saturating_add(run_cost_est);
             } else if job_succeeded {
@@ -1537,9 +1613,9 @@ impl GithubMetricsReport {
             None
         };
         let cost_per_successful_job_estimated_usd =
-            divide_usd(total_estimated, reliability.successful_jobs).map(Dollars);
+            divide_usd(total_estimated, costed_successful_jobs).map(Dollars);
         let cost_per_successful_job_actual_usd = total_actual_usd
-            .and_then(|actual| divide_usd(actual.0, reliability.successful_jobs))
+            .and_then(|actual| divide_usd(actual.0, costed_successful_jobs))
             .map(Dollars);
 
         let by_class = classes
@@ -1628,7 +1704,9 @@ impl GithubMetricsReport {
                 total_actual_usd,
                 cost_per_successful_job_estimated_usd,
                 cost_per_successful_job_actual_usd,
-                cost_per_successful_job_complete: complete && reliability.successful_jobs > 0,
+                cost_per_successful_job_complete: complete
+                    && jobs_without_runner_metrics == 0
+                    && costed_successful_jobs > 0,
                 successful_job_runs_estimated_usd: Dollars(successful_runs_cost),
                 failed_or_cancelled_job_runs_estimated_usd: Dollars(failed_runs_cost),
                 spot_interrupted_runs_estimated_usd: Dollars(spot_runs_cost),
@@ -1655,6 +1733,7 @@ impl GithubMetricsReport {
                 unanswered_runs: unanswered_count,
                 legacy_untracked_runs,
                 legacy_untracked_estimated_usd: Dollars(legacy_untracked_micros),
+                jobs_without_runner_metrics,
                 runners_missing_first_heartbeat,
                 jobs_missing_github_timestamps,
                 jobs_missing_step_data,
@@ -1666,16 +1745,48 @@ impl GithubMetricsReport {
     }
 }
 
-fn runner_in_window(runner: &RunnerMetric, since: UnixMillis, until: UnixMillis) -> bool {
-    let start = runner.claimed_at;
+fn runner_in_window(
+    runner: &RunnerMetric,
+    summary: Option<&RunSummary>,
+    since: UnixMillis,
+    until: UnixMillis,
+) -> bool {
+    if runner.claimed_at > until {
+        return false;
+    }
+    if runner.outcome == RunnerOutcome::Active {
+        return true;
+    }
+    if let Some(summary) = summary
+        && summary.spend.ended_at.is_none_or(|ended| ended.0 >= since)
+    {
+        return true;
+    }
     let end = runner.ended_at.unwrap_or(runner.updated_at);
-    start <= until && (end >= since || runner.updated_at >= since)
+    end >= since || runner.updated_at >= since
 }
 
-fn job_in_window(job: &JobMetric, since: UnixMillis, until: UnixMillis) -> bool {
+fn job_in_window(
+    job: &JobMetric,
+    runners: &BTreeMap<RunnerKey, &RunnerMetric>,
+    since: UnixMillis,
+    until: UnixMillis,
+) -> bool {
     let start = job.effective_queued_at().unwrap_or(job.updated_at);
+    if start > until {
+        return false;
+    }
+    if !job.is_terminal() {
+        return true;
+    }
+    if job
+        .assigned_runner
+        .is_some_and(|key| runners.contains_key(&key))
+    {
+        return true;
+    }
     let end = job.effective_completed_at().unwrap_or(job.updated_at);
-    start <= until && (end >= since || job.updated_at >= since)
+    end >= since || job.updated_at >= since
 }
 
 fn elapsed_rounded_secs(start: UnixMillis, end: UnixMillis) -> Option<u64> {
@@ -1714,7 +1825,7 @@ mod tests {
 
     use super::{
         CacheStepSummary, CostBasis, DurationStats, GithubMetricsReport, JobConclusion, JobMetric,
-        MetricsQuery, MetricsSnapshot, RunnerMetric, RunnerOutcome,
+        MetricsQuery, MetricsSnapshot, RunnerMetric, RunnerOutcome, StockoutAttempt,
     };
     use crate::{
         github::{
@@ -1908,8 +2019,10 @@ mod tests {
             label: label.clone(),
             class: class_8c.clone(),
             run_id: run_interrupted.clone(),
-            prior_run_ids: vec![],
-            stockout_classes: 1,
+            stockout_attempts: vec![StockoutAttempt {
+                class: class_16c.clone(),
+                run_id: run_id(99),
+            }],
             run_created: true,
             claimed_at: at(5),
             registered_at: Some(at(8)),
@@ -1927,8 +2040,7 @@ mod tests {
             label: label.clone(),
             class: class_8c.clone(),
             run_id: run_success.clone(),
-            prior_run_ids: vec![],
-            stockout_classes: 0,
+            stockout_attempts: vec![],
             run_created: true,
             claimed_at: at(170),
             registered_at: Some(at(173)),
@@ -2126,8 +2238,7 @@ mod tests {
             label,
             class: class_8c,
             run_id: id.clone(),
-            prior_run_ids: vec![],
-            stockout_classes: 0,
+            stockout_attempts: vec![],
             run_created: true,
             claimed_at: at(2),
             registered_at: Some(at(4)),
@@ -2159,5 +2270,190 @@ mod tests {
         assert_eq!(report.missing_data.jobs_missing_github_timestamps, 1);
         assert_eq!(report.missing_data.jobs_missing_step_data, 1);
         assert_eq!(report.unanswered.len(), 1);
+    }
+
+    #[test]
+    fn uncosted_pre_deploy_success_never_reports_zero_complete_cost() {
+        let repo = RepoSlug::parse("praveenperera/warpspec").unwrap();
+        let label = RunnerLabel::parse("cloudlease-8c").unwrap();
+        let class_8c = ClassName::parse("gcp-8c").unwrap();
+        let legacy_run = run_id(21);
+        let mut class_providers = BTreeMap::new();
+        class_providers.insert(class_8c.clone(), ProviderName::Gcp);
+
+        // Completed job whose runner started before metrics tracking was deployed
+        let job = JobMetric {
+            job_id: job_id(300),
+            repo,
+            workflow_run_id: Some(workflow_run_id(700)),
+            label: Some(label),
+            initial_class: Some(class_8c),
+            queued_at: None,
+            github_created_at: Some(at(0)),
+            first_claimed_at: None,
+            started_at: None,
+            github_started_at: Some(at(20)),
+            completed_at: Some(at(90)),
+            github_completed_at: Some(at(90)),
+            conclusion: Some(JobConclusion::Success),
+            completion_reason: Some(JobCompletionReason::WebhookCompleted),
+            assigned_runner: Some((job_id(300), 1)),
+            attempts: 0,
+            stockout_fallbacks: 0,
+            requeued_after_loss: 0,
+            cache: None,
+            updated_at: at(90),
+        };
+        let entry = make_entry(&legacy_run, "gcp-8c", ProviderName::Gcp, 1);
+        let summary = make_summary(
+            &entry,
+            25_000,
+            None,
+            MachineLifecycle {
+                created_at: Timestamp(at(1)),
+                first_renewed_at: None,
+                release_reason: Some(ReleaseReason::Done),
+                released_at: Some(Timestamp(at(90))),
+                gone_at: Some(Timestamp(at(95))),
+                out_of_stock: false,
+                elapsed_secs: 94,
+            },
+        );
+        let query =
+            MetricsQuery::parse(Some(&Timestamp(at(0)).to_rfc3339()), None, None, at(120)).unwrap();
+        let report = GithubMetricsReport::build(
+            "0.4.0+test".into(),
+            &query,
+            &MetricsSnapshot {
+                jobs: vec![job],
+                runners: vec![],
+            },
+            &class_providers,
+            &BTreeMap::new(),
+            vec![(entry, RunAnswer::Answered(summary))],
+        );
+
+        assert_eq!(report.reliability.successful_jobs, 1);
+        assert_eq!(report.missing_data.jobs_without_runner_metrics, 1);
+        assert_eq!(report.missing_data.legacy_untracked_runs, 1);
+        assert_eq!(report.cost.cost_per_successful_job_estimated_usd, None);
+        assert!(!report.cost.cost_per_successful_job_complete);
+    }
+
+    #[test]
+    fn healthy_starting_vm_and_cross_provider_stockout_are_attributed_accurately() {
+        let repo = RepoSlug::parse("praveenperera/warpspec").unwrap();
+        let label = RunnerLabel::parse("cloudlease-32c").unwrap();
+        let gcp_class = ClassName::parse("gcp-spot").unwrap();
+        let aws_class = ClassName::parse("spot").unwrap();
+        let gcp_stockout_run = run_id(31);
+        let aws_active_run = run_id(32);
+
+        let mut class_providers = BTreeMap::new();
+        class_providers.insert(gcp_class.clone(), ProviderName::Gcp);
+        class_providers.insert(aws_class.clone(), ProviderName::Aws);
+
+        let runner = RunnerMetric {
+            key: (job_id(400), 1),
+            repo: repo.clone(),
+            label,
+            class: aws_class.clone(),
+            run_id: aws_active_run.clone(),
+            stockout_attempts: vec![StockoutAttempt {
+                class: gcp_class.clone(),
+                run_id: gcp_stockout_run,
+            }],
+            run_created: true,
+            claimed_at: at(10),
+            registered_at: Some(at(12)),
+            provisioned_at: Some(at(20)),
+            assigned_job_id: None,
+            assigned_at: None,
+            ended_at: None,
+            outcome: RunnerOutcome::Active,
+            updated_at: at(20),
+        };
+        let aws_entry = make_entry(&aws_active_run, "spot", ProviderName::Aws, 15);
+        let aws_summary = make_summary(
+            &aws_entry,
+            10_000,
+            None,
+            MachineLifecycle {
+                created_at: Timestamp(at(15)),
+                first_renewed_at: None,
+                release_reason: None,
+                released_at: None,
+                gone_at: None,
+                out_of_stock: false,
+                elapsed_secs: 25,
+            },
+        );
+        // window starts AFTER runner.updated_at (t=30) while runner is still active!
+        let query_all =
+            MetricsQuery::parse(Some(&Timestamp(at(30)).to_rfc3339()), None, None, at(40)).unwrap();
+        let report_all = GithubMetricsReport::build(
+            "0.4.0+test".into(),
+            &query_all,
+            &MetricsSnapshot {
+                jobs: vec![],
+                runners: vec![runner.clone()],
+            },
+            &class_providers,
+            &BTreeMap::new(),
+            vec![(aws_entry.clone(), RunAnswer::Answered(aws_summary.clone()))],
+        );
+
+        // healthy starting VM is NOT a boot failure and NOT wasted infra
+        assert_eq!(report_all.reliability.boot_or_provision_failures, 0);
+        assert_eq!(report_all.compute_time.boot_or_provision_failed_secs, 0);
+        assert_eq!(report_all.compute_time.wasted_infra_secs, 0);
+        assert_eq!(report_all.compute_time.in_progress_or_other_secs, 25);
+        assert_eq!(
+            report_all.cost.boot_failed_or_idle_runs_estimated_usd.0,
+            MicroUsd::ZERO
+        );
+        assert_eq!(
+            report_all.cost.in_progress_or_other_runs_estimated_usd.0,
+            MicroUsd::new(10_000)
+        );
+        assert_eq!(report_all.missing_data.runners_missing_first_heartbeat, 0);
+
+        // stockout credited to gcp-spot, NOT aws spot
+        let gcp_row = report_all
+            .by_class
+            .iter()
+            .find(|c| c.class == gcp_class)
+            .unwrap();
+        let aws_row = report_all
+            .by_class
+            .iter()
+            .find(|c| c.class == aws_class)
+            .unwrap();
+        assert_eq!(gcp_row.stockouts, 1);
+        assert_eq!(aws_row.stockouts, 0);
+
+        // --provider gcp still shows the GCP stockout!
+        let query_gcp = MetricsQuery::parse(
+            Some(&Timestamp(at(30)).to_rfc3339()),
+            None,
+            Some("gcp"),
+            at(40),
+        )
+        .unwrap();
+        let report_gcp = GithubMetricsReport::build(
+            "0.4.0+test".into(),
+            &query_gcp,
+            &MetricsSnapshot {
+                jobs: vec![],
+                runners: vec![runner],
+            },
+            &class_providers,
+            &BTreeMap::new(),
+            vec![(aws_entry, RunAnswer::Answered(aws_summary))],
+        );
+        assert_eq!(report_gcp.reliability.stockout_fallbacks, 1);
+        assert_eq!(report_gcp.by_class.len(), 1);
+        assert_eq!(report_gcp.by_class[0].class, gcp_class);
+        assert_eq!(report_gcp.by_class[0].stockouts, 1);
     }
 }

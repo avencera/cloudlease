@@ -25,7 +25,10 @@ use cloudlease_worker::{
     runtime::now,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 use worker::{
     DurableObject, Env, Method, Request, Response, SqlStorageValue, State, durable_object,
 };
@@ -145,11 +148,11 @@ impl GithubJobs {
     fn ensure_metrics_tables(&self) -> worker::Result<()> {
         let sql = self.state.storage().sql();
         sql.exec(
-            "CREATE TABLE IF NOT EXISTS github_job_metrics (job_id TEXT PRIMARY KEY, updated_at INTEGER NOT NULL, record TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS github_job_metrics (job_id TEXT PRIMARY KEY, updated_at INTEGER NOT NULL, active INTEGER NOT NULL, record TEXT NOT NULL)",
             None,
         )?;
         sql.exec(
-            "CREATE TABLE IF NOT EXISTS github_runner_metrics (runner_key TEXT PRIMARY KEY, updated_at INTEGER NOT NULL, record TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS github_runner_metrics (runner_key TEXT PRIMARY KEY, updated_at INTEGER NOT NULL, active INTEGER NOT NULL, record TEXT NOT NULL)",
             None,
         )?;
         Ok(())
@@ -209,11 +212,13 @@ impl GithubJobs {
             });
         update(&mut metric);
         metric.updated_at = at;
+        let active = i64::from(!metric.is_terminal());
         sql.exec(
-            "INSERT OR REPLACE INTO github_job_metrics(job_id, updated_at, record) VALUES (?,?,?)",
+            "INSERT OR REPLACE INTO github_job_metrics(job_id, updated_at, active, record) VALUES (?,?,?,?)",
             vec![
                 SqlStorageValue::from(job_id.to_string()),
                 SqlStorageValue::from(i64::try_from(at.as_millis()).unwrap_or(i64::MAX)),
+                SqlStorageValue::from(active),
                 SqlStorageValue::from(serde_json::to_string(&metric)?),
             ],
         )?;
@@ -223,13 +228,15 @@ impl GithubJobs {
     pub(super) fn upsert_runner_metric(&self, metric: &RunnerMetric) -> worker::Result<()> {
         self.ensure_metrics_tables()?;
         let sql = self.state.storage().sql();
+        let active = i64::from(metric.outcome == RunnerOutcome::Active);
         sql.exec(
-            "INSERT OR REPLACE INTO github_runner_metrics(runner_key, updated_at, record) VALUES (?,?,?)",
+            "INSERT OR REPLACE INTO github_runner_metrics(runner_key, updated_at, active, record) VALUES (?,?,?,?)",
             vec![
                 SqlStorageValue::from(serde_json::to_string(&metric.key)?),
                 SqlStorageValue::from(
                     i64::try_from(metric.updated_at.as_millis()).unwrap_or(i64::MAX),
                 ),
+                SqlStorageValue::from(active),
                 SqlStorageValue::from(serde_json::to_string(metric)?),
             ],
         )?;
@@ -258,11 +265,13 @@ impl GithubJobs {
         let mut metric: RunnerMetric = serde_json::from_str(&row.record)?;
         update(&mut metric);
         metric.updated_at = at;
+        let active = i64::from(metric.outcome == RunnerOutcome::Active);
         sql.exec(
-            "INSERT OR REPLACE INTO github_runner_metrics(runner_key, updated_at, record) VALUES (?,?,?)",
+            "INSERT OR REPLACE INTO github_runner_metrics(runner_key, updated_at, active, record) VALUES (?,?,?,?)",
             vec![
                 SqlStorageValue::from(encoded_key),
                 SqlStorageValue::from(i64::try_from(at.as_millis()).unwrap_or(i64::MAX)),
+                SqlStorageValue::from(active),
                 SqlStorageValue::from(serde_json::to_string(&metric)?),
             ],
         )?;
@@ -276,11 +285,11 @@ impl GithubJobs {
         let cutoff_i64 = i64::try_from(cutoff).unwrap_or(i64::MAX);
         let sql = self.state.storage().sql();
         sql.exec(
-            "DELETE FROM github_job_metrics WHERE updated_at < ?",
+            "DELETE FROM github_job_metrics WHERE active = 0 AND updated_at < ?",
             vec![SqlStorageValue::from(cutoff_i64)],
         )?;
         sql.exec(
-            "DELETE FROM github_runner_metrics WHERE updated_at < ?",
+            "DELETE FROM github_runner_metrics WHERE active = 0 AND updated_at < ?",
             vec![SqlStorageValue::from(cutoff_i64)],
         )?;
         Ok(())
@@ -290,30 +299,91 @@ impl GithubJobs {
         self.ensure_metrics_tables()?;
         let sql = self.state.storage().sql();
         let since_i64 = i64::try_from(req.since.as_millis()).unwrap_or(i64::MAX);
-        let mut jobs = Vec::new();
-        for row in sql
-            .exec(
-                "SELECT record FROM github_job_metrics WHERE updated_at >= ?",
-                vec![SqlStorageValue::from(since_i64)],
-            )?
-            .to_array::<MetricRow>()?
-        {
-            let metric: JobMetric = serde_json::from_str(&row.record)?;
-            if req.repo.as_ref().is_none_or(|repo| &metric.repo == repo) {
-                jobs.push(metric);
-            }
-        }
+        let wanted_runs: BTreeSet<_> = req.run_ids.iter().collect();
+
         let mut runners = Vec::new();
+        let mut seen_runners = BTreeSet::new();
+        let mut linked_job_ids = BTreeSet::new();
         for row in sql
             .exec(
-                "SELECT record FROM github_runner_metrics WHERE updated_at >= ?",
+                "SELECT record FROM github_runner_metrics WHERE active = 1 OR updated_at >= ?",
                 vec![SqlStorageValue::from(since_i64)],
             )?
             .to_array::<MetricRow>()?
         {
             let metric: RunnerMetric = serde_json::from_str(&row.record)?;
-            if req.repo.as_ref().is_none_or(|repo| &metric.repo == repo) {
+            if req.repo.as_ref().is_none_or(|repo| &metric.repo == repo)
+                && seen_runners.insert(metric.key)
+            {
+                linked_job_ids.insert(metric.key.0);
+                if let Some(job_id) = metric.assigned_job_id {
+                    linked_job_ids.insert(job_id);
+                }
                 runners.push(metric);
+            }
+        }
+        // also include ended runners whose VM teardown overlapped the window
+        if !wanted_runs.is_empty() {
+            for row in sql
+                .exec(
+                    "SELECT record FROM github_runner_metrics WHERE active = 0 AND updated_at < ?",
+                    vec![SqlStorageValue::from(since_i64)],
+                )?
+                .to_array::<MetricRow>()?
+            {
+                let metric: RunnerMetric = serde_json::from_str(&row.record)?;
+                let matches_run = wanted_runs.contains(&metric.run_id)
+                    || metric
+                        .stockout_attempts
+                        .iter()
+                        .any(|attempt| wanted_runs.contains(&attempt.run_id));
+                if matches_run
+                    && req.repo.as_ref().is_none_or(|repo| &metric.repo == repo)
+                    && seen_runners.insert(metric.key)
+                {
+                    linked_job_ids.insert(metric.key.0);
+                    if let Some(job_id) = metric.assigned_job_id {
+                        linked_job_ids.insert(job_id);
+                    }
+                    runners.push(metric);
+                }
+            }
+        }
+
+        let mut jobs = Vec::new();
+        let mut seen_jobs = BTreeSet::new();
+        for row in sql
+            .exec(
+                "SELECT record FROM github_job_metrics WHERE active = 1 OR updated_at >= ?",
+                vec![SqlStorageValue::from(since_i64)],
+            )?
+            .to_array::<MetricRow>()?
+        {
+            let metric: JobMetric = serde_json::from_str(&row.record)?;
+            if req.repo.as_ref().is_none_or(|repo| &metric.repo == repo)
+                && seen_jobs.insert(metric.job_id)
+            {
+                jobs.push(metric);
+            }
+        }
+        for job_id in linked_job_ids {
+            if seen_jobs.contains(&job_id) {
+                continue;
+            }
+            if let Some(row) = sql
+                .exec(
+                    "SELECT record FROM github_job_metrics WHERE job_id=?",
+                    vec![SqlStorageValue::from(job_id.to_string())],
+                )?
+                .to_array::<MetricRow>()?
+                .pop()
+            {
+                let metric: JobMetric = serde_json::from_str(&row.record)?;
+                if req.repo.as_ref().is_none_or(|repo| &metric.repo == repo)
+                    && seen_jobs.insert(metric.job_id)
+                {
+                    jobs.push(metric);
+                }
             }
         }
         Ok(MetricsSnapshot { jobs, runners })
