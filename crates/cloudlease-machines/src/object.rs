@@ -65,7 +65,7 @@ use crate::{
         check_runtime, confirm, end_lease, lease_view, presence_target, presence_wake, run_spend,
         run_view,
     },
-    spend::{IndexedRun, RunSpend, SpendWindow, run_spend_within},
+    spend::{IndexedRun, SpendAnswer, SpendWindow},
     spot::{AwsSpot, SpotPlacement, SpotPrice, SpotPricing},
     time::Timestamp,
     token::LeaseToken,
@@ -826,10 +826,10 @@ where
     }
 
     /// Answers the run's spend within a window, or `None` before the run exists
-    pub fn spend(&self, window: SpendWindow) -> ObjectResult<Option<RunSpend>> {
+    pub fn spend(&self, window: SpendWindow) -> ObjectResult<Option<SpendAnswer>> {
         Ok(self
             .load()?
-            .map(|loaded| run_spend_within(&loaded.run, &loaded.entries(), window)))
+            .map(|loaded| SpendAnswer::of(&loaded.run, &loaded.entries(), window)))
     }
 
     /// Summarizes the run for the runs report, its spend counted from its creation to the

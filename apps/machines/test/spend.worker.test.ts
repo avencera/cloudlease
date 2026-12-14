@@ -22,6 +22,8 @@ import {
   micros,
   MINUTE,
   permits,
+  readLease,
+  retryPricingNow,
   runStub,
   settle,
 } from "./support";
@@ -78,13 +80,15 @@ function indexStub(): DurableObjectStub {
 }
 
 describe("the operator's spend report", () => {
+  let ec2: FakeEc2;
   beforeEach(async () => {
     const digitalocean = new FakeDigitalOcean();
     digitalocean.dropletReadsAfterDelete = 0;
     digitalocean.install();
     new FakePhoenixNap().install();
     new FakeLatitude().install();
-    new FakeEc2().install();
+    ec2 = new FakeEc2();
+    ec2.install();
     new FakeGcp().install();
     new FakeNtfy().install();
 
@@ -216,8 +220,72 @@ describe("the operator's spend report", () => {
       state.storage.sql.exec("SELECT ended_at FROM machines_index WHERE run_id = ?", run.run_id).one(),
     );
     expect(ended.ended_at).toBe(Date.parse(gone.gone_at ?? ""));
+    // simulate an older index that knows the release time but has no bill
+    await runInDurableObject(indexStub(), (_, state) => {
+      state.storage.sql.exec("DELETE FROM machines_spend WHERE run_id = ?", run.run_id);
+    });
+    const hour = new Date(Date.now() - HOUR);
+    const clipped = runIn(await report(hour), run.run_id);
+    expect(Math.abs(micros(clipped?.accrued_usd ?? "0") - 10_000)).toBeLessThan(100);
+    // the first narrow query must also supply a later, wider query without a live read
+    await runInDurableObject(runStub(run.run_id), (_, state) => {
+      state.storage.sql.exec("DELETE FROM machines_run");
+    });
+    expect(runIn(await report(before), run.run_id)).toEqual(spend);
+    expect(runIn(await report(hour), run.run_id)).toEqual(clipped);
+    // a missing live answer must not remove the settled charge from the same provider
+    const missing = await createRun({ name: "pool-spend-missing" });
+    await runInDurableObject(runStub(missing.run_id), (_, state) => {
+      state.storage.sql.exec("DELETE FROM machines_run");
+    });
+    const partial = await report(before);
+    expect(partial.complete).toBe(false);
+    expect(partial.unanswered.map((entry) => entry.run_id)).toEqual([missing.run_id]);
+    expect(runIn(partial, run.run_id)).toEqual(spend);
+    const total = partial.providers.find((provider) => provider.provider === "digitalocean");
+    expect(total).toMatchObject({ complete: false, unanswered: 1 });
+    expect(micros(total?.accrued_usd ?? "0")).toBe(
+      partial.runs.filter((entry) => entry.provider === "digitalocean").reduce((sum, entry) => sum + micros(entry.accrued_usd), 0),
+    );
+    await runInDurableObject(indexStub(), (_, state) => {
+      state.storage.sql.exec("DELETE FROM machines_index WHERE run_id = ?", missing.run_id);
+    });
     await new Promise((resolve) => setTimeout(resolve, 5));
     expect(runIn(await report(new Date()), run.run_id)).toBeUndefined();
+  });
+
+  it("reads released Spot runs until prices settle, then reuses the full price history", async () => {
+    const run = await createRun({ class: "spot", name: "pool-spend-settle" });
+    const lease = await createMachine(run, "hb-spend-settle");
+    await runDurableObjectAlarm(runStub(run.run_id));
+    await backdateMachine(lease, 90 * MINUTE);
+    const from = Date.parse((await readLease(lease.lease_id)).created_at);
+    ec2.failSpotPrices = true;
+    expect((await call("POST", `/v1/runs/${run.run_id}/release`, CLIENT, { reason: "requested" })).status).toBe(202);
+    expect((await settle(lease)).state).toBe("released");
+    const full = new Date(from - HOUR);
+    const estimate = runIn(await report(full), run.run_id);
+    expect(estimate?.state).toBe("released");
+    expect(estimate?.actual_accrued_usd).toBeDefined();
+    ec2.failSpotPrices = false;
+    ec2.spotPrices.push(
+      { instanceType: "c7g.4xlarge", zone: "us-east-1a", at: from - HOUR, price: "0.010000" },
+      { instanceType: "c7g.4xlarge", zone: "us-east-1a", at: from + 30 * MINUTE, price: "0.025000" },
+    );
+    await retryPricingNow(lease);
+    await runDurableObjectAlarm(runStub(run.run_id));
+    const final = await readLease(lease.lease_id);
+    expect(final.spot?.finalized).toBe(true);
+    const settled = runIn(await report(full), run.run_id);
+    expect(settled?.actual_accrued_usd).toBe(final.spot?.actual_cost_usd);
+    expect(settled?.actual_accrued_usd).not.toBe(estimate?.actual_accrued_usd);
+    await runInDurableObject(runStub(run.run_id), (_, state) => {
+      state.storage.sql.exec("DELETE FROM machines_run");
+    });
+    expect(runIn(await report(full), run.run_id)).toEqual(settled);
+    const clipped = runIn(await report(new Date(from + HOUR + 1)), run.run_id);
+    expect(clipped?.actual_per_hour_usd).toBe("0.000000");
+    expect(Math.abs(micros(clipped?.actual_accrued_usd ?? "0") - 16_191)).toBeLessThan(100);
   });
 
   it("lists a run that gives no answer and marks its provider incomplete", async () => {

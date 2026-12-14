@@ -106,9 +106,15 @@ pub async fn mark_released<T: AsRef<RunSpend>>(
 ) {
     let ended = Ended {
         runs: newly_released(answers),
+        histories: Vec::new(),
     };
-    if !ended.runs.is_empty() {
-        match within(RUN_ANSWER_TIMEOUT, end_runs(env, &ended)).await {
+    persist(env, report, ended).await;
+}
+
+/// Saves release times and settled histories within one best-effort deadline
+pub async fn persist(env: &Env, report: &str, ended: Ended) {
+    if !ended.runs.is_empty() || !ended.histories.is_empty() {
+        match within(RUN_ANSWER_TIMEOUT, end_runs(env, ended)).await {
             Some(Ok(())) => {}
             Some(Err(error)) => {
                 worker::console_warn!(

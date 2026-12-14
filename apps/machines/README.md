@@ -503,9 +503,15 @@ create failed to. A create the index does not take answers `500` and is retried 
 client. **Runs created before the index was deployed (2026-12-02) are not in it**; their
 spend is missing until they end, at most `max_run_hours` plus cleanup later.
 
-The route asks each indexed run that was not yet released at `since`, newest first, six at a
-time and each for at most 5 seconds, all within 20 seconds (plus at most 5 seconds to mark
-newly released runs in the index); a run not asked by then is listed as unanswered, so a
+The first report to include a released run with a final bill saves its billing periods
+and prices in the index. This includes older runs already marked released. Later reports
+use those records to calculate costs for any `since`, without contacting the run again.
+An AWS Spot estimate is not a final bill. If the index cannot save a bill, the report
+still includes the answer and the next report asks the run again.
+
+The route asks only active runs and runs without a saved final bill that overlap the window,
+newest first, six at a time and each for at most 5 seconds, all within 20 seconds (plus at
+most 5 seconds to save release times and bills). A run not asked by then is listed as unanswered, so a
 partial report still arrives before a 30 second client timeout. A run's spend within the
 window is the increments of each
 machine's billing that started in it: a phoenixNAP server's hour that started before `since`

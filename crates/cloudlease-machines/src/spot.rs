@@ -329,6 +329,44 @@ impl ActualCost {
     }
 }
 
+/// The inputs to an exact Spot bill after the provider supplies the full price history
+#[derive(Serialize, Deserialize)]
+pub(crate) struct FinalSpotBill {
+    pub(crate) from: UnixMillis,
+    pub(crate) gone_at: UnixMillis,
+    points: Vec<SpotPrice>,
+    overhead_per_hour: MicroUsd,
+    free_compute: bool,
+}
+
+impl FinalSpotBill {
+    pub(crate) fn of(admitted: &Admitted, gone_at: UnixMillis) -> Option<Self> {
+        let bill = SpotBill::of(admitted, Some(gone_at))?;
+        if !bill.exact || bill.points.is_empty() {
+            return None;
+        }
+        Some(Self {
+            from: bill.from,
+            gone_at,
+            points: bill.points.to_vec(),
+            overhead_per_hour: bill.overhead_per_hour,
+            free_compute: bill.free_compute,
+        })
+    }
+
+    pub(crate) fn cost_within(&self, since: UnixMillis, until: UnixMillis) -> Option<MicroUsd> {
+        SpotBill::new(
+            &self.points,
+            self.overhead_per_hour,
+            self.from,
+            Some(self.gone_at),
+            self.free_compute,
+        )
+        .cost_within(since, until)
+        .map(ActualCost::amount)
+    }
+}
+
 /// One Spot machine's bill: its prices, overhead and life
 #[derive(Clone, Copy, Debug)]
 pub struct SpotBill<'a> {
