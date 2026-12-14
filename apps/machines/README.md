@@ -304,8 +304,9 @@ The Worker allows up to eight machines per run for up to 12 hours. The shared
 the provider confirms deletion. Eight `gcp-90c` workers cost $13.60 per hour. Two
 `gcp-60c` runners in separate runs bring the total to $15.90 per hour. A create
 above $16 per hour fails with `spend_cap_reached`. GCP also limits vCPUs by project
-and by machine family in each region. A quota refusal stops the launch. Only a
-stock shortage triggers a retry in another zone.
+and by machine family in each region. A regional quota refusal skips the remaining
+zones in that region and tries the next region; a global quota refusal stops the
+launch. A stock shortage triggers a retry in the next zone.
 
 A class above either the hourly limit or the $120 run limit must set
 `needs_raised_cap`, and a run on one first commits higher caps, drops the mark from each class
@@ -683,8 +684,9 @@ Alerts go to the ntfy topic in `NTFY_URL`, with `NTFY_TOKEN` as a bearer when se
 the Worker log either way:
 
 - a run reaching its spend cap (priority 4)
-- a create refused by the hourly cap (priority 4)
-- a provider create failure, once per run (priority 3)
+- a create refused by the hourly cap, cooled down per app and class for 30 minutes across runs (priority 4)
+- a provider create failure, once per run and cooled down per app, class, and error code for 30 minutes across runs (priority 3)
+- GitHub Actions runner API/authorization errors, queue expiries, and cleanup failures, cooled down per repository or cleanup kind for 30 minutes across runs (priority 3)
 - a sweep deleting a resource whose lease no run had already ended, which means it leaked
   (priority 3)
 - a run object failing to answer the sweep (priority 3), a resource the sweep fails to

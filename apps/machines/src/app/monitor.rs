@@ -23,6 +23,9 @@ pub const RECORD_PATH: &str = "/machines/monitor/record";
 /// The path an alert posts its cooldown key to before notifying ntfy
 pub const COOLDOWN_PATH: &str = "/machines/monitor/cooldown";
 
+/// The path an alert posts to when ntfy delivery fails, releasing its reservation
+pub const COOLDOWN_CLEAR_PATH: &str = "/machines/monitor/cooldown/clear";
+
 const CREATE: &str = "
     CREATE TABLE IF NOT EXISTS monitor_streaks (
         key TEXT PRIMARY KEY,
@@ -51,6 +54,18 @@ pub struct CooldownRequest {
 pub struct CooldownReply {
     /// True when no active cooldown existed and the alert was recorded
     pub send: bool,
+    /// Reservation expiry stored when `send` is true, used to clear on delivery failure
+    #[serde(default)]
+    pub until_ms: Option<i64>,
+}
+
+/// Releases a cooldown reservation after a failed ntfy delivery
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CooldownClear {
+    /// Stable deduplication key
+    pub key: String,
+    /// Exact reservation timestamp returned by [`COOLDOWN_PATH`]
+    pub until_ms: i64,
 }
 
 #[derive(Deserialize)]
@@ -107,8 +122,16 @@ impl DurableObject for Monitor {
                     Ok(check) => check,
                     Err(error) => return error.into_response(),
                 };
-                let send = self.cooldown(&check)?;
-                json_response(200, &CooldownReply { send })
+                let reply = self.cooldown(&check)?;
+                json_response(200, &reply)
+            }
+            COOLDOWN_CLEAR_PATH => {
+                let clear: CooldownClear = match read_json(&mut request).await {
+                    Ok(clear) => clear,
+                    Err(error) => return error.into_response(),
+                };
+                self.clear_cooldown(&clear)?;
+                json_response(200, &serde_json::json!({ "cleared": true }))
             }
             _ => HttpError::not_found().into_response(),
         }
@@ -116,7 +139,7 @@ impl DurableObject for Monitor {
 }
 
 impl Monitor {
-    fn cooldown(&self, check: &CooldownRequest) -> CloudleaseResult<bool> {
+    fn cooldown(&self, check: &CooldownRequest) -> CloudleaseResult<CooldownReply> {
         let sql = self.state.storage().sql();
         sql.exec(CREATE_COOLDOWNS, None)?;
         let now_ms = i64::try_from(now().as_millis()).unwrap_or(i64::MAX);
@@ -133,7 +156,10 @@ impl Monitor {
             .into_iter()
             .any(|row| row.until_ms > now_ms);
         if active {
-            return Ok(false);
+            return Ok(CooldownReply {
+                send: false,
+                until_ms: None,
+            });
         }
         let until_ms = now_ms.saturating_add(i64::try_from(check.cooldown_ms).unwrap_or(i64::MAX));
         sql.exec(
@@ -143,7 +169,23 @@ impl Monitor {
                 SqlStorageValue::from(until_ms),
             ],
         )?;
-        Ok(true)
+        Ok(CooldownReply {
+            send: true,
+            until_ms: Some(until_ms),
+        })
+    }
+
+    fn clear_cooldown(&self, clear: &CooldownClear) -> CloudleaseResult<()> {
+        let sql = self.state.storage().sql();
+        sql.exec(CREATE_COOLDOWNS, None)?;
+        sql.exec(
+            "DELETE FROM monitor_cooldowns WHERE key = ? AND until_ms = ?",
+            vec![
+                SqlStorageValue::from(clear.key.clone()),
+                SqlStorageValue::from(clear.until_ms),
+            ],
+        )?;
+        Ok(())
     }
 
     fn record(&self, failing: &BTreeSet<String>) -> CloudleaseResult<Vec<(String, u32)>> {

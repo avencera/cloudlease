@@ -69,6 +69,11 @@ resource "terraform_data" "account_guard" {
       condition     = var.worker_service_account_id != var.vm_service_account_id
       error_message = "worker_service_account_id and vm_service_account_id must be distinct so VMs never inherit Worker permissions"
     }
+
+    precondition {
+      condition     = alltrue([for r in var.nat_regions : length("${var.network_name}-nat-${r}") <= 63])
+      error_message = "network_name plus '-nat-<region>' exceeds GCP's 63-character router/NAT name limit"
+    }
   }
 }
 

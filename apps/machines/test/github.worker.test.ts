@@ -866,3 +866,20 @@ it("deduplicates repeated burst create-failure and API alerts across runs", asyn
   expect(ntfy.sent.filter((m) => m.body.includes("class gcp-spot"))).toHaveLength(1);
   expect(ntfy.sent.filter((m) => m.body.includes("class spot"))).toHaveLength(1);
 });
+
+it("clears the alert cooldown when ntfy delivery fails so a later alert can deliver", async () => {
+  env.GITHUB_ACTIONS_CONFIG = { ...config, max_concurrent_jobs: 4, max_pending_jobs: 4 };
+  github.responses.set(PR, { status: 401, body: { message: "Bad credentials" } });
+  ntfy.status = 503;
+  const a = ++seq;
+  expect((await send(payload(a))).status).toBe(202);
+  await alarm();
+  expect(ntfy.sent).toHaveLength(1);
+
+  ntfy.status = 200;
+  ntfy.sent.length = 0;
+  const b = ++seq;
+  expect((await send(payload(b))).status).toBe(202);
+  await alarm();
+  expect(ntfy.sent.filter((m) => m.title === "GitHub runner authorization failed")).toHaveLength(1);
+});
