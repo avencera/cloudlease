@@ -170,6 +170,60 @@ preemption can fail a running job. In **Actions**, open the run and select
 **Re-run failed jobs**. A queued job cannot automatically move to a GitHub-hosted
 runner. To change the selection, cancel it and start a new run without the opt-in.
 
+## View runner metrics
+
+The `GithubJobs` Durable Object keeps per-job and per-runner lifecycle records for
+30 days and joins them with each runner's `Run` object on `GET /v1/github/metrics`.
+From an operator host configured with the machines operator token, run:
+
+```sh
+cloudlease report github --since 24h --provider gcp
+cloudlease report github --since 7d --repo praveenperera/warpspec --provider gcp
+cloudlease report github --since 7d --json
+```
+
+You can also query the endpoint directly with the operator bearer token:
+
+```sh
+curl -fsS -H "Authorization: Bearer $CLOUDLEASE_MACHINES_OPERATOR_TOKEN" \
+  "https://cloudlease-machines.avencera.workers.dev/v1/github/metrics?since=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)&provider=gcp" | jq
+```
+
+What the report measures:
+
+- **Queue-to-job-start & total CI duration:** end-to-end wait from GitHub job
+  `created_at` to `started_at` (plus coordinator queue wait and webhook ingest
+  delay), per-job total and execution durations, and completed workflow-run wall
+  clock (`max(completed_at) - min(queued_at)` across runs whose tracked jobs all
+  finished).
+- **Cost per successful job:** total spend across every tracked runner attempt in
+  the window (successful jobs, startup and teardown overhead, failed/cancelled
+  jobs, Spot interruptions, boot failures, idle cancellations, and retries)
+  divided by `successful_jobs`.
+- **Estimated ceilings vs actual billing:** GCP Spot classes are priced from
+  configured class hourly ceilings (~2x live Spot rates) because live GCP billing
+  is not queried. The report labels this `ESTIMATED CEILING ONLY` and leaves
+  `total_actual_usd` / `cost_per_successful_job_actual_usd` unset (`null`) unless
+  every answered run has actual provider pricing.
+- **VM cold start:** waterfall from coordinator claim → provisioned lease, VM
+  creation → first lease heartbeat (`first_renewed_at`), and VM creation → GitHub
+  job pickup.
+- **Spot interruptions, retries & wasted compute time:** counts `interrupted`
+  leases, retried jobs, stockout fallbacks, re-queued jobs after executor loss,
+  boot/provision failures, and breaks every VM second into disjoint productive,
+  startup/teardown overhead, Spot-interrupted, boot-failed, idle-unassigned, and
+  failed/cancelled execution buckets.
+- **Cache performance (where measurable):** parses cache restore and save (`Post ...`)
+  step durations and failures from completed `workflow_job` webhooks (such as
+  `Swatinem/rust-cache`, `actions/cache`, and `sccache`). GitHub webhooks do not
+  expose step logs or `cache-hit` outputs, so `hit_rate_measurable` is always
+  `false`.
+- **Missing & legacy data:** explicitly lists unanswered run objects (marking
+  `complete: false`), pre-metrics `github-actions` runs in `RUN_INDEX` (kept
+  separate so they never skew `cost_per_successful_job`), runners missing
+  `first_renewed_at`, jobs missing GitHub timestamps or webhook `steps`, and runs
+  without actual billing.
+
 ## Warpspec v0.5.0 workflow edits
 
 Apply these fragments in `.github/workflows`. Replace existing keys where shown.

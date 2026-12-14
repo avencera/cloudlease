@@ -269,6 +269,13 @@ describe("the inspection routes", () => {
       max_machines: 4,
       live_machines: 1,
       spend_cap_usd: "0.050000",
+      machines: [
+        {
+          created_at: lease.created_at,
+          out_of_stock: false,
+          elapsed_secs: expect.any(Number),
+        },
+      ],
     });
     expect(lease.run_id).toBe(run.run_id);
     // newest first

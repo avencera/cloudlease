@@ -28,6 +28,7 @@ pub mod types;
 mod build_info;
 mod config;
 mod cpu;
+mod github_metrics;
 mod http;
 mod provider_cleanup;
 mod report;
@@ -40,6 +41,7 @@ use config::{
     Absent, ConfigRequest, Endpoint, Platform, QueueAccess, Token, WorkerConfig,
     ensure_owner_only_file, token_shape_error,
 };
+pub use github_metrics::GithubReportArgs;
 use machines::{MachinesCommand, MachinesOutput};
 use report::write_report;
 
@@ -133,6 +135,7 @@ Start here:
   cloudlease report usage      sample CPU and RAM during a Linux job
   cloudlease report history    list saved checks from the last week
   cloudlease report sizing     review CPU and RAM trials by lease
+  cloudlease report github     GitHub Actions Spot runner latency, cost, reliability and cache metrics (operator token)
 
 Temporary cloud machines (the machines Worker, apps/machines):
   cloudlease machines classes  classes a token may rent, with prices, caps and specs
@@ -198,6 +201,8 @@ pub enum ReportCommand {
     History(ReportWindow),
     /// Suggest CPU and RAM trials for each lease
     Sizing(ReportWindow),
+    /// Show GitHub Actions ephemeral runner latency, cost, Spot interruption and cache metrics; needs the machines operator token
+    Github(github_metrics::GithubReportArgs),
 }
 
 /// Receipt time range for saved measurements
@@ -698,6 +703,11 @@ pub fn run(args: CliArgs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> Exi
                 usage::read(access, window.since.resolve(now), usage::View::Sizing)
             })
         }
+        Command::Report(ReportCommand::Github(args)) => {
+            run_machines(request, stdout, stderr, json_output, |access, now| {
+                github_metrics::read(&args, access, now)
+            })
+        }
         Command::Machines { command } => {
             run_machines(request, stdout, stderr, json_output, |access, now| {
                 machines::run(&command, access, now)
@@ -761,6 +771,9 @@ fn run_machines(
         Ok(MachinesOutput::Runs(output)) => write_report(stdout, json_output, &output, &secrets),
         Ok(MachinesOutput::Spend(output)) => write_report(stdout, json_output, &output, &secrets),
         Ok(MachinesOutput::Saved(output)) => write_report(stdout, json_output, &output, &secrets),
+        Ok(MachinesOutput::GithubMetrics(output)) => {
+            write_report(stdout, json_output, output.as_ref(), &secrets)
+        }
         Err(error) => {
             let error = error.map_message(|message| sanitize_all(message, &secrets));
             return fail(stderr, json_output, &error, None);

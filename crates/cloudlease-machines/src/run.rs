@@ -187,6 +187,10 @@ pub struct Admitted {
     /// for other providers and for machines launched before cloudlease tracked it
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aws_spot: Option<Box<AwsSpot>>,
+    /// When the machine first renewed its lease, measuring VM boot-to-heartbeat time;
+    /// absent before the first renew and for older stored records
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_renewed_at: Option<UnixMillis>,
 }
 
 impl Admitted {
@@ -955,6 +959,7 @@ mod tests {
             release: None,
             out_of_stock: false,
             aws_spot: None,
+            first_renewed_at: None,
         };
         let holding = Holding::leased(run.run_id.owner().unwrap(), record.generation, lease);
         let record = MachineRecord {

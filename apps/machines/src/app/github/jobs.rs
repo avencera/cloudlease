@@ -6,15 +6,19 @@ use cloudlease_core::{alarm::Alarm, time::UnixMillis};
 use cloudlease_machines::github::{
     config::GithubActionsConfig,
     jobs::{
-        Admission, Assignment, Cleanup, CleanupItem, GithubJobs as Coordinator, JobRecord,
-        RunnerKey, RunnerRecord,
+        Admission, Assignment, Cleanup, CleanupItem, GithubJobs as Coordinator,
+        JobCompletionReason, JobRecord, RunnerKey, RunnerRecord,
+    },
+    metrics::{
+        CacheStepSummary, JobConclusion, JobMetric, METRICS_RETENTION, MetricsSnapshot,
+        MetricsSnapshotRequest, RunnerMetric, RunnerOutcome,
     },
     policy::MatchedJob,
     types::{
         CommitSha, GithubLogin, InstallationId, RepoSlug, RunnerLabel, WorkflowJobId, WorkflowRunId,
     },
 };
-use cloudlease_machines::ids::AppName;
+use cloudlease_machines::{ids::AppName, time::Timestamp};
 use cloudlease_worker::{
     alarm::ObjectAlarm,
     http::{call_json, json_response},
@@ -62,6 +66,18 @@ pub(super) struct Delivery {
     pub id: WorkflowJobId,
     pub repo: RepoSlug,
     pub assignment: Assignment,
+    #[serde(default)]
+    pub workflow_run_id: Option<WorkflowRunId>,
+    #[serde(default)]
+    pub conclusion: Option<JobConclusion>,
+    #[serde(default)]
+    pub github_created_at: Option<Timestamp>,
+    #[serde(default)]
+    pub github_started_at: Option<Timestamp>,
+    #[serde(default)]
+    pub github_completed_at: Option<Timestamp>,
+    #[serde(default)]
+    pub cache: Option<CacheStepSummary>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -73,10 +89,12 @@ pub(super) struct Enqueue {
     matched_label: RunnerLabel,
     sender: GithubLogin,
     installation_id: Option<InstallationId>,
+    #[serde(default)]
+    github_created_at: Option<Timestamp>,
 }
 
-impl From<&MatchedJob> for Enqueue {
-    fn from(job: &MatchedJob) -> Self {
+impl Enqueue {
+    pub(super) fn from_matched(job: &MatchedJob, github_created_at: Option<Timestamp>) -> Self {
         Self {
             job_id: job.job_id,
             repo: job.repo.clone(),
@@ -85,27 +103,37 @@ impl From<&MatchedJob> for Enqueue {
             matched_label: job.matched_label.clone(),
             sender: job.sender.clone(),
             installation_id: job.installation_id,
+            github_created_at,
         }
     }
-}
 
-impl Enqueue {
-    fn matched(self, config: &GithubActionsConfig) -> worker::Result<MatchedJob> {
+    fn matched(
+        self,
+        config: &GithubActionsConfig,
+    ) -> worker::Result<(MatchedJob, Option<Timestamp>)> {
         let route = config
             .labels
             .get(&self.matched_label)
             .ok_or("missing GitHub route")?;
-        Ok(MatchedJob {
-            job_id: self.job_id,
-            repo: self.repo,
-            run_id: self.run_id,
-            head_sha: self.head_sha,
-            matched_label: self.matched_label,
-            sender: self.sender,
-            installation_id: self.installation_id,
-            route: Box::new(route.clone()),
-        })
+        Ok((
+            MatchedJob {
+                job_id: self.job_id,
+                repo: self.repo,
+                run_id: self.run_id,
+                head_sha: self.head_sha,
+                matched_label: self.matched_label,
+                sender: self.sender,
+                installation_id: self.installation_id,
+                route: Box::new(route.clone()),
+            },
+            self.github_created_at,
+        ))
     }
+}
+
+#[derive(Deserialize)]
+struct MetricRow {
+    record: String,
 }
 
 #[derive(Deserialize)]
@@ -114,6 +142,183 @@ struct Work {
 }
 
 impl GithubJobs {
+    fn ensure_metrics_tables(&self) -> worker::Result<()> {
+        let sql = self.state.storage().sql();
+        sql.exec(
+            "CREATE TABLE IF NOT EXISTS github_job_metrics (job_id TEXT PRIMARY KEY, updated_at INTEGER NOT NULL, record TEXT NOT NULL)",
+            None,
+        )?;
+        sql.exec(
+            "CREATE TABLE IF NOT EXISTS github_runner_metrics (runner_key TEXT PRIMARY KEY, updated_at INTEGER NOT NULL, record TEXT NOT NULL)",
+            None,
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn job_metric_exists(&self, job_id: WorkflowJobId) -> worker::Result<bool> {
+        self.ensure_metrics_tables()?;
+        let sql = self.state.storage().sql();
+        let rows = sql
+            .exec(
+                "SELECT record FROM github_job_metrics WHERE job_id=?",
+                vec![SqlStorageValue::from(job_id.to_string())],
+            )?
+            .to_array::<MetricRow>()?;
+        Ok(!rows.is_empty())
+    }
+
+    pub(super) fn update_job_metric(
+        &self,
+        job_id: WorkflowJobId,
+        repo: &RepoSlug,
+        at: UnixMillis,
+        update: impl FnOnce(&mut JobMetric),
+    ) -> worker::Result<()> {
+        self.ensure_metrics_tables()?;
+        let sql = self.state.storage().sql();
+        let mut metric = sql
+            .exec(
+                "SELECT record FROM github_job_metrics WHERE job_id=?",
+                vec![SqlStorageValue::from(job_id.to_string())],
+            )?
+            .to_array::<MetricRow>()?
+            .pop()
+            .map(|row| serde_json::from_str::<JobMetric>(&row.record))
+            .transpose()?
+            .unwrap_or_else(|| JobMetric {
+                job_id,
+                repo: repo.clone(),
+                workflow_run_id: None,
+                label: None,
+                initial_class: None,
+                queued_at: None,
+                github_created_at: None,
+                first_claimed_at: None,
+                started_at: None,
+                github_started_at: None,
+                completed_at: None,
+                github_completed_at: None,
+                conclusion: None,
+                completion_reason: None,
+                assigned_runner: None,
+                attempts: 0,
+                stockout_fallbacks: 0,
+                requeued_after_loss: 0,
+                cache: None,
+                updated_at: at,
+            });
+        update(&mut metric);
+        metric.updated_at = at;
+        sql.exec(
+            "INSERT OR REPLACE INTO github_job_metrics(job_id, updated_at, record) VALUES (?,?,?)",
+            vec![
+                SqlStorageValue::from(job_id.to_string()),
+                SqlStorageValue::from(i64::try_from(at.as_millis()).unwrap_or(i64::MAX)),
+                SqlStorageValue::from(serde_json::to_string(&metric)?),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn upsert_runner_metric(&self, metric: &RunnerMetric) -> worker::Result<()> {
+        self.ensure_metrics_tables()?;
+        let sql = self.state.storage().sql();
+        sql.exec(
+            "INSERT OR REPLACE INTO github_runner_metrics(runner_key, updated_at, record) VALUES (?,?,?)",
+            vec![
+                SqlStorageValue::from(serde_json::to_string(&metric.key)?),
+                SqlStorageValue::from(
+                    i64::try_from(metric.updated_at.as_millis()).unwrap_or(i64::MAX),
+                ),
+                SqlStorageValue::from(serde_json::to_string(metric)?),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn update_runner_metric(
+        &self,
+        key: RunnerKey,
+        at: UnixMillis,
+        update: impl FnOnce(&mut RunnerMetric),
+    ) -> worker::Result<()> {
+        self.ensure_metrics_tables()?;
+        let sql = self.state.storage().sql();
+        let encoded_key = serde_json::to_string(&key)?;
+        let Some(row) = sql
+            .exec(
+                "SELECT record FROM github_runner_metrics WHERE runner_key=?",
+                vec![SqlStorageValue::from(encoded_key.clone())],
+            )?
+            .to_array::<MetricRow>()?
+            .pop()
+        else {
+            return Ok(());
+        };
+        let mut metric: RunnerMetric = serde_json::from_str(&row.record)?;
+        update(&mut metric);
+        metric.updated_at = at;
+        sql.exec(
+            "INSERT OR REPLACE INTO github_runner_metrics(runner_key, updated_at, record) VALUES (?,?,?)",
+            vec![
+                SqlStorageValue::from(encoded_key),
+                SqlStorageValue::from(i64::try_from(at.as_millis()).unwrap_or(i64::MAX)),
+                SqlStorageValue::from(serde_json::to_string(&metric)?),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn prune_metrics(&self, at: UnixMillis) -> worker::Result<()> {
+        self.ensure_metrics_tables()?;
+        let retention_ms = u64::try_from(METRICS_RETENTION.as_millis()).unwrap_or(u64::MAX);
+        let cutoff = at.as_millis().saturating_sub(retention_ms);
+        let cutoff_i64 = i64::try_from(cutoff).unwrap_or(i64::MAX);
+        let sql = self.state.storage().sql();
+        sql.exec(
+            "DELETE FROM github_job_metrics WHERE updated_at < ?",
+            vec![SqlStorageValue::from(cutoff_i64)],
+        )?;
+        sql.exec(
+            "DELETE FROM github_runner_metrics WHERE updated_at < ?",
+            vec![SqlStorageValue::from(cutoff_i64)],
+        )?;
+        Ok(())
+    }
+
+    fn read_metrics(&self, req: &MetricsSnapshotRequest) -> worker::Result<MetricsSnapshot> {
+        self.ensure_metrics_tables()?;
+        let sql = self.state.storage().sql();
+        let since_i64 = i64::try_from(req.since.as_millis()).unwrap_or(i64::MAX);
+        let mut jobs = Vec::new();
+        for row in sql
+            .exec(
+                "SELECT record FROM github_job_metrics WHERE updated_at >= ?",
+                vec![SqlStorageValue::from(since_i64)],
+            )?
+            .to_array::<MetricRow>()?
+        {
+            let metric: JobMetric = serde_json::from_str(&row.record)?;
+            if req.repo.as_ref().is_none_or(|repo| &metric.repo == repo) {
+                jobs.push(metric);
+            }
+        }
+        let mut runners = Vec::new();
+        for row in sql
+            .exec(
+                "SELECT record FROM github_runner_metrics WHERE updated_at >= ?",
+                vec![SqlStorageValue::from(since_i64)],
+            )?
+            .to_array::<MetricRow>()?
+        {
+            let metric: RunnerMetric = serde_json::from_str(&row.record)?;
+            if req.repo.as_ref().is_none_or(|repo| &metric.repo == repo) {
+                runners.push(metric);
+            }
+        }
+        Ok(MetricsSnapshot { jobs, runners })
+    }
+
     fn cleanup_items(&self) -> worker::Result<Vec<CleanupItem>> {
         let sql = self.state.storage().sql();
         sql.exec("CREATE TABLE IF NOT EXISTS github_cleanup (singleton INTEGER PRIMARY KEY, items TEXT NOT NULL)",None)?;
@@ -278,11 +483,32 @@ impl DurableObject for GithubJobs {
         }
         let body = request.bytes().await?;
         match request.path().strip_prefix("/github/jobs/") {
+            Some("metrics") => {
+                let req: MetricsSnapshotRequest = serde_json::from_slice(&body)?;
+                let snapshot = self.read_metrics(&req)?;
+                json_response(200, &snapshot)
+            }
             Some("enqueue") => {
-                let job = serde_json::from_slice::<Enqueue>(&body)?.matched(&config)?;
-                let result: Admission = self
-                    .apply(&config, true, |jobs, now| jobs.enqueue(&job, now))
+                let (job, github_created_at) =
+                    serde_json::from_slice::<Enqueue>(&body)?.matched(&config)?;
+                let (result, at): (Admission, UnixMillis) = self
+                    .apply(&config, true, |jobs, now| (jobs.enqueue(&job, now), now))
                     .await?;
+                if matches!(result, Admission::Enqueued | Admission::Duplicate) {
+                    self.update_job_metric(job.job_id, &job.repo, at, |metric| {
+                        metric.workflow_run_id.get_or_insert(job.run_id);
+                        metric
+                            .label
+                            .get_or_insert_with(|| job.matched_label.clone());
+                        metric
+                            .initial_class
+                            .get_or_insert_with(|| job.route.class.clone());
+                        metric.queued_at.get_or_insert(at);
+                        if let Some(created) = github_created_at {
+                            metric.github_created_at.get_or_insert(created.0);
+                        }
+                    })?;
+                }
                 json_response(200, &result)
             }
             Some(path @ ("completed" | "in-progress")) => {
@@ -290,17 +516,107 @@ impl DurableObject for GithubJobs {
                     id,
                     repo,
                     assignment,
+                    workflow_run_id,
+                    conclusion,
+                    github_created_at,
+                    github_started_at,
+                    github_completed_at,
+                    cache,
                 } = serde_json::from_slice(&body)?;
-                let tracked = self
+                let had_metric = self.job_metric_exists(id)?;
+                let (tracked, was_active, completed_runner, at) = self
                     .apply(&config, true, |jobs, now| {
+                        let was_active = matches!(
+                            jobs.get(id),
+                            Some(
+                                JobRecord::Waiting { .. }
+                                    | JobRecord::Running { .. }
+                                    | JobRecord::LostExecutor { .. }
+                            )
+                        );
+                        let prior_runner = match jobs.get(id) {
+                            Some(JobRecord::Running { runner, .. }) => *runner,
+                            _ => None,
+                        };
                         if path == "completed" {
                             jobs.mark_completed(id, &repo, &assignment, now);
-                            true
+                            let key = match assignment {
+                                Assignment::Managed(seed, attempt, _) => Some((seed, attempt)),
+                                _ => prior_runner,
+                            };
+                            (true, was_active, key, now)
                         } else {
-                            jobs.in_progress(id, &repo, &assignment, now)
+                            let tracked = jobs.in_progress(id, &repo, &assignment, now);
+                            let key = match assignment {
+                                Assignment::Managed(seed, attempt, _) => Some((seed, attempt)),
+                                _ => prior_runner,
+                            };
+                            (tracked, was_active, key, now)
                         }
                     })
                     .await?;
+                let is_managed = matches!(assignment, Assignment::Managed(..));
+                if path == "in-progress" && tracked {
+                    self.update_job_metric(id, &repo, at, |metric| {
+                        if let Some(run_id) = workflow_run_id {
+                            metric.workflow_run_id.get_or_insert(run_id);
+                        }
+                        if let Some(created) = github_created_at {
+                            metric.github_created_at.get_or_insert(created.0);
+                        }
+                        metric.started_at = Some(at);
+                        if let Some(started) = github_started_at {
+                            metric.github_started_at = Some(started.0);
+                        }
+                        if let Some(key) = completed_runner {
+                            metric.assigned_runner = Some(key);
+                        }
+                    })?;
+                    if let Some(key) = completed_runner {
+                        self.update_runner_metric(key, at, |runner| {
+                            runner.assigned_job_id = Some(id);
+                            runner.assigned_at.get_or_insert(at);
+                        })?;
+                    }
+                } else if path == "completed" && (had_metric || was_active || is_managed) {
+                    self.update_job_metric(id, &repo, at, |metric| {
+                        if let Some(run_id) = workflow_run_id {
+                            metric.workflow_run_id.get_or_insert(run_id);
+                        }
+                        if let Some(created) = github_created_at {
+                            metric.github_created_at.get_or_insert(created.0);
+                        }
+                        if let Some(started) = github_started_at {
+                            metric.github_started_at = Some(started.0);
+                        }
+                        metric.completed_at.get_or_insert(at);
+                        if let Some(done) = github_completed_at {
+                            metric.github_completed_at = Some(done.0);
+                        }
+                        if let Some(conclusion) = conclusion {
+                            metric.conclusion = Some(conclusion);
+                        }
+                        metric
+                            .completion_reason
+                            .get_or_insert(JobCompletionReason::WebhookCompleted);
+                        if let Some(key) = completed_runner {
+                            metric.assigned_runner = Some(key);
+                        }
+                        if let Some(cache) = cache {
+                            metric.cache = Some(cache);
+                        }
+                    })?;
+                    if let Some(key) = completed_runner {
+                        self.update_runner_metric(key, at, |runner| {
+                            runner.assigned_job_id.get_or_insert(id);
+                            runner.assigned_at.get_or_insert(at);
+                            if runner.outcome == RunnerOutcome::Active {
+                                runner.outcome = RunnerOutcome::ServedJob;
+                            }
+                            runner.ended_at.get_or_insert(at);
+                        })?;
+                    }
+                }
                 if path == "completed" {
                     json_response(200, &())
                 } else {

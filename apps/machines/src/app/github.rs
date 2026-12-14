@@ -4,7 +4,7 @@ mod client;
 #[expect(missing_docs, reason = "worker-rs generates undocumented Wasm exports")]
 mod jobs;
 
-use crate::{GATE, GATE_OBJECT};
+use crate::{BUILD_VERSION, GATE, GATE_OBJECT};
 use cloudlease_core::capacity::{AcquireDecision, CapacityLimit, decide_acquire};
 use cloudlease_machines::{
     alert::{ALERT_COOLDOWN, Alert, AlertCooldown, Priority},
@@ -16,6 +16,10 @@ use cloudlease_machines::{
             Admission, Assignment, Claim, Cleanup, CleanupFailure, Deletion, JobCompletionReason,
             LeaseOutcome, Registration, RunnerKey, RunnerState, retry_backoff,
         },
+        metrics::{
+            CacheStepSummary, GithubMetricsReport, JobConclusion, MetricsQuery, MetricsSnapshot,
+            MetricsSnapshotRequest, RunnerMetric, RunnerOutcome,
+        },
         policy::{
             CompletedWebhookDecision, MatchedJob, PolicyRejectReason, PrPolicyDecision,
             QueuedWebhookDecision, RunPolicyDecision, evaluate_completed_webhook,
@@ -24,8 +28,11 @@ use cloudlease_machines::{
         types::runner_name,
         webhook::{GithubWebhookEvent, WorkflowJobAction, authenticated_settings, parse_webhook},
     },
-    ids::{AppName, ClassName, MachineId, RunId},
+    ids::{AppName, ClassName, MachineId, RunId, RunName},
+    inspect::{RunSummary, SummaryRequest},
     money::MicroUsd,
+    provider::ProviderName,
+    spend::{IndexEntry, IndexedRun},
     wire::{
         ApiError, Caller, ErrorCode, LeaseState, ReleaseRunRequest, RunAction, RunCall,
         RunReleaseReason, RunState,
@@ -36,12 +43,18 @@ use cloudlease_worker::{http::json_response, runtime::now};
 use futures_util::StreamExt;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
-use std::time::Duration;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 use worker::{Env, Request, Response};
 
 use super::{
     api::forward,
-    settings::{self, GithubActionsSettings, internal},
+    fanout::{ask_runs, mark_released},
+    index::list_runs,
+    inspect::RUN_SUMMARY_PATH,
+    settings::{self, GithubActionsSettings, answer, internal},
 };
 use client::{GithubClient, GithubClientError};
 pub use jobs::GithubJobs;
@@ -107,6 +120,17 @@ pub(super) async fn webhook(request: &mut Request, env: &Env) -> Result<Response
             payload.workflow_job.runner_name.as_deref(),
             payload.workflow_job.runner_id,
         ),
+        workflow_run_id: Some(payload.workflow_job.run_id),
+        conclusion: payload
+            .workflow_job
+            .conclusion
+            .as_deref()
+            .and_then(JobConclusion::parse),
+        github_created_at: payload.workflow_job.created_at,
+        github_started_at: payload.workflow_job.started_at,
+        github_completed_at: payload.workflow_job.completed_at,
+        cache: matches!(payload.action, WorkflowJobAction::Completed)
+            .then(|| CacheStepSummary::from_steps(&payload.workflow_job.steps)),
     };
     match payload.action {
         WorkflowJobAction::InProgress if settings.config.allowed_repos.contains(&delivery.repo) => {
@@ -135,9 +159,13 @@ pub(super) async fn webhook(request: &mut Request, env: &Env) -> Result<Response
             if let QueuedWebhookDecision::VerifyRun(job) =
                 evaluate_queued_webhook(&settings.config, &payload, requires_installation)
             {
-                return match jobs::send(env, "enqueue", &Enqueue::from(&job))
-                    .await
-                    .map_err(internal)?
+                return match jobs::send(
+                    env,
+                    "enqueue",
+                    &Enqueue::from_matched(&job, payload.workflow_job.created_at),
+                )
+                .await
+                .map_err(internal)?
                 {
                     Admission::Duplicate | Admission::AlreadyCompleted => status(200, "duplicate"),
                     Admission::Enqueued => status(202, "enqueued"),
@@ -149,6 +177,115 @@ pub(super) async fn webhook(request: &mut Request, env: &Env) -> Result<Response
         _ => {}
     }
     status(202, "ignored").map_err(internal)
+}
+
+pub(super) async fn metrics(request: &Request, env: &Env) -> Result<Response, ApiError> {
+    if !settings::github_configured(env) {
+        return Err(ApiError::new(ErrorCode::NotFound, "no such route"));
+    }
+    let machines = settings::config(env)?;
+    let github_config = settings::github_policy(env, &machines).map_err(internal)?;
+    let url = request.url().map_err(internal)?;
+    let param = |name: &str| {
+        url.query_pairs()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.into_owned())
+    };
+    let since = param("since");
+    let repo = param("repo");
+    let provider = param("provider");
+    let query = MetricsQuery::parse(
+        since.as_deref(),
+        repo.as_deref(),
+        provider.as_deref(),
+        now(),
+    )
+    .map_err(|message| ApiError::new(ErrorCode::InvalidRequest, message))?;
+
+    let snapshot: MetricsSnapshot = jobs::send(
+        env,
+        "metrics",
+        &MetricsSnapshotRequest {
+            since: query.window().since(),
+            repo: query.repo().cloned(),
+        },
+    )
+    .await
+    .map_err(internal)?;
+
+    let class_providers: BTreeMap<ClassName, ProviderName> = machines
+        .classes()
+        .iter()
+        .map(|(name, class)| (name.clone(), class.provider.name()))
+        .collect();
+    let label_primary_classes: BTreeMap<_, ClassName> = github_config
+        .labels
+        .iter()
+        .map(|(label, route)| (label.clone(), route.class.clone()))
+        .collect();
+
+    let snapshot_run_ids: BTreeSet<RunId> = snapshot
+        .runners
+        .iter()
+        .flat_map(|runner| {
+            std::iter::once(runner.run_id.clone()).chain(runner.prior_run_ids.iter().cloned())
+        })
+        .collect();
+    let mut entries: Vec<IndexEntry> = list_runs(env, query.window())
+        .await
+        .map_err(internal)?
+        .into_iter()
+        .filter(|entry| {
+            entry.run.app == github_config.app
+                && query
+                    .provider()
+                    .is_none_or(|provider| entry.run.provider == provider)
+                && (query.repo().is_none() || snapshot_run_ids.contains(&entry.run.run_id))
+        })
+        .collect();
+    let mut indexed_ids: BTreeSet<RunId> = entries
+        .iter()
+        .map(|entry| entry.run.run_id.clone())
+        .collect();
+    // ensure every created tracked runner run is asked even if its index entry fell outside list_runs
+    for runner in &snapshot.runners {
+        if (runner.run_created || runner.provisioned_at.is_some())
+            && indexed_ids.insert(runner.run_id.clone())
+            && let Some(&provider) = class_providers.get(&runner.class)
+            && query.provider().is_none_or(|wanted| provider == wanted)
+            && let Ok(name) = RunName::parse(format!("gh-{}", runner.key.0))
+        {
+            entries.push(IndexEntry {
+                run: IndexedRun {
+                    run_id: runner.run_id.clone(),
+                    app: github_config.app.clone(),
+                    name,
+                    class: runner.class.clone(),
+                    provider,
+                    created_at: runner.claimed_at,
+                    deadline_at: query.window().until(),
+                },
+                ended_at: runner.ended_at,
+            });
+        }
+    }
+
+    let summary_request = SummaryRequest {
+        as_of: query.window().until(),
+    };
+    let answers =
+        ask_runs::<_, RunSummary>(env, entries, RUN_SUMMARY_PATH, Some(&summary_request)).await;
+    mark_released(env, "github-metrics", &answers).await;
+
+    let report = GithubMetricsReport::build(
+        BUILD_VERSION.to_owned(),
+        &query,
+        &snapshot,
+        &class_providers,
+        &label_primary_classes,
+        answers,
+    );
+    answer(200, &report)
 }
 
 const MAX_PROVISIONS_PER_ALARM: usize = 4;
@@ -310,9 +447,21 @@ impl Pipeline<'_> {
                 Cleanup::Unregister(reg) | Cleanup::CheckIdle(reg) => {
                     match self.delete(reg).await {
                         Ok(result) => {
-                            self.jobs
-                                .apply(config, false, |jobs, _| jobs.confirm_delete(reg, result))
+                            let at = self
+                                .jobs
+                                .apply(config, false, |jobs, at| {
+                                    jobs.confirm_delete(reg, result);
+                                    at
+                                })
                                 .await?;
+                            if matches!(result, Deletion::Deleted | Deletion::NotFound) {
+                                self.jobs.update_runner_metric(reg.key, at, |runner| {
+                                    if runner.outcome == RunnerOutcome::Active {
+                                        runner.outcome = RunnerOutcome::CanceledIdle;
+                                    }
+                                    runner.ended_at.get_or_insert(at);
+                                })?;
+                            }
                             continue;
                         }
                         Err(GithubClientError::Transient(delay)) => CleanupFailure::Retry(delay),
@@ -408,17 +557,63 @@ impl Pipeline<'_> {
                     Ok(LiveJob::Completed(_)) => {}
                 }
             }
-            self.jobs
+            let at = self
+                .jobs
                 .apply(config, false, |jobs, at| {
-                    jobs.reconcile_ended(key, outcome, at)
+                    jobs.reconcile_ended(key, outcome, at);
+                    at
                 })
                 .await?;
+            match runner.state {
+                RunnerState::Idle { .. } => {
+                    self.jobs.update_runner_metric(key, at, |m| {
+                        m.outcome = RunnerOutcome::ReconciledIdle;
+                        m.ended_at.get_or_insert(at);
+                    })?;
+                }
+                RunnerState::Busy { job_id, .. } if outcome != LeaseOutcome::Unverified => {
+                    self.jobs.update_runner_metric(key, at, |m| {
+                        m.outcome = RunnerOutcome::ReconciledBusy;
+                        m.ended_at.get_or_insert(at);
+                    })?;
+                    self.jobs
+                        .update_job_metric(job_id, &runner.repo, at, |job| match outcome {
+                            LeaseOutcome::Queued(_) | LeaseOutcome::StillRunning => {
+                                job.requeued_after_loss = job.requeued_after_loss.saturating_add(1);
+                            }
+                            LeaseOutcome::Ended => {
+                                job.completed_at.get_or_insert(at);
+                                job.completion_reason
+                                    .get_or_insert(JobCompletionReason::LeaseEnded);
+                            }
+                            LeaseOutcome::Unverified => {}
+                        })?;
+                }
+                _ => {}
+            }
         }
-        let expired = self
+        let (expired, expired_runners, expired_at) = self
             .jobs
-            .apply(config, false, |jobs, at| jobs.expire_stale(at))
+            .apply(config, false, |jobs, at| {
+                let provisioning_before: Vec<RunnerKey> = jobs
+                    .runners()
+                    .filter(|(_, r)| matches!(r.state, RunnerState::Provisioning { .. }))
+                    .map(|(k, _)| k)
+                    .collect();
+                let expired = jobs.expire_stale(at);
+                let expired_runners: Vec<RunnerKey> = provisioning_before
+                    .into_iter()
+                    .filter(|k| !jobs.runners().any(|(rk, _)| rk == *k))
+                    .collect();
+                (expired, expired_runners, at)
+            })
             .await?;
-        for (id, repo) in expired.deferred {
+        for (id, repo) in &expired.deferred {
+            self.jobs.update_job_metric(*id, repo, expired_at, |job| {
+                job.completed_at.get_or_insert(expired_at);
+                job.completion_reason
+                    .get_or_insert(JobCompletionReason::QueueExpired);
+            })?;
             self.notify(
                 "GitHub queue expired",
                 format!("{repo} job {id} expired before pickup"),
@@ -426,19 +621,62 @@ impl Pipeline<'_> {
             )
             .await;
         }
+        for key in expired_runners {
+            self.jobs.update_runner_metric(key, expired_at, |runner| {
+                if runner.outcome == RunnerOutcome::Active {
+                    runner.outcome = RunnerOutcome::Expired;
+                }
+                runner.ended_at.get_or_insert(expired_at);
+            })?;
+        }
+        self.jobs.prune_metrics(expired_at)?;
         self.cleanup().await?;
         for _ in 0..MAX_PROVISIONS_PER_ALARM {
-            let Some(Claim {
-                job_id,
-                pending,
-                run_id,
-            }) = self
+            let Some((
+                Claim {
+                    job_id,
+                    pending,
+                    run_id,
+                },
+                claimed_at,
+            )) = self
                 .jobs
-                .apply(config, false, |jobs, at| jobs.claim(at))
+                .apply(config, false, |jobs, at| {
+                    jobs.claim(at).map(|claim| (claim, at))
+                })
                 .await?
             else {
                 break;
             };
+            self.jobs
+                .update_job_metric(job_id, &pending.repo, claimed_at, |job| {
+                    job.workflow_run_id.get_or_insert(pending.workflow_run_id);
+                    job.label
+                        .get_or_insert_with(|| pending.matched_label.clone());
+                    job.initial_class
+                        .get_or_insert_with(|| pending.class.clone());
+                    job.queued_at.get_or_insert(pending.queued_at);
+                    job.first_claimed_at.get_or_insert(claimed_at);
+                    job.attempts = job.attempts.max(pending.attempts);
+                })?;
+            self.jobs.upsert_runner_metric(&RunnerMetric {
+                key: (job_id, pending.attempts),
+                repo: pending.repo.clone(),
+                label: pending.matched_label.clone(),
+                class: pending.class.clone(),
+                run_id: run_id.clone(),
+                prior_run_ids: Vec::new(),
+                stockout_classes: 0,
+                run_created: false,
+                claimed_at,
+                registered_at: None,
+                provisioned_at: None,
+                assigned_job_id: None,
+                assigned_at: None,
+                ended_at: None,
+                outcome: RunnerOutcome::Active,
+                updated_at: claimed_at,
+            })?;
             if let Some(job) = pending.matched(job_id, config) {
                 self.provision(
                     job,
@@ -518,25 +756,74 @@ impl Pipeline<'_> {
                 LiveJob::Other => return Err(Stop::Retry(Duration::ZERO)),
                 LiveJob::Queued => {}
                 status => {
-                    self.jobs
+                    let at = self
+                        .jobs
                         .apply(config, false, |jobs, at| {
                             jobs.discard(key);
-                            match status {
+                            match &status {
                                 LiveJob::Running(a) => {
-                                    jobs.in_progress(job.job_id, &job.repo, &a, at);
+                                    jobs.in_progress(job.job_id, &job.repo, a, at);
                                 }
                                 LiveJob::Completed(a) => jobs.complete(
                                     job.job_id,
                                     &job.repo,
-                                    &a,
+                                    a,
                                     at,
                                     JobCompletionReason::JobNoLongerQueued,
                                 ),
                                 LiveJob::Queued | LiveJob::Other => unreachable!(),
                             }
+                            at
                         })
                         .await
                         .map_err(|_| Stop::Failed)?;
+                    let _ = self.jobs.update_runner_metric(key, at, |runner| {
+                        if runner.outcome == RunnerOutcome::Active {
+                            runner.outcome = RunnerOutcome::CanceledIdle;
+                        }
+                        runner.ended_at.get_or_insert(at);
+                    });
+                    match status {
+                        LiveJob::Running(a) => {
+                            let _ = self.jobs.update_job_metric(job.job_id, &job.repo, at, |m| {
+                                m.started_at = Some(at);
+                                if let Assignment::Managed(seed, attempt, _) = a {
+                                    m.assigned_runner = Some((seed, attempt));
+                                }
+                            });
+                            if let Assignment::Managed(seed, attempt, _) = a {
+                                let _ =
+                                    self.jobs
+                                        .update_runner_metric((seed, attempt), at, |runner| {
+                                            runner.assigned_job_id = Some(job.job_id);
+                                            runner.assigned_at.get_or_insert(at);
+                                        });
+                            }
+                        }
+                        LiveJob::Completed(a) => {
+                            let _ = self.jobs.update_job_metric(job.job_id, &job.repo, at, |m| {
+                                m.completed_at.get_or_insert(at);
+                                m.completion_reason
+                                    .get_or_insert(JobCompletionReason::JobNoLongerQueued);
+                                if let Assignment::Managed(seed, attempt, _) = a {
+                                    m.assigned_runner = Some((seed, attempt));
+                                }
+                            });
+                            if let Assignment::Managed(seed, attempt, _) = a {
+                                let _ =
+                                    self.jobs
+                                        .update_runner_metric((seed, attempt), at, |runner| {
+                                            runner.assigned_job_id.get_or_insert(job.job_id);
+                                            runner.assigned_at.get_or_insert(at);
+                                            if runner.outcome == RunnerOutcome::Active {
+                                                runner.outcome = RunnerOutcome::ServedJob;
+                                            }
+                                            runner.ended_at.get_or_insert(at);
+                                        });
+                            }
+                        }
+                        LiveJob::Queued | LiveJob::Other => unreachable!(),
+                    }
                     return Err(Stop::Observed);
                 }
             }
@@ -575,23 +862,31 @@ impl Pipeline<'_> {
     async fn stop(&self, key: RunnerKey, reason: Stop) -> worker::Result<()> {
         let delay = retry_backoff(key.1);
         let id = key.0;
-        let alert = self
+        let (alert, rejected_repo, stopped_at) = self
             .jobs
             .apply(&self.settings.config, false, |jobs, at| {
-                match reason {
+                let mut rejected_repo = None;
+                match &reason {
                     Stop::Observed => {}
                     Stop::Rejected(reason) => {
                         worker::console_warn!("GitHub job {id} rejected: {reason:?}");
+                        if let Some(cloudlease_machines::github::jobs::JobRecord::Waiting {
+                            pending,
+                            ..
+                        }) = jobs.get(id)
+                        {
+                            rejected_repo = Some(pending.repo.clone());
+                        }
                         jobs.reject(key, at)
                     }
-                    Stop::Api(ref error) | Stop::RegistrationFailed(ref error) => {
+                    Stop::Api(error) | Stop::RegistrationFailed(error) => {
                         let detail = error.description();
                         worker::console_error!("GitHub API error for job {id}: {detail}");
                         if matches!(reason, Stop::Api(_)) {
                             jobs.discard(key)
                         }
                         jobs.defer(key, delay, at);
-                        return jobs.alert_api_once(key).map(|repo| {
+                        let alert = jobs.alert_api_once(key).map(|repo| {
                             if error.is_auth() {
                                 (
                                     "GitHub runner authorization failed",
@@ -610,21 +905,46 @@ impl Pipeline<'_> {
                                 )
                             }
                         });
+                        return (alert, None, at);
                     }
                     Stop::Retry(after) => {
                         jobs.discard(key);
-                        jobs.defer(key, delay.max(after), at)
+                        jobs.defer(key, delay.max(*after), at)
                     }
-                    Stop::Uncertain(after) => jobs.defer(key, delay.max(after), at),
+                    Stop::Uncertain(after) => jobs.defer(key, delay.max(*after), at),
                     Stop::Capacity => {
                         jobs.discard(key);
                         jobs.defer(key, delay, at)
                     }
                     Stop::Failed | Stop::Stockout => jobs.defer(key, delay, at),
                 }
-                None
+                (None, rejected_repo, at)
             })
             .await?;
+        match reason {
+            Stop::Observed => {}
+            Stop::Rejected(_) => {
+                self.jobs.update_runner_metric(key, stopped_at, |runner| {
+                    runner.outcome = RunnerOutcome::Rejected;
+                    runner.ended_at.get_or_insert(stopped_at);
+                })?;
+                if let Some(repo) = rejected_repo {
+                    self.jobs.update_job_metric(id, &repo, stopped_at, |job| {
+                        job.completed_at.get_or_insert(stopped_at);
+                        job.completion_reason
+                            .get_or_insert(JobCompletionReason::PolicyRejected);
+                    })?;
+                }
+            }
+            _ => {
+                self.jobs.update_runner_metric(key, stopped_at, |runner| {
+                    if runner.outcome == RunnerOutcome::Active && runner.provisioned_at.is_none() {
+                        runner.outcome = RunnerOutcome::FailedProvision;
+                        runner.ended_at.get_or_insert(stopped_at);
+                    }
+                })?;
+            }
+        }
         if let Some((title, message, cooldown_key)) = alert {
             self.notify(title, message, Some(cooldown_key)).await
         }
@@ -650,13 +970,20 @@ impl Pipeline<'_> {
             Ok(jit) => jit,
             Err(reason) => return self.stop(key, reason).await,
         };
-        if !self
+        let (registered, reg_at) = self
             .jobs
-            .apply(config, false, |jobs, _| {
-                jobs.register(&job, candidate.attempts, jit.runner.id)
+            .apply(config, false, |jobs, at| {
+                (jobs.register(&job, candidate.attempts, jit.runner.id), at)
             })
-            .await?
-        {
+            .await?;
+        self.jobs.update_runner_metric(key, reg_at, |runner| {
+            runner.registered_at.get_or_insert(reg_at);
+            if !registered {
+                runner.outcome = RunnerOutcome::CanceledIdle;
+                runner.ended_at.get_or_insert(reg_at);
+            }
+        })?;
+        if !registered {
             return Ok(());
         }
         // the payload is provider independent, and Run preflights it for each candidate
@@ -671,6 +998,9 @@ impl Pipeline<'_> {
                 build_run_request(config, &job, &candidate.class, candidate.attempts, now());
             let result = match self.runs.run::<Run>(run, RunAction::Create(create)).await {
                 Ok(_) => {
+                    self.jobs.update_runner_metric(key, now(), |runner| {
+                        runner.run_created = true;
+                    })?;
                     self.runs
                         .run::<Lease>(run, RunAction::CreateMachine(machine.clone()))
                         .await
@@ -681,11 +1011,20 @@ impl Pipeline<'_> {
                 Ok(lease)
                     if matches!(lease.state, LeaseState::Provisioning | LeaseState::Running) =>
                 {
-                    self.jobs
-                        .apply(config, false, |jobs, _| {
-                            jobs.mark_provisioned(key, lease.lease_id)
+                    let (committed, prov_at) = self
+                        .jobs
+                        .apply(config, false, |jobs, at| {
+                            (jobs.mark_provisioned(key, lease.lease_id), at)
                         })
                         .await?;
+                    self.jobs.update_runner_metric(key, prov_at, |runner| {
+                        runner.run_created = true;
+                        runner.provisioned_at.get_or_insert(prov_at);
+                        if !committed && runner.outcome == RunnerOutcome::Active {
+                            runner.outcome = RunnerOutcome::CanceledIdle;
+                            runner.ended_at.get_or_insert(prov_at);
+                        }
+                    })?;
                     return Ok(());
                 }
                 Ok(lease)
@@ -703,14 +1042,30 @@ impl Pipeline<'_> {
             };
             if matches!(reason, Stop::Stockout)
                 && self.runs.release(run).await.is_ok()
-                && let Some((class, run)) = self
+                && let Some(((class, next_run), fallback_at)) = self
                     .jobs
-                    .apply(config, false, |jobs, _| jobs.next_candidate(key))
+                    .apply(config, false, |jobs, at| {
+                        jobs.next_candidate(key).map(|next| (next, at))
+                    })
                     .await?
             {
+                let old_run = candidate.run.clone();
+                self.jobs.update_runner_metric(key, fallback_at, |runner| {
+                    if !runner.prior_run_ids.contains(&old_run) {
+                        runner.prior_run_ids.push(old_run);
+                    }
+                    runner.class = class.clone();
+                    runner.run_id = next_run.clone();
+                    runner.run_created = false;
+                    runner.stockout_classes = runner.stockout_classes.saturating_add(1);
+                })?;
+                self.jobs
+                    .update_job_metric(job.job_id, &job.repo, fallback_at, |m| {
+                        m.stockout_fallbacks = m.stockout_fallbacks.saturating_add(1);
+                    })?;
                 candidate = Candidate {
                     class,
-                    run,
+                    run: next_run,
                     attempts: candidate.attempts,
                 };
                 continue;
