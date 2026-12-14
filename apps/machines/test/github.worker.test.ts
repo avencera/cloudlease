@@ -370,9 +370,9 @@ it.each([429, 503])("retries GitHub HTTP %s without premature registration", asy
   await retry(id);
 });
 
-it.each([401, 403, 404, 200])("retries GitHub setup errors and alerts once for HTTP %s", async (status) => {
+it.each([401, 403, 404])("retries GitHub auth errors and alerts once for HTTP %s", async (status) => {
   const id = ++seq;
-  github.responses.set(PR, { status, body: {} });
+  github.responses.set(PR, { status, body: { message: "Resource not accessible by integration" } });
   const start = Date.now();
   await expectJob(id, "waiting");
   expect(await retryAt(id)).toBeGreaterThanOrEqual(start + 60_000);
@@ -381,7 +381,48 @@ it.each([401, 403, 404, 200])("retries GitHub setup errors and alerts once for H
   expect(await phase(id)).toBe("waiting");
   expect(await retryAt(id)).toBeGreaterThanOrEqual(start + 120_000);
   expect(github.paths).toEqual([RUN, PR, RUN, PR]);
-  expect(ntfy.sent).toEqual([expect.objectContaining({ priority: "3", title: "GitHub runner authorization failed" })]);
+  expect(ntfy.sent).toEqual([
+    expect.objectContaining({
+      priority: "3",
+      title: "GitHub runner authorization failed",
+      body: expect.stringContaining(`HTTP ${status}`),
+    }),
+  ]);
+  github.responses.clear();
+  await retry(id);
+});
+
+it.each([
+  { status: 422, detail: "HTTP 422" },
+  { status: 200, detail: "invalid response" },
+])("alerts as an API error rather than authorization failure for HTTP $status", async ({ status, detail }) => {
+  const id = ++seq;
+  github.responses.set(PR, { status, body: {} });
+  await expectJob(id, "waiting");
+  await makeDue();
+  await alarm();
+  expect(await phase(id)).toBe("waiting");
+  expect(ntfy.sent).toEqual([
+    expect.objectContaining({
+      priority: "3",
+      title: "GitHub runner API error",
+      body: expect.stringContaining(detail),
+    }),
+  ]);
+  github.responses.clear();
+  await retry(id);
+});
+
+it("retries a 403 secondary rate limit without headers or an authorization alert", async () => {
+  const id = ++seq;
+  github.responses.set(PR, {
+    status: 403,
+    body: { message: "You have exceeded a secondary rate limit. Please wait a few minutes before you try again." },
+  });
+  const before = Date.now();
+  await expectJob(id, "waiting");
+  expect(await retryAt(id)).toBeGreaterThanOrEqual(before + 60_000);
+  expect(ntfy.sent).toEqual([]);
   github.responses.clear();
   await retry(id);
 });
@@ -783,4 +824,17 @@ it("recovers a lost busy runner when GitHub still reports in_progress until a la
   github.responses.delete(jobPath(id));
   await expectJob(id, "provisioned");
   expect(github.runners.get(12)).toBe(runnerName(id, 2));
+});
+
+it("handles unassigned webhooks with runner_id 0 and empty runner_name", async () => {
+  const id = ++seq;
+  const queued = payload(id, "queued", "", 0);
+  expect((await send(queued)).status).toBe(202);
+  await alarm();
+  expect(gcp.instances.size).toBe(1);
+  expect(ntfy.sent).toEqual([]);
+  const canceled = payload(id, "completed", "", 0);
+  expect((await send(canceled)).status).toBe(200);
+  await alarm();
+  await vi.waitUntil(() => gcp.instances.size === 0);
 });

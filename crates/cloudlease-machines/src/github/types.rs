@@ -146,6 +146,16 @@ id!(InstallationId, "A GitHub App installation");
 id!(GithubAppId, "A GitHub App");
 id!(PullRequestNumber, "A repository-local pull request number");
 
+/// Parses a GitHub numeric ID where absent, null, or zero means unassigned
+pub(crate) fn deserialize_optional_nonzero_u64<'de, D>(
+    deserializer: D,
+) -> Result<Option<NonZeroU64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<u64>::deserialize(deserializer)?.and_then(NonZeroU64::new))
+}
+
 /// Workflow triggers that can be authorized
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]

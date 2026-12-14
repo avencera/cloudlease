@@ -316,7 +316,13 @@ impl Pipeline<'_> {
                             continue;
                         }
                         Err(GithubClientError::Transient(delay)) => CleanupFailure::Retry(delay),
-                        Err(_) => CleanupFailure::Permanent,
+                        Err(error) => {
+                            worker::console_error!(
+                                "GitHub runner cleanup error: {}",
+                                error.description()
+                            );
+                            CleanupFailure::Permanent
+                        }
                     }
                 }
             };
@@ -566,15 +572,29 @@ impl Pipeline<'_> {
                         jobs.reject(key, at)
                     }
                     Stop::Api(ref error) | Stop::RegistrationFailed(ref error) => {
-                        worker::console_error!(
-                            "GitHub API error for job {id}: {}",
-                            error.description()
-                        );
+                        let detail = error.description();
+                        worker::console_error!("GitHub API error for job {id}: {detail}");
                         if matches!(reason, Stop::Api(_)) {
                             jobs.discard(key)
                         }
                         jobs.defer(key, delay, at);
-                        return jobs.alert_api_once(key);
+                        return jobs.alert_api_once(key).map(|repo| {
+                            if error.is_auth() {
+                                (
+                                    "GitHub runner authorization failed",
+                                    format!(
+                                        "Check GitHub settings for {repo} job {id} ({detail}). Will retry until queue expiry."
+                                    ),
+                                )
+                            } else {
+                                (
+                                    "GitHub runner API error",
+                                    format!(
+                                        "GitHub API error for {repo} job {id} ({detail}). Will retry until queue expiry."
+                                    ),
+                                )
+                            }
+                        });
                     }
                     Stop::Retry(after) => {
                         jobs.discard(key);
@@ -590,14 +610,8 @@ impl Pipeline<'_> {
                 None
             })
             .await?;
-        if let Some(repo) = alert {
-            self.notify(
-                "GitHub runner authorization failed",
-                format!(
-                    "Check GitHub settings for {repo} job {id}. Will retry until queue expiry."
-                ),
-            )
-            .await
+        if let Some((title, message)) = alert {
+            self.notify(title, message).await
         }
         Ok(())
     }

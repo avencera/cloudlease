@@ -329,7 +329,7 @@ pub enum Assignment {
 impl Assignment {
     /// Distinguishes cancellations from jobs executed elsewhere
     pub fn parse(name: Option<&str>, id: Option<NonZeroU64>) -> Self {
-        match name {
+        match name.map(str::trim).filter(|s| !s.is_empty()) {
             None => Self::Unassigned,
             Some(name) => match super::types::parse_runner_name(name) {
                 Some((owner, attempt)) => Self::Managed(owner, attempt, id),
