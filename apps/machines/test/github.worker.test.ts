@@ -1222,4 +1222,28 @@ it("keeps active jobs across narrow since windows, avoids false boot failures, a
   expect(awsFallback.by_class).toEqual([
     expect.objectContaining({ provider: "aws", class: "spot", stockouts: 0 }),
   ]);
+
+  // 4. Expired unowned Running job with pending: null (missed queued webhook) closes in metrics and can be pruned
+  await runInDurableObject(jobs(), async (_, state) => {
+    await state.storage.deleteAll();
+  });
+  await runInDurableObject(env.RUN_INDEX.get(env.RUN_INDEX.idFromName("global")), async (_, state) => {
+    await state.storage.deleteAll();
+  });
+  const orphanId = ++seq;
+  expect((await send(payload(orphanId, "in_progress", runnerName(orphanId, 1), 99))).status).toBe(200);
+  await runInDurableObject(jobs(), (_, state) => {
+    state.storage.sql.exec("UPDATE github_jobs SET phase=json_set(phase,'$.expires_at',0)");
+  });
+  await alarm();
+  const orphanRes = await call(
+    "GET",
+    `/v1/github/metrics?since=${encodeURIComponent(new Date(Date.now() - 10 * MINUTE).toISOString())}`,
+    OPERATOR,
+  );
+  const orphanReport = await orphanRes.json() as {
+    reliability: { in_progress_jobs: number; other_completed_jobs: number };
+  };
+  expect(orphanReport.reliability.in_progress_jobs).toBe(0);
+  expect(orphanReport.reliability.other_completed_jobs).toBe(1);
 });

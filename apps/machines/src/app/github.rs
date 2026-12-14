@@ -623,12 +623,16 @@ impl Pipeline<'_> {
             )
             .await;
         }
-        for (id, repo) in expired.lost.iter().chain(&expired.stale_running) {
+        for (id, repo) in &expired.lost {
             self.jobs.update_job_metric(*id, repo, expired_at, |job| {
                 job.completed_at.get_or_insert(expired_at);
                 job.completion_reason
                     .get_or_insert(JobCompletionReason::LeaseEnded);
             })?;
+        }
+        for id in expired.stale_running {
+            self.jobs
+                .close_existing_job_metric(id, expired_at, JobCompletionReason::LeaseEnded)?;
         }
         for key in expired.expired_claims {
             self.jobs.update_runner_metric(key, expired_at, |runner| {

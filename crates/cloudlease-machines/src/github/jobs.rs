@@ -362,7 +362,7 @@ pub struct ExpiredJobs {
     /// Jobs in `LostExecutor` whose queue deadline ran out
     pub lost: Vec<(WorkflowJobId, RepoSlug)>,
     /// Unowned `Running` jobs whose retention window elapsed without completion
-    pub stale_running: Vec<(WorkflowJobId, RepoSlug)>,
+    pub stale_running: Vec<WorkflowJobId>,
     /// Tombstones to remove from storage
     pub pruned: Vec<WorkflowJobId>,
 }
@@ -1008,12 +1008,9 @@ impl<'a> GithubJobs<'a> {
                 JobRecord::Running {
                     expires_at,
                     runner: None,
-                    pending,
                     ..
                 } if *expires_at <= now => {
-                    if let Some(pending) = pending {
-                        expired.stale_running.push((id, pending.repo.clone()));
-                    }
+                    expired.stale_running.push(id);
                     expired.pruned.push(id);
                 }
                 JobRecord::Completed { completed_at, .. }

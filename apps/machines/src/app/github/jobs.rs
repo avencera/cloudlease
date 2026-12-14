@@ -225,6 +225,40 @@ impl GithubJobs {
         Ok(())
     }
 
+    pub(super) fn close_existing_job_metric(
+        &self,
+        job_id: WorkflowJobId,
+        at: UnixMillis,
+        reason: JobCompletionReason,
+    ) -> worker::Result<()> {
+        self.ensure_metrics_tables()?;
+        let sql = self.state.storage().sql();
+        let Some(row) = sql
+            .exec(
+                "SELECT record FROM github_job_metrics WHERE job_id=?",
+                vec![SqlStorageValue::from(job_id.to_string())],
+            )?
+            .to_array::<MetricRow>()?
+            .pop()
+        else {
+            return Ok(());
+        };
+        let mut metric: JobMetric = serde_json::from_str(&row.record)?;
+        metric.completed_at.get_or_insert(at);
+        metric.completion_reason.get_or_insert(reason);
+        metric.updated_at = at;
+        sql.exec(
+            "INSERT OR REPLACE INTO github_job_metrics(job_id, updated_at, active, record) VALUES (?,?,?,?)",
+            vec![
+                SqlStorageValue::from(job_id.to_string()),
+                SqlStorageValue::from(i64::try_from(at.as_millis()).unwrap_or(i64::MAX)),
+                SqlStorageValue::from(0i64),
+                SqlStorageValue::from(serde_json::to_string(&metric)?),
+            ],
+        )?;
+        Ok(())
+    }
+
     pub(super) fn upsert_runner_metric(&self, metric: &RunnerMetric) -> worker::Result<()> {
         self.ensure_metrics_tables()?;
         let sql = self.state.storage().sql();
