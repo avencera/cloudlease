@@ -571,39 +571,53 @@ impl Pipeline<'_> {
                     Ok(LiveJob::Completed(_)) => {}
                 }
             }
-            let at = self
+            let (reconciled, at) = self
                 .jobs
                 .apply(config, false, |jobs, at| {
+                    let existed = jobs.runners().any(|(rk, _)| rk == key);
                     jobs.reconcile_ended(key, outcome, at);
-                    at
+                    (existed, at)
                 })
                 .await?;
-            match runner.state {
-                RunnerState::Idle { .. } => {
-                    self.jobs.update_runner_metric(key, at, |m| {
-                        m.outcome = RunnerOutcome::ReconciledIdle;
-                        m.ended_at.get_or_insert(at);
-                    })?;
-                }
-                RunnerState::Busy { job_id, .. } if outcome != LeaseOutcome::Unverified => {
-                    self.jobs.update_runner_metric(key, at, |m| {
-                        m.outcome = RunnerOutcome::ReconciledBusy;
-                        m.ended_at.get_or_insert(at);
-                    })?;
-                    self.jobs
-                        .update_job_metric(job_id, &runner.repo, at, |job| match outcome {
-                            LeaseOutcome::Queued(_) | LeaseOutcome::StillRunning => {
-                                job.requeued_after_loss = job.requeued_after_loss.saturating_add(1);
-                            }
-                            LeaseOutcome::Ended => {
-                                job.completed_at.get_or_insert(at);
-                                job.completion_reason
-                                    .get_or_insert(JobCompletionReason::LeaseEnded);
-                            }
-                            LeaseOutcome::Unverified => {}
+            if reconciled {
+                match runner.state {
+                    RunnerState::Idle { .. } => {
+                        self.jobs.update_runner_metric(key, at, |m| {
+                            m.outcome = RunnerOutcome::ReconciledIdle;
+                            m.ended_at.get_or_insert(at);
                         })?;
+                    }
+                    RunnerState::BusyUnknown { .. } => {
+                        self.jobs.update_runner_metric(key, at, |m| {
+                            m.outcome = RunnerOutcome::ReconciledBusy;
+                            m.ended_at.get_or_insert(at);
+                        })?;
+                    }
+                    RunnerState::Busy { job_id, .. } if outcome != LeaseOutcome::Unverified => {
+                        self.jobs.update_runner_metric(key, at, |m| {
+                            m.outcome = RunnerOutcome::ReconciledBusy;
+                            m.ended_at.get_or_insert(at);
+                        })?;
+                        self.jobs.update_job_metric(
+                            job_id,
+                            &runner.repo,
+                            at,
+                            |job| match outcome {
+                                LeaseOutcome::Queued(_) | LeaseOutcome::StillRunning => {
+                                    job.requeued_after_loss =
+                                        job.requeued_after_loss.saturating_add(1);
+                                }
+                                LeaseOutcome::Ended => {
+                                    job.completed_at.get_or_insert(at);
+                                    job.completion_reason
+                                        .get_or_insert(JobCompletionReason::LeaseEnded);
+                                }
+                                LeaseOutcome::Unverified => {}
+                            },
+                        )?;
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         let (expired, expired_at) = self

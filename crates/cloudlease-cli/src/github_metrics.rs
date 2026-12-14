@@ -174,6 +174,7 @@ impl Report for GithubMetricsOutput {
                 };
                 format!("{}{suffix}", usd(amount))
             }
+            None if r.reliability.successful_jobs > 0 => "- (no costed successful jobs)".to_owned(),
             None => "- (no successful jobs)".to_owned(),
         };
         let cost_per_success_act = match r.cost.cost_per_successful_job_actual_usd {

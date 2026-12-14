@@ -938,14 +938,21 @@ impl GithubMetricsReport {
                 if provider_filter.is_some_and(|provider| entry.run.provider != provider) {
                     continue;
                 }
-                legacy_untracked_runs += 1;
                 if let Some(summary) = answered_runs.get(&entry.run.run_id) {
+                    // the index lists a run until a report marks it released; skip runs already ended before since
+                    if summary.spend.ended_at.is_some_and(|ended| ended.0 < since) {
+                        continue;
+                    }
+                    legacy_untracked_runs += 1;
                     legacy_untracked_micros =
                         legacy_untracked_micros.saturating_add(summary.spend.accrued_usd.0);
-                } else if let Some(unanswered_entry) = unanswered_by_id.get(&entry.run.run_id)
-                    && seen_unanswered.insert(entry.run.run_id.clone())
-                {
-                    unanswered.push(unanswered_entry.clone());
+                } else {
+                    legacy_untracked_runs += 1;
+                    if let Some(unanswered_entry) = unanswered_by_id.get(&entry.run.run_id)
+                        && seen_unanswered.insert(entry.run.run_id.clone())
+                    {
+                        unanswered.push(unanswered_entry.clone());
+                    }
                 }
             }
         }
@@ -1469,7 +1476,12 @@ impl GithubMetricsReport {
                     }
                 } else {
                     let vm_start = machine.created_at.0;
-                    let vm_end = machine.gone_at.map_or(until, |t| t.0).min(until);
+                    // guard against a run admitted moments after `until` so clamp never panics
+                    let vm_end = machine
+                        .gone_at
+                        .map_or(until, |t| t.0)
+                        .min(until)
+                        .max(vm_start);
                     let startup_secs = pickup_at
                         .map(|at| at.clamp(vm_start, vm_end))
                         .and_then(|at| elapsed_rounded_secs(vm_start, at))

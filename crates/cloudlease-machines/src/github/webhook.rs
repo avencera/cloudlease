@@ -208,8 +208,16 @@ pub struct WorkflowJobInfo {
     #[serde(default, deserialize_with = "deserialize_optional_timestamp")]
     pub completed_at: Option<Timestamp>,
     /// Step timings delivered on completed jobs
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub steps: Vec<WorkflowJobStep>,
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 /// Invalid event headers or JSON
 #[derive(Debug, Error)]
