@@ -11,9 +11,10 @@ use blob_beam::sigv4::{AwsCredentials, S3Signer};
 use blob_beam::source::{Addressing, S3Auth, S3Endpoint as BeamEndpoint, S3Key};
 use blob_beam::transport::ObjectReply;
 use blob_beam::upload::{
-    BulkUploadOptions, BulkUploadReport, ChecksumMode, ObjectMetadata, Overwrite, S3BucketTarget,
-    S3ObjectTarget, SinglePutMax, StateDir, StreamDigest, StreamPartSize, UploadBudget,
-    UploadConfig, UploadEvent, UploadEventSink, UploadPlan, Uploader, WriterJob,
+    BulkUploadOptions, BulkUploadReport, ChecksumMode, ObjectInfo, ObjectMetadata, ObjectTarget,
+    Overwrite, S3BucketTarget, S3ObjectTarget, SinglePutMax, StateDir, StreamDigest,
+    StreamPartSize, UploadBudget, UploadConfig, UploadEvent, UploadEventSink, UploadOutcome,
+    UploadPlan, UploadTarget, Uploader, WriterJob,
 };
 use blob_beam::{Transport, TransportConfig};
 use thiserror::Error;
@@ -126,11 +127,20 @@ impl Bucket {
     }
 
     /// The object at `key`
-    pub(super) fn object(&self, key: &str) -> Result<S3ObjectTarget, S3Error> {
+    fn object(&self, key: &str) -> Result<S3ObjectTarget, S3Error> {
         let parsed: S3Key = key
             .parse()
             .map_err(|error| self.error("name", key, &error))?;
         Ok(self.target.object(parsed))
+    }
+
+    /// Binds the staging bucket's S3 policy to a write
+    pub(super) fn upload_target(
+        &self,
+        key: &str,
+        overwrite: Overwrite,
+    ) -> Result<UploadTarget, S3Error> {
+        Ok(UploadTarget::s3(self.object(key)?, overwrite))
     }
 
     /// The object's metadata, or `None` only when S3 answers that it does not exist
@@ -140,14 +150,21 @@ impl Bucket {
     /// absent only when a listing of the key itself shows no such key; a key that is listed,
     /// or a listing that fails too, leaves the 403 an error
     pub(super) async fn head(&self, key: &str) -> Result<Option<Metadata>, S3Error> {
-        let target = self.object(key)?;
+        let target = ObjectTarget::S3(self.object(key)?);
         let reply = self
             .uploader
             .head(&target)
             .await
             .map_err(|error| self.error("read", key, &error))?;
         let forbidden = match reply {
-            ObjectReply::Found(info) => return Ok(Some(Metadata(info.metadata))),
+            ObjectReply::Found(ObjectInfo::S3(info)) => return Ok(Some(Metadata(info.metadata))),
+            ObjectReply::Found(ObjectInfo::Gcs(_)) => {
+                return Err(self.error(
+                    "read",
+                    key,
+                    &eyre::eyre!("expected S3 metadata, received GCS metadata"),
+                ));
+            }
             ObjectReply::Missing(_) => return Ok(None),
             ObjectReply::Forbidden(status) => status,
         };
@@ -202,9 +219,8 @@ impl Bucket {
         let mut writer = self
             .uploader
             .writer(WriterJob {
-                target: self.object(key)?,
+                target: self.upload_target(key, Overwrite::Always)?,
                 metadata,
-                overwrite: Overwrite::Always,
                 digest: StreamDigest::None,
                 part_size: StreamPartSize::SizeHint(bytes.len() as u64),
             })
@@ -214,7 +230,7 @@ impl Bucket {
             .await
             .map_err(|error| fail(error.into()))?;
         let report = writer.finish().await.map_err(fail)?;
-        if report.outcome.holds_source() {
+        if matches!(report.outcome, UploadOutcome::Uploaded { .. }) {
             Ok(())
         } else {
             Err(fail(eyre::eyre!(

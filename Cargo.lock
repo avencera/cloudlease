@@ -533,9 +533,9 @@ dependencies = [
 
 [[package]]
 name = "blob-beam"
-version = "0.5.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bdc42bce37576b0c4434d4aa33f0db0b6f801ec80dbf34a84c20547ae4f93ea"
+checksum = "b4bb9b1a495cffc15f4097f394ea7b99e4d2407ba455068f285c8ad699d49680"
 dependencies = [
  "base64 0.22.1",
  "blake3",
