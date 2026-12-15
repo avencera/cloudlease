@@ -45,7 +45,7 @@ file name:
 
 ```sh
 set -eu
-tag=cli-v0.4.0
+tag=cli-v0.5.0
 target=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl
 sha256='<64-hex-sha256>'
 dir=$(mktemp -d)
