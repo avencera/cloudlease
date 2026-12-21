@@ -345,6 +345,46 @@ mod tests {
         time::UnixMillis,
     };
 
+    #[test]
+    fn lowering_the_limit_keeps_a_suspect_permits_original_weight() {
+        let ttl = PermitTtl::new(Duration::from_millis(10), Duration::from_secs(1)).unwrap();
+        let weight = PermitUnits::new(7).unwrap();
+        let permit = Permit::grant(
+            PermitId::parse("cap_7").unwrap(),
+            key(),
+            weight,
+            UnixMillis::EPOCH,
+            ttl,
+        )
+        .unwrap();
+        assert_eq!(
+            permit.at(UnixMillis::new(9).unwrap()).status,
+            PermitStatus::Active
+        );
+        let suspect = permit.at(UnixMillis::new(10).unwrap());
+        assert_eq!(suspect.status, PermitStatus::Suspect);
+        assert_eq!(suspect.units, weight);
+        let held = u64::from(suspect.units.get());
+        let lower = CapacityLimit::new(6, 8).unwrap();
+        assert_eq!(
+            decide_acquire(Some(&suspect), held, PermitUnits::ONE, lower),
+            AcquireDecision::Existing(&suspect)
+        );
+        assert_eq!(
+            decide_acquire(None, held, PermitUnits::ONE, lower),
+            AcquireDecision::Exhausted
+        );
+        assert_eq!(
+            decide_acquire(
+                None,
+                held,
+                PermitUnits::ONE,
+                CapacityLimit::new(8, 8).unwrap()
+            ),
+            AcquireDecision::Grant
+        );
+    }
+
     fn key() -> PermitKey {
         PermitKey {
             owner_id: OwnerId::parse("job_1").unwrap(),
