@@ -71,7 +71,8 @@ cache step timings and estimated cost per successful job.
   requested: it sends nothing from then on, and in a Worker the request in flight is
   aborted. An empty tag search counts as absence only when it was sent two minutes or
   more after the later of the lease's end and that give-up time, so a create still in
-  flight is not missed.
+  flight is not missed. A read by ID cannot clear a tagged target. Both types
+  of confirmation require the lowest pending rank.
 - Leases end when released, when a heartbeat is missed, at the hard deadline, or when
   the owner revokes them.
 - The **sweep** lists every resource carrying the managed tag and asks each owner object

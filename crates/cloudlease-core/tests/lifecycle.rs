@@ -20,7 +20,7 @@ use cloudlease_core::{
         releasable_permits,
     },
     tags::{Ceiling, CeilingTag, OwnerTags, ResourceKind, UnrecognizedReason},
-    time::UnixMillis,
+    time::{MAX_SAFE_INTEGER, UnixMillis},
 };
 use serde::{Deserialize, Serialize};
 
@@ -764,4 +764,64 @@ fn sweep_claims_do_not_cross_kinds_or_generations_with_the_same_id() {
         .map(|target| target.resource)
         .collect();
     assert_eq!(doomed, [disk, stale]);
+}
+
+#[test]
+fn absence_requires_the_right_evidence_at_the_current_rank() {
+    let since = 1_110_000;
+    let mixed = half_created().revoke(at(since));
+    let settled = since + 120_000;
+    assert_eq!(
+        mixed.resolve_tagged(Kind::Disk, [], search(settled, settled)),
+        Err(HoldingError::Deletes(DeletesError::RankNotReady))
+    );
+    let known = &mixed.ready_deletes()[0];
+    assert_eq!(
+        mixed.confirm_unseen(known, search(settled - 1, settled + 1)),
+        Ok(None)
+    );
+    let disk = mixed
+        .confirm_unseen(known, search(settled, settled + 1))
+        .unwrap()
+        .unwrap();
+    let tagged = &disk.ready_deletes()[0];
+    assert_eq!(
+        disk.confirm_gone(tagged, at(settled)),
+        Err(HoldingError::Deletes(DeletesError::TagSearchRequired))
+    );
+    assert_eq!(
+        disk.confirm_unseen(tagged, search(settled, settled)),
+        Err(HoldingError::Deletes(DeletesError::TagSearchRequired))
+    );
+}
+
+#[test]
+fn empty_tag_search_settles_from_the_last_possible_send() {
+    let (requested, deadline) = leased()
+        .request_create(Kind::Machine, at(1_100_000))
+        .unwrap();
+    assert_eq!(deadline.at(), at(1_190_000));
+    let ended = requested.revoke(at(1_110_000));
+    let settled = 1_310_000;
+    assert_eq!(
+        ended.resolve_tagged(Kind::Machine, [], search(settled - 1, settled + 1)),
+        Ok(None)
+    );
+    let released = ended
+        .resolve_tagged(Kind::Machine, [], search(settled, settled + 1))
+        .unwrap()
+        .unwrap();
+    assert!(released.is_released());
+    assert_eq!(released.revoke(at(settled + 2)), released);
+}
+
+#[test]
+fn an_unrepresentable_settle_time_never_proves_absence() {
+    let end = at(MAX_SAFE_INTEGER);
+    let read = search(MAX_SAFE_INTEGER, MAX_SAFE_INTEGER);
+    let releasing = half_created().revoke(end);
+    let machine = &releasing.ready_deletes()[0];
+    assert_eq!(releasing.confirm_unseen(machine, read), Ok(None));
+    let disk = releasing.confirm_gone(machine, end).unwrap();
+    assert_eq!(disk.resolve_tagged(Kind::Disk, [], read), Ok(None));
 }
