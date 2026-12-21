@@ -16,7 +16,7 @@
 //! 6. releases suspect permits once their resources are proven absent
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fmt::Display,
     future::Future,
     time::Duration,
@@ -375,15 +375,15 @@ where
         })
         .collect();
 
-    let gone: BTreeSet<_> = deletes
+    let gone: HashSet<&Observed<P::Kind>> = deletes
         .iter()
         .filter(|delete| delete.report.outcome == DeleteOutcome::Gone)
-        .map(|delete| delete.report.resource.id.clone())
+        .map(|delete| &delete.report.resource)
         .collect();
     let survivors: BTreeSet<PermitKey> = inventory
         .managed
         .iter()
-        .filter(|resource| !gone.contains(&resource.id))
+        .filter(|resource| !gone.contains(*resource))
         .map(|resource| PermitKey {
             owner_id: resource.tags.owner.clone(),
             generation: resource.tags.generation,

@@ -290,8 +290,9 @@ impl<K: ResourceKind> Holding<K> {
 
     /// Returns the tags every resource of this leased generation is created with
     ///
-    /// The ceiling is the lease's hard deadline, so the sweep deletes the resources at that
-    /// time even if this owner object is broken.
+    /// [`Ceiling::at_or_before`] rounds the lease's hard deadline down to whole Unix seconds.
+    /// The sweep can request deletion up to 999 ms before a fractional [`Lease::hard_deadline`],
+    /// even if the owner cannot answer.
     pub fn owner_tags(&self) -> Result<OwnerTags, HoldingError> {
         let (lease, _) = self.leased_parts("tag resources for")?;
 

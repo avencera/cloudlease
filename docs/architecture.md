@@ -89,7 +89,9 @@ cache step timings and estimated cost per successful job.
 - **Capacity permits** count against a global limit until the owner proves its resources
   absent. A permit takes one unit by default; a gate that caps spend weighs each permit by
   its price, such as cents per hour. A suspect permit is released only by a sweep whose
-  inventory was complete.
+  inventory was complete. A deletion confirmation applies only to the listed resource
+  with the same ID and tags. A resource with the same ID and different tags still
+  holds its permit until the sweep can prove it is gone.
 
 ## Tags
 
@@ -210,8 +212,9 @@ the cloudlease sweep deletes only Vast.ai instances labelled with its own
    `owner::run_alarm` from `alarm()`, and answers `POST owner::SWEEP_PATH` with
    `owner::answer_sweep`. `owner::create` saves the create intent before calling the
    provider, so a sweep that runs mid-create, or after the object dies before recording
-   the ID, still sees the resource as claimed. The resource's ceiling tag is the lease's
-   hard deadline.
+   the ID, still sees the resource as claimed. The ceiling tag rounds the hard deadline
+   down to whole Unix seconds. The sweep can request deletion up to 999 ms before a
+   fractional deadline.
 2. Optionally, a capacity Durable Object wrapping `capacity::CapacityGate`, used by the app
    through `capacity::CapacityClient`.
 3. A cron trigger that calls `sweep::run_sweep` with a `SweepConfig` naming the owner

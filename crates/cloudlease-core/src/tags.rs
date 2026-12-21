@@ -65,7 +65,7 @@ pub trait ResourceKind:
 pub struct Ceiling(u64);
 
 impl Ceiling {
-    /// Rounds a time down to whole seconds, so the ceiling is never later than requested
+    /// Rounds down to whole Unix seconds, so a sweep can request deletion up to 999 ms early
     #[must_use]
     pub const fn at_or_before(at: UnixMillis) -> Self {
         Self(at.as_millis() / 1_000)

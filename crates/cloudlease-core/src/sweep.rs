@@ -112,7 +112,11 @@ pub struct OwnerQuery<K> {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OwnerAnswer {
-    /// Resources a live lease of this owner keeps
+    /// IDs a live lease of this owner keeps
+    ///
+    /// The Worker reply carries only IDs. A claim protects every matching ID in this
+    /// owner's query for this sweep, even across kinds or generations. Resources that
+    /// reached their ceiling are handled before the query.
     pub claimed: BTreeSet<ResourceId>,
     /// Queried generations that are not yet confirmed gone
     pub busy: BTreeSet<Generation>,
