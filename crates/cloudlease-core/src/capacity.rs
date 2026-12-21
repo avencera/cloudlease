@@ -26,7 +26,7 @@ pub enum CapacityError {
         max: u16,
     },
     /// The permit lifetime is out of range
-    #[error("the permit lifetime must be positive and at most the maximum")]
+    #[error("the permit lifetime must be at least one millisecond and at most the maximum")]
     InvalidTtl,
     /// The permit weight is zero or out of range
     #[error("permit units must be an integer from 1 through 65535")]
@@ -215,7 +215,7 @@ pub struct PermitTtl(Duration);
 impl PermitTtl {
     /// Creates a lifetime from 1 millisecond through `max`
     pub fn new(ttl: Duration, max: Duration) -> Result<Self, CapacityError> {
-        if ttl.is_zero() || ttl > max {
+        if ttl.as_millis() == 0 || ttl > max {
             return Err(CapacityError::InvalidTtl);
         }
 
@@ -468,6 +468,10 @@ mod tests {
         for invalid in ["0", "101", "1.5", "-1", "ten"] {
             assert!(CapacityLimit::parse_configured(Some(invalid), default, 100).is_err());
         }
+        assert_eq!(
+            PermitTtl::new(Duration::from_micros(999), Duration::from_secs(1)),
+            Err(CapacityError::InvalidTtl)
+        );
         assert!(PermitTtl::new(Duration::ZERO, Duration::from_secs(1)).is_err());
         assert!(PermitTtl::new(Duration::from_secs(2), Duration::from_secs(1)).is_err());
     }

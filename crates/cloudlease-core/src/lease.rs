@@ -23,7 +23,7 @@ impl LeasePolicy {
     /// Creates a policy where a lease without a heartbeat for `heartbeat_timeout` expires and
     /// no lease lasts longer than `max_duration`
     pub fn new(heartbeat_timeout: Duration, max_duration: Duration) -> Result<Self, LeaseError> {
-        if heartbeat_timeout.is_zero() || heartbeat_timeout > max_duration {
+        if heartbeat_timeout.as_millis() == 0 || heartbeat_timeout > max_duration {
             return Err(LeaseError::InvalidPolicy);
         }
 
@@ -36,7 +36,7 @@ impl LeasePolicy {
 
     /// Allows a longer wait for the first heartbeat, while a machine boots
     pub fn with_boot_grace(self, boot_grace: Duration) -> Result<Self, LeaseError> {
-        if boot_grace.is_zero() || boot_grace > self.max_duration {
+        if boot_grace.as_millis() == 0 || boot_grace > self.max_duration {
             return Err(LeaseError::InvalidPolicy);
         }
 
@@ -75,8 +75,10 @@ pub enum Expiry {
 /// A rejected lease operation
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum LeaseError {
-    /// The heartbeat timeout is zero or longer than the maximum duration
-    #[error("the heartbeat timeout must be positive and no longer than the maximum duration")]
+    /// The heartbeat timeout or boot grace is below one millisecond or exceeds the maximum duration
+    #[error(
+        "the heartbeat timeout and boot grace must be at least one millisecond and no longer than the maximum duration"
+    )]
     InvalidPolicy,
     /// The request names a different lease
     #[error("the request names a different lease")]
@@ -470,6 +472,19 @@ mod tests {
 
     #[test]
     fn policies_and_stored_leases_reject_contradictions() {
+        let short = Duration::from_micros(999);
+        assert_eq!(
+            LeasePolicy::new(short, MINUTE),
+            Err(LeaseError::InvalidPolicy)
+        );
+        assert_eq!(
+            policy().with_boot_grace(short),
+            Err(LeaseError::InvalidPolicy)
+        );
+        let tick = Duration::from_millis(1);
+        let policy_at_tick = LeasePolicy::new(tick, tick).unwrap();
+        let lease = Lease::start(lease_id(), &policy_at_tick, at(0), None).unwrap();
+        assert_eq!(lease.heartbeat_due_at(), at(1));
         assert_eq!(
             LeasePolicy::new(Duration::ZERO, MINUTE),
             Err(LeaseError::InvalidPolicy)

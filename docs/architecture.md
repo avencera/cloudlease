@@ -62,6 +62,8 @@ cache step timings and estimated cost per successful job.
   `heartbeat` (sequenced) or `renew` (unsequenced), and neither can pass the hard
   deadline. The first heartbeat may be given a boot grace, and the hard deadline can be
   capped (`not_after`) by a run deadline.
+  Heartbeat timeouts, boot grace periods and permit lifetimes must be at least
+  one millisecond, the smallest unit the lease clock can measure.
 - A **holding** is one owner generation's resources. It moves from `leased` to `releasing`
   to `released`. It leaves `releasing` only after the provider reports every resource
   absent, deleting in rank order (a Latitude.sh server before the user data record it
