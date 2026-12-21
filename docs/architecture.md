@@ -88,6 +88,9 @@ cache step timings and estimated cost per successful job.
   the owner's own cleanup racing the sweep; every other delete, including a resource still
   listed after its owner confirmed it gone, is reported with `ownerEnded: false`, which apps
   use to alert on orphans.
+- A run reserves the minimum charge for each pending request. A new request
+  can use the last available unit of spend. It cannot exceed the cap, even
+  when the sum of reservations would overflow.
 - **Capacity permits** count against a global limit until the owner proves its resources
   absent. A permit takes one unit by default; a gate that caps spend weighs each permit by
   its price, such as cents per hour. A suspect permit is released only by a sweep whose

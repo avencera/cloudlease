@@ -369,15 +369,33 @@ pub fn run_spend(run: &RunRecord, machines: &[MachineEntry<'_>], now: UnixMillis
 
 /// Returns what the run has committed to spend: its machines' accrued spend, plus the minimum
 /// charge of each create still pending, which may become a machine at any moment
-fn committed(run: &RunRecord, machines: &[MachineEntry<'_>], now: UnixMillis) -> MicroUsd {
+fn committed(
+    run: &RunRecord,
+    machines: &[MachineEntry<'_>],
+    now: UnixMillis,
+) -> Result<MicroUsd, ApiError> {
     let minimum = run.billing.minimum(run.price_per_hour);
-    let pending = machines
+    let mut pending = machines
         .iter()
         .filter(|machine| matches!(machine.record.admission, Admission::Pending { .. }));
 
-    pending.fold(run_spend(run, machines, now).accrued, |total, _| {
-        total.saturating_add(minimum)
+    pending.try_fold(run_spend(run, machines, now).accrued, |total, _| {
+        reserve(total, minimum)
     })
+}
+
+// a saturated sum can appear to fit a cap of exactly u64::MAX
+fn reserve(total: MicroUsd, extra: MicroUsd) -> Result<MicroUsd, ApiError> {
+    total
+        .micros()
+        .checked_add(extra.micros())
+        .map(MicroUsd::new)
+        .ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::SpendCapReached,
+                "the reservation exceeds the largest run spend cap",
+            )
+        })
 }
 
 fn spend_cap_reached(run: &RunRecord, committed: MicroUsd) -> ApiError {
@@ -419,8 +437,10 @@ pub fn admit(
         ));
     }
 
-    let after =
-        committed(run, machines, now).saturating_add(run.billing.minimum(run.price_per_hour));
+    let after = reserve(
+        committed(run, machines, now)?,
+        run.billing.minimum(run.price_per_hour),
+    )?;
     if after > run.spend_cap {
         return Err(spend_cap_reached(run, after));
     }
@@ -478,9 +498,7 @@ pub fn check_runtime(
     let new = run
         .billing
         .billed(price, now, until.saturating_add(TEARDOWN_RESERVE));
-    let projected = committed(run, machines, now)
-        .saturating_add(more)
-        .saturating_add(new);
+    let projected = reserve(reserve(committed(run, machines, now)?, more)?, new)?;
     if projected > run.spend_cap {
         return Err(ApiError::new(
             ErrorCode::SpendCapReached,
@@ -509,7 +527,7 @@ pub fn confirm(
         return Err(run_ended());
     }
 
-    let committed = committed(run, machines, now);
+    let committed = committed(run, machines, now)?;
     if committed > run.spend_cap {
         return Err(spend_cap_reached(run, committed));
     }
@@ -1124,6 +1142,35 @@ mod tests {
         assert_eq!(run_state(&ended, &[], at(2)), RunState::Released);
         // the 91st second has started, and DigitalOcean bills it
         assert_eq!(run_spend(&run, &one, at(90_000)).accrued.micros(), 910_000);
+    }
+
+    #[test]
+    fn reservations_fit_exactly_and_never_wrap_or_saturate() {
+        let pending = MachineRecord::pending(
+            Generation::FIRST,
+            &request("0193a2b4-1c2d-7e3f-8a9b-000000000001"),
+            at(0),
+        );
+        let one = entries(&[(&pending, None)]);
+        let mut run = RunRecord {
+            spend_cap: MicroUsd::new(1_200_000),
+            ..run()
+        };
+        assert_eq!(admit(&run, &one, at(0)), Ok(()));
+        run.spend_cap = MicroUsd::new(1_199_999);
+        assert_eq!(
+            admit(&run, &one, at(0)).unwrap_err().code,
+            ErrorCode::SpendCapReached
+        );
+
+        run.spend_cap = MicroUsd::new(u64::MAX);
+        run.price_per_hour = run.spend_cap;
+        run.billing = Billing::PHOENIXNAP;
+        assert_eq!(confirm(&run, &one, at(0)), Ok(()));
+        assert_eq!(
+            admit(&run, &one, at(0)).unwrap_err().code,
+            ErrorCode::SpendCapReached
+        );
     }
 
     #[test]
