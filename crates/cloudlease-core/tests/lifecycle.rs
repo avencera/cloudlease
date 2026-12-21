@@ -25,7 +25,10 @@ use cloudlease_core::{
 use serde::{Deserialize, Serialize};
 
 // the sweep deletes past-ceiling resources before it asks owners, then the unclaimed ones
-fn doom(plan: &SweepPlan<Kind>, replies: &BTreeMap<OwnerId, OwnerReply>) -> Vec<Doomed<Kind>> {
+fn doom(
+    plan: &SweepPlan<Kind>,
+    replies: &BTreeMap<OwnerId, OwnerReply<Kind>>,
+) -> Vec<Doomed<Kind>> {
     let mut doomed = doom_past_ceiling(plan);
     doomed.extend(doom_unclaimed(plan, replies));
     doomed
@@ -607,12 +610,19 @@ fn only_resources_of_leases_their_owner_did_not_end_are_marked_as_orphans() {
     );
 
     // an answer from an owner that predates the field reads as having ended nothing
-    let old: OwnerAnswer = serde_json::from_value(serde_json::json!({
-        "claimed": ["101"],
+    let old: OwnerAnswer<Kind> = serde_json::from_value(serde_json::json!({
+        "claimed": [],
         "busy": [1],
     }))
     .unwrap();
     assert!(old.ended.is_empty());
+    // a mixed-version reply with ambiguous claims must count as an owner failure
+    assert!(
+        serde_json::from_value::<OwnerAnswer<Kind>>(serde_json::json!({
+            "claimed": ["101"], "busy": [1],
+        }))
+        .is_err()
+    );
 }
 
 #[test]
@@ -640,7 +650,7 @@ fn suspect_permits_are_released_only_with_a_complete_inventory_and_an_idle_owner
         owner_id: OwnerId::parse("survivor").unwrap(),
         generation: generation(1),
     }]);
-    let idle = OwnerReply::Answered(OwnerAnswer::default());
+    let idle = OwnerReply::<Kind>::Answered(OwnerAnswer::default());
     let replies = BTreeMap::from([
         (OwnerId::parse("gone").unwrap(), idle.clone()),
         (OwnerId::parse("survivor").unwrap(), idle.clone()),
@@ -725,4 +735,33 @@ fn an_owner_can_revoke_a_lease_once() {
 
     assert_eq!(*reason, ReleaseReason::Revoked);
     assert_eq!(revoked.revoke(at(1_006_000)), revoked);
+}
+
+#[test]
+fn sweep_claims_do_not_cross_kinds_or_generations_with_the_same_id() {
+    let live = leased()
+        .request(Kind::Machine, start())
+        .unwrap()
+        .record_created(Kind::Machine, id("42"), start())
+        .unwrap();
+    let machine = observed("job_1", 1, Kind::Machine, "42");
+    let disk = observed("job_1", 1, Kind::Disk, "42");
+    let stale = observed("job_1", 2, Kind::Machine, "42");
+    let inventory = Inventory {
+        managed: vec![machine, disk.clone(), stale.clone()],
+        unrecognized: vec![],
+        unlisted: vec![],
+    };
+    let sweep = plan(&inventory, &[], start());
+    let reply = answer([&live], &sweep.owners[&owner()], start());
+    let wire = serde_json::to_vec(&reply).unwrap();
+    let replies = BTreeMap::from([(
+        owner(),
+        OwnerReply::Answered(serde_json::from_slice(&wire).unwrap()),
+    )]);
+    let doomed: Vec<_> = doom_unclaimed(&sweep, &replies)
+        .into_iter()
+        .map(|target| target.resource)
+        .collect();
+    assert_eq!(doomed, [disk, stale]);
 }

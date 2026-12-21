@@ -100,7 +100,11 @@ struct OwnerObjects<'a> {
 impl<K: ResourceKind> SweepOwners<K> for OwnerObjects<'_> {
     type Error = CloudleaseError;
 
-    async fn ask(&self, owner: &OwnerId, query: &OwnerQuery<K>) -> CloudleaseResult<OwnerAnswer> {
+    async fn ask(
+        &self,
+        owner: &OwnerId,
+        query: &OwnerQuery<K>,
+    ) -> CloudleaseResult<OwnerAnswer<K>> {
         let Some(namespace) = &self.namespace else {
             return Err(CloudleaseError::Config(format!(
                 "no owner namespace bound as {}",

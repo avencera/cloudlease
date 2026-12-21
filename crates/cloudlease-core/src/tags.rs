@@ -85,7 +85,9 @@ impl Ceiling {
 }
 
 /// The ceiling tag as observed on a provider resource
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
 #[serde(rename_all = "camelCase")]
 pub enum CeilingTag {
     /// No ceiling tag
@@ -146,7 +148,7 @@ impl OwnerTags {
 }
 
 /// A managed tag set as observed on a provider resource
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagedTags<K> {
     /// The owning Durable Object's name

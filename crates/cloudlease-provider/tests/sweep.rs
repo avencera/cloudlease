@@ -78,7 +78,11 @@ struct IdleOwners;
 impl SweepOwners<LatKind> for IdleOwners {
     type Error = Infallible;
 
-    async fn ask(&self, _: &OwnerId, _: &OwnerQuery<LatKind>) -> Result<OwnerAnswer, Infallible> {
+    async fn ask(
+        &self,
+        _: &OwnerId,
+        _: &OwnerQuery<LatKind>,
+    ) -> Result<OwnerAnswer<LatKind>, Infallible> {
         Ok(OwnerAnswer::default())
     }
 }

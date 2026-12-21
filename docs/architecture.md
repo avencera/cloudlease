@@ -75,7 +75,8 @@ cache step timings and estimated cost per successful job.
 - Leases end when released, when a heartbeat is missed, at the hard deadline, or when
   the owner revokes them.
 - The **sweep** lists every resource carrying the managed tag and asks each owner object
-  which ones a live lease of the same generation claims. Anything not claimed is deleted.
+  which resources a live lease claims. The reply identifies each resource by its ID
+  and tags. A claim cannot protect another kind or generation with the same ID.
   An owner object with no record of the resource claims nothing. An owner whose call
   fails or times out is not counted as claiming nothing, so it keeps its resources until
   the next sweep. A resource past its `until` ceiling tag is deleted before any owner is

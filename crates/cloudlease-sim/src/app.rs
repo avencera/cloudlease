@@ -367,7 +367,7 @@ impl SweepOwners<MachineKind> for SimOwners {
         &self,
         owner: &OwnerId,
         query: &OwnerQuery<MachineKind>,
-    ) -> Result<OwnerAnswer, CallError> {
+    ) -> Result<OwnerAnswer<MachineKind>, CallError> {
         let (there, back) = {
             let mut world = self.sim.borrow_mut();
             (world.object_latency(), world.object_latency())
