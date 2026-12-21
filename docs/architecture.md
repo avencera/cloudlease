@@ -58,6 +58,8 @@ cache step timings and estimated cost per successful job.
 
 ## Lifetime rules
 
+See the [formal checks](formal/README.md) for lease, cleanup, capacity and spend bounds.
+
 - A **lease** has a heartbeat deadline and a hard deadline. Clients extend it with
   `heartbeat` (sequenced) or `renew` (unsequenced), and neither can pass the hard
   deadline. The first heartbeat may be given a boot grace, and the hard deadline can be
