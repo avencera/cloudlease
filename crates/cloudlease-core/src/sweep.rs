@@ -30,7 +30,7 @@ use crate::{
 };
 
 /// A provider resource with an exact managed tag set
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Observed<K> {
     /// The provider ID
@@ -109,15 +109,14 @@ pub struct OwnerQuery<K> {
 }
 
 /// One owner's answer to an [`OwnerQuery`]
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OwnerAnswer {
-    /// IDs a live lease of this owner keeps
-    ///
-    /// The Worker reply carries only IDs. A claim protects every matching ID in this
-    /// owner's query for this sweep, even across kinds or generations. Resources that
-    /// reached their ceiling are handled before the query.
-    pub claimed: BTreeSet<ResourceId>,
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "K: Ord + DeserializeOwned")
+)]
+pub struct OwnerAnswer<K> {
+    /// Exact observations a live lease claims, since provider IDs can repeat across kinds
+    pub claimed: BTreeSet<Observed<K>>,
     /// Queried generations that are not yet confirmed gone
     pub busy: BTreeSet<Generation>,
     /// Queried generations whose lease the owner ended: still releasing, or released after
@@ -131,6 +130,16 @@ pub struct OwnerAnswer {
     pub ended: BTreeSet<Generation>,
 }
 
+impl<K> Default for OwnerAnswer<K> {
+    fn default() -> Self {
+        Self {
+            claimed: BTreeSet::new(),
+            busy: BTreeSet::new(),
+            ended: BTreeSet::new(),
+        }
+    }
+}
+
 /// Answers a sweep query from an owner's holdings
 ///
 /// A generation is busy while it is leased or still releasing, since its owner may yet
@@ -142,7 +151,7 @@ pub fn answer<'a, K: ResourceKind>(
     holdings: impl IntoIterator<Item = &'a Holding<K>>,
     query: &OwnerQuery<K>,
     now: UnixMillis,
-) -> OwnerAnswer {
+) -> OwnerAnswer<K> {
     let holdings: Vec<_> = holdings.into_iter().collect();
     let claimed = query
         .resources
@@ -152,7 +161,7 @@ pub fn answer<'a, K: ResourceKind>(
                 .iter()
                 .any(|holding| holding.claims(&resource.id, &resource.tags, now))
         })
-        .map(|resource| resource.id.clone())
+        .cloned()
         .collect();
     let reported = |keep: &dyn Fn(&Holding<K>) -> bool| -> BTreeSet<Generation> {
         query
@@ -236,9 +245,9 @@ const fn empty_query<K>(listed_at: UnixMillis) -> OwnerQuery<K> {
 
 /// An owner's reply, or the lack of one
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum OwnerReply {
+pub enum OwnerReply<K> {
     /// The owner answered
-    Answered(OwnerAnswer),
+    Answered(OwnerAnswer<K>),
     /// The owner could not be reached or failed; its resources are kept this round
     Failed,
 }
@@ -284,7 +293,7 @@ pub fn doom_past_ceiling<K: ResourceKind>(plan: &SweepPlan<K>) -> Vec<Doomed<K>>
 #[must_use]
 pub fn doom_unclaimed<K: ResourceKind>(
     plan: &SweepPlan<K>,
-    replies: &BTreeMap<OwnerId, OwnerReply>,
+    replies: &BTreeMap<OwnerId, OwnerReply<K>>,
 ) -> Vec<Doomed<K>> {
     plan.owners
         .iter()
@@ -293,7 +302,7 @@ pub fn doom_unclaimed<K: ResourceKind>(
             query
                 .resources
                 .iter()
-                .filter(|resource| !answer.claimed.contains(&resource.id))
+                .filter(|resource| !answer.claimed.contains(*resource))
                 .map(|resource| Doomed {
                     resource: resource.clone(),
                     reason: DoomReason::Unclaimed,
@@ -307,15 +316,15 @@ pub fn doom_unclaimed<K: ResourceKind>(
 /// When true the delete is the owner's own cleanup racing the sweep; when false the resource
 /// is an orphan, outlived a lease its owner did not end, or its owner did not answer.
 #[must_use]
-pub fn owner_ended<K>(replies: &BTreeMap<OwnerId, OwnerReply>, resource: &Observed<K>) -> bool {
+pub fn owner_ended<K>(replies: &BTreeMap<OwnerId, OwnerReply<K>>, resource: &Observed<K>) -> bool {
     answer_of(replies, &resource.tags.owner)
         .is_some_and(|answer| answer.ended.contains(&resource.tags.generation))
 }
 
-fn answer_of<'a>(
-    replies: &'a BTreeMap<OwnerId, OwnerReply>,
+fn answer_of<'a, K>(
+    replies: &'a BTreeMap<OwnerId, OwnerReply<K>>,
     owner: &OwnerId,
-) -> Option<&'a OwnerAnswer> {
+) -> Option<&'a OwnerAnswer<K>> {
     match replies.get(owner) {
         Some(OwnerReply::Answered(answer)) => Some(answer),
         Some(OwnerReply::Failed) | None => None,
@@ -328,11 +337,11 @@ fn answer_of<'a>(
 /// generation survived the sweep, and its owner answered without marking the generation
 /// busy.
 #[must_use]
-pub fn releasable_permits(
+pub fn releasable_permits<K>(
     inventory_complete: bool,
     permits: &[Permit],
     survivors: &BTreeSet<PermitKey>,
-    replies: &BTreeMap<OwnerId, OwnerReply>,
+    replies: &BTreeMap<OwnerId, OwnerReply<K>>,
 ) -> Vec<Permit> {
     if !inventory_complete {
         return Vec::new();

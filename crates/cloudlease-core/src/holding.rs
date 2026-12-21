@@ -223,12 +223,11 @@ struct Ended {
     creates_until: CreateDeadline,
 }
 
-impl Ended {
-    /// Returns when an empty tag search first proves a requested create made nothing
-    fn tag_search_settles_at(self) -> UnixMillis {
-        self.since
-            .max(self.creates_until.at())
-            .saturating_add(TAG_SEARCH_SETTLE)
+impl TagSearch {
+    fn settled_from(self, since: UnixMillis) -> bool {
+        since
+            .checked_add(TAG_SEARCH_SETTLE)
+            .is_some_and(|at| self.sent >= at)
     }
 }
 
@@ -439,7 +438,7 @@ impl<K: ResourceKind> Holding<K> {
         }
     }
 
-    /// Removes a target the provider reported absent
+    /// Removes a known ID the provider reported absent
     pub fn confirm_gone(
         &self,
         target: &DeleteTarget<K>,
@@ -464,7 +463,7 @@ impl<K: ResourceKind> Holding<K> {
         let (ended, _) = self.releasing("confirm a deletion for")?;
         // a resource with a recorded ID was created while the lease was live, so only the
         // provider's read lag since then matters, not any create still requested
-        if read.sent < ended.since.saturating_add(TAG_SEARCH_SETTLE) {
+        if !read.settled_from(ended.since) {
             return Ok(None);
         }
 
@@ -485,7 +484,7 @@ impl<K: ResourceKind> Holding<K> {
     ) -> Result<Option<Self>, HoldingError> {
         let (ended, deletes) = self.releasing("resolve a tagged deletion for")?;
         let found: Vec<_> = found.into_iter().collect();
-        if found.is_empty() && search.sent < ended.tag_search_settles_at() {
+        if found.is_empty() && !search.settled_from(ended.since.max(ended.creates_until.at())) {
             return Ok(None);
         }
 

@@ -68,6 +68,8 @@ cloudlease report github --since 7d --provider gcp
 
 ## Development
 
+The [formal checks](docs/formal/README.md) cover lease recovery, capacity and spend limits.
+
 The [architecture guide](docs/architecture.md) explains how leases expire,
 how the sweep finds resources, and [how to build a Worker](docs/architecture.md#wiring-an-app).
 See [queue compatibility](docs/architecture.md#queue-compatibility) if you’re

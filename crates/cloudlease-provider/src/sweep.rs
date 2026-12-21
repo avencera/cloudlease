@@ -231,7 +231,7 @@ pub trait SweepOwners<K> {
         &self,
         owner: &OwnerId,
         query: &OwnerQuery<K>,
-    ) -> impl Future<Output = Result<OwnerAnswer, Self::Error>>;
+    ) -> impl Future<Output = Result<OwnerAnswer<K>, Self::Error>>;
 }
 
 /// The capacity gate as the sweep uses it

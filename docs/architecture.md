@@ -58,10 +58,14 @@ cache step timings and estimated cost per successful job.
 
 ## Lifetime rules
 
+See the [formal checks](formal/README.md) for lease, cleanup, capacity and spend bounds.
+
 - A **lease** has a heartbeat deadline and a hard deadline. Clients extend it with
   `heartbeat` (sequenced) or `renew` (unsequenced), and neither can pass the hard
   deadline. The first heartbeat may be given a boot grace, and the hard deadline can be
   capped (`not_after`) by a run deadline.
+  Heartbeat timeouts, boot grace periods and permit lifetimes must be at least
+  one millisecond, the smallest unit the lease clock can measure.
 - A **holding** is one owner generation's resources. It moves from `leased` to `releasing`
   to `released`. It leaves `releasing` only after the provider reports every resource
   absent, deleting in rank order (a Latitude.sh server before the user data record it
@@ -71,11 +75,13 @@ cache step timings and estimated cost per successful job.
   requested: it sends nothing from then on, and in a Worker the request in flight is
   aborted. An empty tag search counts as absence only when it was sent two minutes or
   more after the later of the lease's end and that give-up time, so a create still in
-  flight is not missed.
+  flight is not missed. A read by ID cannot clear a tagged target. Both types
+  of confirmation require the lowest pending rank.
 - Leases end when released, when a heartbeat is missed, at the hard deadline, or when
   the owner revokes them.
 - The **sweep** lists every resource carrying the managed tag and asks each owner object
-  which ones a live lease of the same generation claims. Anything not claimed is deleted.
+  which resources a live lease claims. The reply identifies each resource by its ID
+  and tags. A claim cannot protect another kind or generation with the same ID.
   An owner object with no record of the resource claims nothing. An owner whose call
   fails or times out is not counted as claiming nothing, so it keeps its resources until
   the next sweep. A resource past its `until` ceiling tag is deleted before any owner is
@@ -86,6 +92,9 @@ cache step timings and estimated cost per successful job.
   the owner's own cleanup racing the sweep; every other delete, including a resource still
   listed after its owner confirmed it gone, is reported with `ownerEnded: false`, which apps
   use to alert on orphans.
+- A run reserves the minimum charge for each pending request. A new request
+  can use the last available unit of spend. It cannot exceed the cap, even
+  when the sum of reservations would overflow.
 - **Capacity permits** count against a global limit until the owner proves its resources
   absent. A permit takes one unit by default; a gate that caps spend weighs each permit by
   its price, such as cents per hour. A suspect permit is released only by a sweep whose

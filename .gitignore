@@ -14,3 +14,5 @@ _scratch/
 /infra/**/*.tfstate.*
 /infra/**/terraform.tfvars
 /infra/**/*.plan
+
+/docs/formal/lean/.lake/

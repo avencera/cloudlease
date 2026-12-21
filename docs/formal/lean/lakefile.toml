@@ -1,0 +1,6 @@
+name = "Cloudlease"
+defaultTargets = ["Cloudlease"]
+
+[[lean_lib]]
+name = "Cloudlease"
+roots = ["LeaseBounds", "HoldingLifecycle", "CapacitySpendBounds", "Axioms"]

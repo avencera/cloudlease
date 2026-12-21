@@ -54,6 +54,9 @@ pub enum DeletesError {
     /// The target belongs to a later rank than the one being deleted
     #[error("a lower-rank resource must be confirmed gone first")]
     RankNotReady,
+    /// An ID read cannot prove that a tagged target is gone
+    #[error("a tagged target requires a tag search")]
+    TagSearchRequired,
 }
 
 /// A non-empty set of resources that still have to be confirmed gone
@@ -97,13 +100,21 @@ impl<K: ResourceKind> PendingDeletes<K> {
             .collect()
     }
 
-    /// Removes a target the provider reported absent, returning `None` once nothing is left
-    pub fn confirm_gone(&self, target: &DeleteTarget<K>) -> Result<Option<Self>, DeletesError> {
+    fn ensure_ready(&self, target: &DeleteTarget<K>) -> Result<(), DeletesError> {
         if !self.0.contains(target) {
             return Err(DeletesError::UnknownTarget);
         }
         if target.kind().delete_rank() != self.current_rank() {
             return Err(DeletesError::RankNotReady);
+        }
+        Ok(())
+    }
+
+    /// Removes a known ID the provider reported absent, returning `None` once nothing is left
+    pub fn confirm_gone(&self, target: &DeleteTarget<K>) -> Result<Option<Self>, DeletesError> {
+        self.ensure_ready(target)?;
+        if matches!(target, DeleteTarget::Tagged { .. }) {
+            return Err(DeletesError::TagSearchRequired);
         }
 
         let mut remaining = self.0.clone();
@@ -121,9 +132,7 @@ impl<K: ResourceKind> PendingDeletes<K> {
         found: impl IntoIterator<Item = ResourceId>,
     ) -> Result<Option<Self>, DeletesError> {
         let tagged = DeleteTarget::Tagged { kind };
-        if !self.0.contains(&tagged) {
-            return Err(DeletesError::UnknownTarget);
-        }
+        self.ensure_ready(&tagged)?;
 
         let mut remaining = self.0.clone();
         remaining.remove(&tagged);

@@ -1,17 +1,19 @@
 //! Permit release when provider collections share an ID
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     convert::Infallible,
-    future::Future,
+    future::{Future, poll_fn},
     task::{Context, Poll, Waker},
     time::Duration,
 };
 
 use cloudlease_core::{
     capacity::{Permit, PermitStatus, PermitUnits, ReleaseRequest},
-    ids::{Generation, OwnerId, PermitId, ResourceId},
-    sweep::{Inventory, Observed, OwnerAnswer, OwnerQuery},
+    holding::Holding,
+    ids::{Generation, LeaseId, OwnerId, PermitId, ResourceId},
+    lease::{Lease, LeasePolicy},
+    sweep::{Inventory, Observed, OwnerAnswer, OwnerQuery, answer},
     tags::{CeilingTag, ManagedTags, OwnerTags},
     time::UnixMillis,
 };
@@ -25,7 +27,7 @@ use cloudlease_provider::{
 };
 
 struct Provider {
-    resources: [Observed<LatKind>; 2],
+    resources: Vec<Observed<LatKind>>,
     refuse_record: bool,
 }
 
@@ -49,7 +51,7 @@ impl CloudProvider for Provider {
 
     async fn inventory(&self) -> ProviderResult<Inventory<LatKind>> {
         Ok(Inventory {
-            managed: self.resources.to_vec(),
+            managed: self.resources.clone(),
             unrecognized: vec![],
             unlisted: vec![],
         })
@@ -78,7 +80,11 @@ struct IdleOwners;
 impl SweepOwners<LatKind> for IdleOwners {
     type Error = Infallible;
 
-    async fn ask(&self, _: &OwnerId, _: &OwnerQuery<LatKind>) -> Result<OwnerAnswer, Infallible> {
+    async fn ask(
+        &self,
+        _: &OwnerId,
+        _: &OwnerQuery<LatKind>,
+    ) -> Result<OwnerAnswer<LatKind>, Infallible> {
         Ok(OwnerAnswer::default())
     }
 }
@@ -140,7 +146,7 @@ fn observed(kind: LatKind, permit: &Permit) -> Observed<LatKind> {
 
 fn check_releases(permits: Vec<Permit>, refuse_record: bool, expected: &[&str]) {
     let provider = Provider {
-        resources: [
+        resources: vec![
             observed(LatKind::Server, &permits[0]),
             observed(LatKind::UserData, permits.last().unwrap()),
         ],
@@ -205,4 +211,96 @@ fn both_owners_recover_their_permits_when_both_resources_are_gone() {
 #[test]
 fn one_owner_recovers_its_permit_when_both_resources_are_gone() {
     check_releases(vec![suspect("a", 1)], false, &["permit-a"]);
+}
+
+struct OverlappingQueries {
+    live: Holding<LatKind>,
+    pause_first: Cell<bool>,
+}
+
+impl SweepOwners<LatKind> for OverlappingQueries {
+    type Error = Infallible;
+
+    async fn ask(
+        &self,
+        _: &OwnerId,
+        query: &OwnerQuery<LatKind>,
+    ) -> Result<OwnerAnswer<LatKind>, Infallible> {
+        poll_fn(|cx| {
+            if self.pause_first.replace(false) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(answer([&self.live], query, query.listed_at)))
+        })
+        .await
+    }
+}
+
+#[test]
+fn overlapping_sweeps_only_return_the_old_generations_permit() {
+    let old = suspect("a", 1);
+    let current = Permit {
+        permit_id: PermitId::parse("new").unwrap(),
+        ..suspect("a", 2)
+    };
+    let now = UnixMillis::new(1000).unwrap();
+    let policy = LeasePolicy::new(Duration::from_secs(10), Duration::from_secs(60)).unwrap();
+    let lease = Lease::start(LeaseId::parse("lease").unwrap(), &policy, now, None).unwrap();
+    let record = observed(LatKind::UserData, &current);
+    let live = Holding::leased(current.owner_id.clone(), current.generation, lease)
+        .request(LatKind::UserData, now)
+        .unwrap()
+        .record_created(LatKind::UserData, record.id.clone(), now)
+        .unwrap();
+    let owners = OverlappingQueries {
+        live,
+        pause_first: Cell::new(true),
+    };
+    let first = Provider {
+        resources: vec![observed(LatKind::Server, &old), record.clone()],
+        refuse_record: true,
+    };
+    let second = Provider {
+        resources: vec![record],
+        refuse_record: true,
+    };
+    let gate = Gate {
+        permits: vec![old.clone(), current],
+        releases: RefCell::default(),
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut earlier = std::pin::pin!(run_sweep(
+        &first,
+        &Clock,
+        &owners,
+        Some(&gate),
+        ConfirmPolicy::default(),
+        now
+    ));
+    assert!(earlier.as_mut().poll(&mut cx).is_pending());
+
+    // the server disappeared while the first sweep was waiting for its owner
+    let mut later = std::pin::pin!(run_sweep(
+        &second,
+        &Clock,
+        &owners,
+        Some(&gate),
+        ConfirmPolicy::default(),
+        now
+    ));
+    let Poll::Ready(Ok(newer)) = later.as_mut().poll(&mut cx) else {
+        panic!("second sweep must finish first")
+    };
+    assert!(newer.deletes.is_empty());
+    assert_eq!(newer.released_permits, std::slice::from_ref(&old.permit_id));
+    let Poll::Ready(Ok(older)) = earlier.as_mut().poll(&mut cx) else {
+        panic!("first sweep must resume")
+    };
+    assert_eq!(older.deletes.len(), 1);
+    assert_eq!(older.deletes[0].report.resource, first.resources[0]);
+    assert_eq!(
+        *gate.releases.borrow(),
+        [old.permit_id.clone(), old.permit_id]
+    );
 }
