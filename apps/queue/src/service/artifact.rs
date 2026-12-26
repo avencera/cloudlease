@@ -61,7 +61,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
                 ArtifactAccessTerminalReason::LeaseLost,
             );
         }
-        if queue.request.deadline_unix_seconds <= self.now
+        if queue.policy.deadline_unix_seconds <= self.now
             || queue.state == QueueState::DeadlineExceeded
         {
             return self.terminal(
@@ -113,14 +113,14 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
             );
         }
 
-        let Some(issuer_id) = queue.protocol.artifact_access.issuer_id() else {
+        let Some(issuer_id) = queue.policy.protocol.artifact_access.issuer_id() else {
             return self.terminal(
                 request,
                 request_digest,
                 ArtifactAccessTerminalReason::Undeclared,
             );
         };
-        if !queue.protocol.is_v3()
+        if !queue.policy.protocol.is_v3()
             || !unit
                 .artifact_access_specs
                 .iter()
@@ -145,7 +145,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
             .saturating_add(ARTIFACT_ACCESS_MAX_SECONDS)
             .min(lease.expires_at)
             .min(request.spec.not_after_unix_seconds())
-            .min(queue.request.deadline_unix_seconds);
+            .min(queue.policy.deadline_unix_seconds);
         if expires_at_unix_seconds <= self.now {
             return self.terminal(
                 request,

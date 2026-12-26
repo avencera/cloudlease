@@ -31,8 +31,8 @@ use thiserror::Error;
 
 use crate::authority::{QueueAuthority, requires_operator};
 use crate::store::{
-    LeaseRow, MutationOperation, MutationRow, NewUnitEvent, QueueRow, QueueStore, StoreError,
-    UnitRow, WorkerLogRow, WorkerRow, WorkerTelemetryRow,
+    LeaseRow, MutationOperation, MutationRow, NewUnitEvent, QueuePolicy, QueueRow, QueueStore,
+    StoreError, UnitRow, WorkerLogRow, WorkerRow, WorkerTelemetryRow,
 };
 
 pub use artifact::{ArtifactAccessAuthorization, ArtifactAccessAuthorizationPlan};
@@ -188,6 +188,15 @@ impl<'a, S: QueueStore + ?Sized> QueueService<'a, S> {
     fn require_owned_unit(&self, unit_id: &WorkUnitId) -> Result<UnitRow, ServiceError> {
         self.store
             .unit(unit_id)?
+            .ok_or(ServiceError::Corrupt("lease references a missing unit"))
+    }
+
+    fn require_unit_lease(
+        &self,
+        lease: &LeaseRow,
+    ) -> Result<crate::store::UnitLease, ServiceError> {
+        self.store
+            .unit_lease(&lease.unit_id)?
             .ok_or(ServiceError::Corrupt("lease references a missing unit"))
     }
 
@@ -419,12 +428,10 @@ impl<'a, S: QueueStore + ?Sized> QueueService<'a, S> {
         if lease.status != crate::store::LeaseStatus::Active {
             return Ok(());
         }
-        let mut unit = self.require_owned_unit(&lease.unit_id)?;
+        let unit = self.require_unit_lease(lease)?;
         if unit.active_lease_id == Some(lease.lease_id) {
-            unit.state = WorkUnitState::Cancelled;
-            unit.active_lease_id = None;
-            unit.updated_at = self.now;
-            self.store.put_unit(&unit)?;
+            self.store
+                .cancel_unit(&lease.unit_id, lease.lease_id, self.now)?;
         }
         lease.status = crate::store::LeaseStatus::Cancelled;
         lease.failure_reason = Some(reason.to_owned());
@@ -440,7 +447,7 @@ impl<'a, S: QueueStore + ?Sized> QueueService<'a, S> {
     }
 
     /// Computes the expiry of a lease issued or renewed now
-    fn lease_expiry(&self, request: &QueueRequest) -> Result<i64, ServiceError> {
+    fn lease_expiry(&self, request: &QueuePolicy) -> Result<i64, ServiceError> {
         let expiry = self
             .now
             .checked_add(i64::from(request.lease_duration_seconds.get()))
@@ -485,7 +492,7 @@ impl<'a, S: QueueStore + ?Sized> QueueService<'a, S> {
     }
 
     /// Returns the window within which a worker observation counts as fresh
-    fn freshness_window(request: &QueueRequest) -> i64 {
+    fn freshness_window(request: &QueuePolicy) -> i64 {
         i64::from(request.lease_duration_seconds.get()) * FRESHNESS_LEASE_MULTIPLIER
     }
 }

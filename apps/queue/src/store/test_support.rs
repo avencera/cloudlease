@@ -7,21 +7,22 @@
 use std::{cmp::Reverse, collections::BTreeMap};
 
 use cloudlease_queue::{
-    LeaseId, MutationId, WorkUnitEvent, WorkUnitId, WorkUnitState, WorkerCredentialHash, WorkerId,
+    LeaseId, MutationId, QueueClaimMode, QueueRequest, QueueState, RequestDigest, WorkUnitEvent,
+    WorkUnitId, WorkUnitState, WorkerCredentialHash, WorkerId,
 };
 
 use super::{
     CompletedUnitResultHeader, CompletedUnitResultRow, LeaseRow, LeaseStatus,
     ManagedWorkerAdmissionRow, ManagedWorkerLeaseActivity, MutationOperation, MutationRow,
-    NewUnitEvent, QueueRow, QueueStore, StoreError, UnitRow, UnitStats, UnitSummaryLeaseRow,
-    UnitSummaryRow, WorkerAdmissionRow, WorkerLeaseStats, WorkerLogRow, WorkerRow,
-    WorkerTelemetryRow,
+    NewUnitEvent, QueueControlRow, QueueRow, QueueStore, QueueWorkerSource, StoreError, UnitLease,
+    UnitRow, UnitStats, UnitSummaryLeaseRow, UnitSummaryRow, WorkerAdmissionRow, WorkerLeaseStats,
+    WorkerLogRow, WorkerRow, WorkerTelemetryRow,
 };
 
 /// Durable queue state held in memory for one queue
 #[derive(Default)]
 pub struct MemoryQueueStore {
-    queue: Option<QueueRow>,
+    queue: Option<(QueueRow, QueueRequest)>,
     units: BTreeMap<WorkUnitId, UnitRow>,
     leases: BTreeMap<LeaseId, LeaseRow>,
     mutations: BTreeMap<MutationId, MutationRow>,
@@ -65,11 +66,46 @@ impl MemoryQueueStore {
 
 impl QueueStore for MemoryQueueStore {
     fn queue(&self) -> Result<Option<QueueRow>, StoreError> {
-        Ok(self.queue.clone())
+        Ok(self.queue.as_ref().map(|(row, _)| row.clone()))
+    }
+
+    fn create_queue(
+        &mut self,
+        request: &QueueRequest,
+        digest: RequestDigest,
+        source: &QueueWorkerSource,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let row = QueueRow {
+            queue_id: request.queue_id.clone(),
+            request_digest: digest,
+            policy: request.into(),
+            controls: QueueControlRow {
+                max_active_leases: request.max_active_leases,
+                claim_mode: QueueClaimMode::Open,
+            },
+            state: QueueState::Active,
+            worker_source: source.clone(),
+            created_at: now,
+            updated_at: now,
+        };
+        self.queue = Some((row, request.clone()));
+        Ok(())
+    }
+
+    fn queue_request(&self, queue: &QueueRow) -> Result<QueueRequest, StoreError> {
+        self.queue
+            .as_ref()
+            .filter(|(row, _)| row.request_digest == queue.request_digest)
+            .map(|(_, request)| request.clone())
+            .ok_or(StoreError::Corrupt("missing queue request"))
     }
 
     fn put_queue(&mut self, queue: &QueueRow) -> Result<(), StoreError> {
-        self.queue = Some(queue.clone());
+        self.queue
+            .as_mut()
+            .ok_or(StoreError::Corrupt("missing queue"))?
+            .0 = queue.clone();
         Ok(())
     }
 
@@ -81,8 +117,65 @@ impl QueueStore for MemoryQueueStore {
         Ok(self.ordered_units())
     }
 
+    fn unit_lease(&self, id: &WorkUnitId) -> Result<Option<UnitLease>, StoreError> {
+        Ok(self.units.get(id).map(UnitLease::from))
+    }
+
+    fn cancel_unit(&mut self, id: &WorkUnitId, lease: LeaseId, now: i64) -> Result<(), StoreError> {
+        if let Some(unit) = self
+            .units
+            .get_mut(id)
+            .filter(|unit| unit.active_lease_id == Some(lease))
+        {
+            unit.state = WorkUnitState::Cancelled;
+            unit.active_lease_id = None;
+            unit.updated_at = now;
+        }
+        Ok(())
+    }
+
+    fn remaining_progress(&self) -> Result<u64, StoreError> {
+        Ok(self
+            .units
+            .values()
+            .map(|unit| {
+                let total = unit.progress_total.map_or(0, |n| n.get());
+                match unit.state {
+                    WorkUnitState::Pending => total,
+                    WorkUnitState::Leased => {
+                        let completed = unit
+                            .active_lease_id
+                            .and_then(|id| self.leases.get(&id))
+                            .filter(|lease| lease.status == LeaseStatus::Active)
+                            .map_or(0, |lease| lease.progress_completed);
+                        total.saturating_sub(completed)
+                    }
+                    _ => 0,
+                }
+            })
+            .fold(0, u64::saturating_add))
+    }
+
     fn unit_stats(&self) -> Result<Vec<UnitStats>, StoreError> {
-        Ok(self.ordered_units().iter().map(UnitStats::from).collect())
+        let mut groups = Vec::<UnitStats>::new();
+        for unit in self.units.values() {
+            let group = match groups.iter_mut().find(|group| group.state == unit.state) {
+                Some(group) => group,
+                None => {
+                    groups.push(UnitStats {
+                        state: unit.state,
+                        count: 0,
+                        attempt_count: 0,
+                        reschedule_count: 0,
+                    });
+                    groups.last_mut().unwrap()
+                }
+            };
+            group.count += 1;
+            group.attempt_count += unit.attempt_count;
+            group.reschedule_count += unit.attempt_count.saturating_sub(1);
+        }
+        Ok(groups)
     }
 
     fn unit_summary_page(

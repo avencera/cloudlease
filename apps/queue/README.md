@@ -42,6 +42,16 @@ the admin token, the operator token, or a worker credential.
 refuses an operator requeue with `queue_closed`, since its pool has drained for good and the
 queue admits only that pool's workers.
 
+An empty claim refreshes worker liveness. Workers can check the queue summary
+to distinguish an idle queue from a terminal one without a separate heartbeat.
+
+Each queue object checks its schema once per instance. The first check on an
+older queue extracts the immutable policy from the stored request. Renewals
+use that policy and the unit's ownership and progress fields. Only assignments
+and definition reads need the full request. SQLite groups unit counts by state
+and computes remaining work only when the queue has a progress unit and a
+fresh rate.
+
 ## Managed Vast.ai workers
 
 Each launch takes a new holding generation and:

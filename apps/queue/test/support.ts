@@ -4,6 +4,7 @@
 import {
   createExecutionContext,
   createScheduledController,
+  evictDurableObject,
   runDurableObjectAlarm,
   runInDurableObject,
   SELF,
@@ -183,7 +184,11 @@ export async function storeAsLegacyV2(queueId: string): Promise<void> {
     const request = JSON.parse(row.request as string) as Record<string, unknown>;
     delete request.protocol;
     state.storage.sql.exec("UPDATE queue SET request = ?, protocol = NULL", JSON.stringify(request));
+    // exercise the migration from a queue without a separate policy
+    state.storage.sql.exec("DROP TABLE queue_policy");
+    state.storage.sql.exec("DELETE FROM schema_migrations WHERE version = 8");
   });
+  await evictDurableObject(stub);
 }
 
 // sends one work action, as raw text so a completion's result bytes stay exact

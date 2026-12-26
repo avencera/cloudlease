@@ -81,6 +81,17 @@ fn a_claim_mutation_whose_lease_ended_reports_the_lost_lease() {
 }
 
 #[test]
+fn an_empty_claim_refreshes_the_idle_worker() {
+    let mut harness = Harness::new(1);
+    harness.claim("busy", 1).unwrap();
+    harness.register("idle", 2);
+    assert!(harness.at(NOW + 5).claim("idle", 3).is_none());
+    let contact = harness.store.worker(&worker("idle")).unwrap().unwrap();
+    assert_eq!(contact.last_seen_at, NOW + 5);
+    assert_eq!(contact.last_mutation_id, mutation(3));
+}
+
+#[test]
 fn claims_stop_at_the_active_lease_ceiling_and_when_the_queue_ends() {
     let mut harness = Harness::with_request(units(3), |request| {
         request.max_active_leases = MaximumActiveLeases::new(1).unwrap();

@@ -30,7 +30,10 @@ use crate::{
         ArtifactAccessAuthorization, QueueService, ServiceError,
         init::{QueueInitialization, QueueReservation},
     },
-    store::{QueueRow, QueueStore, sqlite::SqliteQueueStore},
+    store::{
+        QueueRow, QueueStore,
+        sqlite::{QueueSchema, SqliteQueueStore},
+    },
     unix_seconds,
     wire::{
         BootstrapExchangeRequest, BootstrapExchangeResponse, ManagedPoolReconcileRequest,
@@ -58,11 +61,16 @@ const ARTIFACT_ISSUER_BINDING: &str = "ARTIFACT_ISSUER";
 pub struct QueueDurableObject {
     state: State,
     env: Env,
+    schema: QueueSchema,
 }
 
 impl DurableObject for QueueDurableObject {
     fn new(state: State, env: Env) -> Self {
-        Self { state, env }
+        Self {
+            state,
+            env,
+            schema: QueueSchema::default(),
+        }
     }
 
     async fn fetch(&self, request: Request) -> Result<Response> {
@@ -165,7 +173,7 @@ impl QueueDurableObject {
         match store.queue() {
             Ok(Some(queue)) => Response::from_json(&QueueProtocolVersion {
                 queue_id: queue.queue_id,
-                version: queue.protocol.version,
+                version: queue.policy.protocol.version,
             }),
             Ok(None) => route_error(404, "queue_not_found", "queue does not exist"),
             Err(error) => route_failure(&ServiceError::Store(error)),
@@ -215,17 +223,20 @@ impl QueueDurableObject {
             Ok(None) => return route_error(404, "queue_not_found", "queue does not exist"),
             Err(error) => return route_failure(&ServiceError::Store(error)),
         };
-        let request_digest_matches = queue
-            .request
+        let request = match store.queue_request(&queue) {
+            Ok(request) => request,
+            Err(error) => return route_failure(&ServiceError::Store(error)),
+        };
+        let request_digest_matches = request
             .request_digest()
             .is_ok_and(|digest| digest == queue.request_digest);
-        if queue.request.validate().is_err() || !request_digest_matches {
+        if request.validate().is_err() || !request_digest_matches {
             return route_failure(&ServiceError::Corrupt(
                 "stored queue request identity is invalid",
             ));
         }
         Response::from_json(&QueueDefinition {
-            request: queue.request,
+            request,
             request_digest: queue.request_digest,
         })
     }
@@ -607,7 +618,7 @@ impl QueueDurableObject {
                 false,
             );
         };
-        if request_version != queue.protocol.version {
+        if request_version != queue.policy.protocol.version {
             return protocol_error_for_version(
                 Some(request_version),
                 400,
@@ -622,6 +633,8 @@ impl QueueDurableObject {
             // live lease with nothing scheduled to reap it
             self.reconcile_alarm(Some(predicted_alarm(&queue, now)), AlarmUpdate::OnlyEarlier)
                 .await?;
+            // cancellation or a control change can commit while the alarm is armed
+            store = self.open();
         }
         if let WorkAction::ResolveArtifactAccess(resolve) = action {
             return self
@@ -629,7 +642,7 @@ impl QueueDurableObject {
                     &mut store,
                     resolve,
                     queue_authority,
-                    queue.protocol.version,
+                    queue.policy.protocol.version,
                     now,
                 )
                 .await;
@@ -637,10 +650,10 @@ impl QueueDurableObject {
         let result = match QueueService::new(&mut store, now).execute(action, queue_authority) {
             Ok(result) => result,
             Err(error) => {
-                return protocol_failure_for_version(Some(queue.protocol.version), &error);
+                return protocol_failure_for_version(Some(queue.policy.protocol.version), &error);
             }
         };
-        let response = WorkProtocolResponse::for_version(queue.protocol.version, result)
+        let response = WorkProtocolResponse::for_version(queue.policy.protocol.version, result)
             .map_err(|error| worker::Error::RustError(error.to_string()))?;
         Response::from_json(&response)
     }
@@ -835,7 +848,7 @@ impl QueueDurableObject {
             }
             Err(error) => return handshake_failure_for_version(handshake.version, &error.into()),
         };
-        if handshake.version != queue.protocol.version {
+        if handshake.version != queue.policy.protocol.version {
             return handshake_error_for_version(
                 handshake.version,
                 400,
@@ -870,7 +883,7 @@ impl QueueDurableObject {
         self.reconcile_alarm(Some(now.saturating_add(60)), AlarmUpdate::OnlyEarlier)
             .await?;
         let accepted =
-            match QueueService::new(&mut store, now).handshake(&handshake, credential_hash) {
+            match QueueService::new(&mut self.open(), now).handshake(&handshake, credential_hash) {
                 Ok(accepted) => accepted,
                 Err(error) => return handshake_failure_for_version(handshake.version, &error),
             };
@@ -895,7 +908,7 @@ impl QueueDurableObject {
 
     /// Binds this object's storage without creating anything in it
     fn open(&self) -> SqliteQueueStore {
-        SqliteQueueStore::open(self.state.storage().sql())
+        self.schema.open(self.state.storage().sql())
     }
 
     /// Opens storage and adds current tables only when the object already owns a queue
@@ -995,8 +1008,8 @@ fn create_queue(
 /// early. Firing early is harmless: the alarm handler reconciles the exact
 /// target afterwards and reaping is driven by durable conditions.
 fn predicted_alarm(queue: &QueueRow, now: i64) -> i64 {
-    now.saturating_add(i64::from(queue.request.lease_duration_seconds.get()))
-        .min(queue.request.deadline_unix_seconds)
+    now.saturating_add(i64::from(queue.policy.lease_duration_seconds.get()))
+        .min(queue.policy.deadline_unix_seconds)
 }
 
 /// Turns the gateway's classification into a proven queue authority

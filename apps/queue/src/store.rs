@@ -13,11 +13,12 @@ pub mod test_support;
 use std::num::NonZeroU64;
 
 use cloudlease_queue::{
-    ArtifactAccessSpec, BootstrapClaims, CapabilityDigest, LeaseId, ManagedPoolId,
-    ManagedReusePolicy, MaximumActiveLeases, MutationId, QueueClaimMode, QueueProtocol,
-    QueueRequest, QueueState, RequestDigest, WorkFailureCategory, WorkPayloadDigest, WorkQueueId,
-    WorkUnitEvent, WorkUnitId, WorkUnitState, WorkerCredentialHash, WorkerId, WorkerLogStream,
-    WorkerTelemetrySample,
+    ArtifactAccessSpec, BootstrapClaims, CapabilityDigest, LeaseDurationSeconds, LeaseId,
+    ManagedPoolId, ManagedReusePolicy, MaximumActiveLeases, MutationId, PayloadSizeLimit,
+    ProgressUnitLabel, QueueClaimMode, QueueProtocol, QueueRequest, QueueState, RequestDigest,
+    RequiredCapability, ResultPolicy, RetryPolicy, WorkFailureCategory, WorkPayloadDigest,
+    WorkQueueId, WorkUnitEvent, WorkUnitId, WorkUnitState, WorkerCredentialHash, WorkerId,
+    WorkerLogStream, WorkerTelemetrySample,
 };
 use thiserror::Error;
 
@@ -30,7 +31,47 @@ pub struct QueueControlRow {
     pub claim_mode: QueueClaimMode,
 }
 
-/// Durable queue identity, immutable request, mutable controls, and lifecycle
+/// Immutable queue settings used without the workload payload
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct QueuePolicy {
+    /// Maximum payload accepted at handshake
+    pub max_payload_bytes: PayloadSizeLimit,
+    /// Lifetime of a new or renewed lease
+    pub lease_duration_seconds: LeaseDurationSeconds,
+    /// Rules for returning a failed unit to pending
+    pub retry_policy: RetryPolicy,
+    /// Unit for aggregate progress estimates
+    pub progress_unit: Option<ProgressUnitLabel>,
+    /// Retention limit for completed results
+    pub result_policy: ResultPolicy,
+    /// Absolute deadline in Unix seconds
+    pub deadline_unix_seconds: i64,
+    /// Creation limit for queues that predate mutable controls
+    pub max_active_leases: MaximumActiveLeases,
+    /// Capability required for admission
+    pub required_capability: Option<RequiredCapability>,
+    /// Protocol and artifact-access contract
+    #[serde(default = "QueueProtocol::legacy_v2")]
+    pub protocol: QueueProtocol,
+}
+
+impl From<&QueueRequest> for QueuePolicy {
+    fn from(request: &QueueRequest) -> Self {
+        Self {
+            max_payload_bytes: request.max_payload_bytes,
+            lease_duration_seconds: request.lease_duration_seconds,
+            retry_policy: request.retry_policy,
+            progress_unit: request.progress_unit.clone(),
+            result_policy: request.result_policy,
+            deadline_unix_seconds: request.deadline_unix_seconds,
+            max_active_leases: request.max_active_leases,
+            required_capability: request.required_capability.clone(),
+            protocol: request.protocol.clone(),
+        }
+    }
+}
+
+/// Durable queue header without the immutable workload payload
 #[derive(Debug, Clone)]
 pub struct QueueRow {
     /// Canonical queue identity that also names the Durable Object
@@ -38,9 +79,7 @@ pub struct QueueRow {
     /// Digest of the immutable creation request, used for idempotent creation
     pub request_digest: RequestDigest,
     /// Immutable queue policy
-    pub request: QueueRequest,
-    /// Durable protocol and artifact-access contract selected for this queue
-    pub protocol: QueueProtocol,
+    pub policy: QueuePolicy,
     /// Current operator-controlled queue settings
     pub controls: QueueControlRow,
     /// Current aggregate lifecycle
@@ -113,21 +152,28 @@ pub struct UnitRow {
     pub updated_at: i64,
 }
 
-/// The part of a unit the aggregate views read
-///
-/// Status and completion checks visit every unit in the queue, so they read
-/// this projection instead of [`UnitRow`]. The payload and the retained result
-/// are the two largest columns and neither view uses them.
+/// Ownership and progress fields needed to fence a renewal
 #[derive(Debug, Clone)]
-pub struct UnitStats {
+pub struct UnitLease {
     /// Current durable lifecycle
     pub state: WorkUnitState,
-    /// Number of leases issued for this unit
-    pub attempt_count: u64,
-    /// Declared progress total, when the queue defines progress semantics
+    /// Declared progress total
     pub progress_total: Option<NonZeroU64>,
-    /// Lease that currently owns the unit
+    /// Lease currently holding this unit
     pub active_lease_id: Option<LeaseId>,
+}
+
+/// Totals for all units in one lifecycle state
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitStats {
+    /// State shared by this group
+    pub state: WorkUnitState,
+    /// Number of units in the group
+    pub count: u64,
+    /// Total attempts across the group
+    pub attempt_count: u64,
+    /// Attempts beyond the first for each unit
+    pub reschedule_count: u64,
 }
 
 /// Active lease data joined into one unit-summary row
@@ -194,11 +240,10 @@ pub struct CompletedUnitResultRow {
     pub result: Option<String>,
 }
 
-impl From<&UnitRow> for UnitStats {
+impl From<&UnitRow> for UnitLease {
     fn from(unit: &UnitRow) -> Self {
         Self {
             state: unit.state,
-            attempt_count: unit.attempt_count,
             progress_total: unit.progress_total,
             active_lease_id: unit.active_lease_id,
         }
@@ -597,7 +642,19 @@ pub trait QueueStore {
     /// Returns the queue row, or `None` before initialization
     fn queue(&self) -> Result<Option<QueueRow>, StoreError>;
 
-    /// Inserts or replaces the queue row
+    /// Stores the initial queue and its immutable definition
+    fn create_queue(
+        &mut self,
+        request: &QueueRequest,
+        digest: RequestDigest,
+        source: &QueueWorkerSource,
+        now: i64,
+    ) -> Result<(), StoreError>;
+
+    /// Loads the full request only for an assignment or a definition read
+    fn queue_request(&self, queue: &QueueRow) -> Result<QueueRequest, StoreError>;
+
+    /// Updates lifecycle and controls without rewriting the definition
     fn put_queue(&mut self, queue: &QueueRow) -> Result<(), StoreError>;
 
     /// Returns one unit by identity
@@ -606,7 +663,16 @@ pub trait QueueStore {
     /// Returns every unit in manifest order
     fn units(&self) -> Result<Vec<UnitRow>, StoreError>;
 
-    /// Returns the aggregate projection of every unit, in manifest order
+    /// Reads ownership without payloads, results or artifact declarations
+    fn unit_lease(&self, id: &WorkUnitId) -> Result<Option<UnitLease>, StoreError>;
+
+    /// Cancels a unit only if it still names the given lease
+    fn cancel_unit(&mut self, id: &WorkUnitId, lease: LeaseId, now: i64) -> Result<(), StoreError>;
+
+    /// Returns remaining progress for pending and leased units, saturating at u64::MAX
+    fn remaining_progress(&self) -> Result<u64, StoreError>;
+
+    /// Returns one aggregate per occupied state
     fn unit_stats(&self) -> Result<Vec<UnitStats>, StoreError>;
 
     /// Returns at most `limit + 1` filtered unit-summary rows in manifest order

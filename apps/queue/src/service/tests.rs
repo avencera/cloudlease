@@ -28,7 +28,7 @@ use super::{
     init::{QueueInitialization, QueueReservation},
 };
 use crate::store::{
-    LeaseStatus, QueueControlRow, QueueStore, QueueWorkerSource, UnitRow, WorkerLogRow,
+    LeaseStatus, QueueStore, QueueWorkerSource, UnitRow, WorkerLogRow,
     test_support::MemoryQueueStore,
 };
 use crate::{
@@ -156,20 +156,12 @@ fn seed_legacy_queue(
     worker_source: &QueueWorkerSource,
 ) {
     store
-        .put_queue(&QueueRow {
-            queue_id: request.queue_id.clone(),
-            request_digest: request.request_digest().unwrap(),
-            request: request.clone(),
-            protocol: QueueProtocol::legacy_v2(),
-            controls: QueueControlRow {
-                max_active_leases: request.max_active_leases,
-                claim_mode: QueueClaimMode::Open,
-            },
-            state: QueueState::Active,
-            worker_source: worker_source.clone(),
-            created_at: NOW,
-            updated_at: NOW,
-        })
+        .create_queue(
+            request,
+            request.request_digest().unwrap(),
+            worker_source,
+            NOW,
+        )
         .unwrap();
     for unit in units {
         store

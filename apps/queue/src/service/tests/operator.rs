@@ -560,16 +560,20 @@ fn the_lean_queries_answer_exactly_what_the_full_rows_would() {
         .unwrap();
     harness.claim("worker-c", 5).unwrap();
 
-    let rows = harness.store.units().unwrap();
     let stats = harness.store.unit_stats().unwrap();
-
-    assert_eq!(stats.len(), rows.len());
-    for (row, stats) in rows.iter().zip(&stats) {
-        assert_eq!(stats.state, row.state);
-        assert_eq!(stats.attempt_count, row.attempt_count);
-        assert_eq!(stats.progress_total, row.progress_total);
-        assert_eq!(stats.active_lease_id, row.active_lease_id);
+    assert_eq!(stats.len(), 3);
+    for state in [
+        WorkUnitState::Leased,
+        WorkUnitState::Completed,
+        WorkUnitState::Failed,
+    ] {
+        let group = stats.iter().find(|group| group.state == state).unwrap();
+        assert_eq!(
+            (group.count, group.attempt_count, group.reschedule_count),
+            (1, 1, 0)
+        );
     }
+    assert_eq!(harness.store.remaining_progress().unwrap(), 100);
     assert_eq!(
         harness.store.active_lease_count().unwrap(),
         harness.store.active_leases().unwrap().len() as u64

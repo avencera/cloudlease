@@ -31,7 +31,7 @@ fn requeue_eligibility(queue: &QueueRow, now: i64) -> RequeueEligibility {
     }
     // reactivating a queue whose deadline has passed only lets the next alarm fail
     // every requeued unit again, overwriting the failure reasons the operator is triaging
-    if queue.request.deadline_unix_seconds <= now {
+    if queue.policy.deadline_unix_seconds <= now {
         return RequeueEligibility::Closed {
             reason: RequeueClosedReason::DeadlinePassed,
         };
@@ -290,7 +290,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         let units = self.store.unit_stats()?;
         let workers = self.store.workers()?;
         let leases = self.store.active_leases()?;
-        let freshness = Self::freshness_window(&queue.request);
+        let freshness = Self::freshness_window(&queue.policy);
 
         let active_workers = workers
             .iter()
@@ -316,37 +316,29 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
             .transpose()
             .map_err(|_| ServiceError::Corrupt("stored progress rate is not finite"))?;
 
-        let remaining: u64 = units
-            .iter()
-            .map(|unit| match (unit.state, unit.progress_total) {
-                (
-                    WorkUnitState::Completed | WorkUnitState::Failed | WorkUnitState::Cancelled,
-                    _,
-                )
-                | (_, None) => 0,
-                (WorkUnitState::Leased, Some(total)) => {
-                    let completed = leases
-                        .iter()
-                        .find(|lease| Some(lease.lease_id) == unit.active_lease_id)
-                        .map_or(0, |lease| lease.progress_completed);
-                    total.get().saturating_sub(completed)
-                }
-                (_, Some(total)) => total.get(),
-            })
-            .fold(0_u64, u64::saturating_add);
+        let remaining = if aggregate_rate.is_some() && queue.policy.progress_unit.is_some() {
+            self.store.remaining_progress()?
+        } else {
+            0
+        };
         // a clamped or very small rate can divide to something unrepresentable,
         // which is no estimate at all rather than an enormous one
         let eta_seconds = aggregate_rate
-            .filter(|_| queue.request.progress_unit.is_some() && remaining > 0)
+            .filter(|_| remaining > 0)
             .map(|rate| remaining as f64 / rate.units_per_second())
             .filter(|seconds| seconds.is_finite())
             .map(|seconds| seconds.ceil() as u64);
 
-        let count = |state| units.iter().filter(|unit| unit.state == state).count() as u64;
+        let count = |state| {
+            units
+                .iter()
+                .find(|group| group.state == state)
+                .map_or(0, |group| group.count)
+        };
         Ok(QueueSummary {
             queue_id: queue.queue_id.clone(),
             state: queue.state,
-            total_units: units.len() as u64,
+            total_units: units.iter().map(|group| group.count).sum(),
             pending_units: count(WorkUnitState::Pending),
             leased_units: count(WorkUnitState::Leased),
             completed_units: count(WorkUnitState::Completed),
@@ -354,7 +346,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
             cancelled_units: count(WorkUnitState::Cancelled),
             reschedule_count: units
                 .iter()
-                .map(|unit| unit.attempt_count.saturating_sub(1))
+                .map(|unit| unit.reschedule_count)
                 .fold(0_u64, u64::saturating_add),
             attempt_count: units
                 .iter()
@@ -371,7 +363,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
     /// Returns the latest bounded observation for each registered worker
     pub fn worker_summaries(&self) -> Result<Vec<WorkerSummary>, ServiceError> {
         let queue = self.require_queue()?;
-        let freshness = Self::freshness_window(&queue.request);
+        let freshness = Self::freshness_window(&queue.policy);
         let leases = self.store.active_leases()?;
         let telemetry = self.store.worker_telemetry()?;
         let lease_stats = self.store.worker_lease_stats()?;

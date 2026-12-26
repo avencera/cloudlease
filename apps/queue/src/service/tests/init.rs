@@ -307,7 +307,7 @@ fn identical_legacy_v2_creation_replays_from_migrated_rows() {
 
     assert!(matches!(repeated, Ok(QueueReservation::Existing)));
     assert_eq!(
-        store.queue().unwrap().unwrap().protocol,
+        store.queue().unwrap().unwrap().policy.protocol,
         cloudlease_queue::QueueProtocol::legacy_v2()
     );
     assert!(

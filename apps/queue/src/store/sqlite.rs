@@ -6,13 +6,17 @@
 //! what makes a multi-statement transition safe without an explicit
 //! `BEGIN`/`COMMIT`.
 
-use std::{cell::Cell, num::NonZeroU64};
+use std::{
+    cell::{Cell, OnceCell},
+    num::NonZeroU64,
+    rc::Rc,
+};
 
 use cloudlease_queue::{
     ArtifactAccessSpec, BootstrapClaims, CapabilityDigest, LeaseId, ManagedPoolId,
     ManagedReusePolicy, MaximumActiveLeases, MutationId, QueueProtocol, QueueRequest,
-    WorkUnitEvent, WorkUnitId, WorkUnitState, WorkerCredentialHash, WorkerId, WorkerLogStream,
-    WorkerTelemetrySample,
+    RequestDigest, WorkUnitEvent, WorkUnitId, WorkUnitState, WorkerCredentialHash, WorkerId,
+    WorkerLogStream, WorkerTelemetrySample,
 };
 use serde::Deserialize;
 use worker::{SqlStorage, SqlStorageValue};
@@ -21,9 +25,9 @@ use super::{
     CompletedUnitResultHeader, CompletedUnitResultRow, LeaseRow, LeaseStatus,
     ManagedClaimsCloseReason, ManagedWorkerAdmissionRow, ManagedWorkerAdmissionState,
     ManagedWorkerLeaseActivity, MutationOperation, MutationRow, NewUnitEvent, QueueControlRow,
-    QueueRow, QueueStore, QueueWorkerSource, StoreError, UnitRow, UnitStats, UnitSummaryLeaseRow,
-    UnitSummaryRow, WorkerAdmissionRow, WorkerLeaseStats, WorkerLogRow, WorkerRow,
-    WorkerTelemetryRow,
+    QueuePolicy, QueueRow, QueueStore, QueueWorkerSource, StoreError, UnitLease, UnitRow,
+    UnitStats, UnitSummaryLeaseRow, UnitSummaryRow, WorkerAdmissionRow, WorkerLeaseStats,
+    WorkerLogRow, WorkerRow, WorkerTelemetryRow,
 };
 use crate::service::{
     claim_mode_label, failure_category_label, parse_claim_mode, parse_failure_category,
@@ -33,23 +37,40 @@ use crate::service::{
 const UNIT_COLUMNS: &str = "unit_id, ordinal, payload, payload_digest, artifact_access_specs, progress_total, state, \
      attempt_count, active_lease_id, result_digest, result, failure_category, failure_reason, \
      created_at, updated_at";
-const UNIT_STATS_COLUMNS: &str = "state, attempt_count, progress_total, active_lease_id";
 const LEASE_COLUMNS: &str = "lease_id, unit_id, worker_id, claim_mutation_id, issued_at, \
      last_observed_at, expires_at, attempt, progress_completed, rate_per_second, \
      last_mutation_id, status, result_digest, failure_category, failure_reason, finished_at";
 
 /// Whether this object's durable schema exists
 ///
-/// Storage is asked at most once per store. The answer cannot go stale: nothing
+/// Storage is asked at most once per object. The answer cannot go stale: nothing
 /// drops the schema, and the one call that creates it records the new answer.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 enum Schema {
     /// Durable storage has not been asked yet
+    #[default]
     Unknown,
-    /// The tables exist, so every statement can run
+    /// The base schema exists but migrations have not all succeeded
     Present,
+    /// All migrations succeeded on this instance
+    Ready,
     /// The object holds no schema, so it holds no queue either
     Absent,
+}
+
+/// Schema state shared by the synchronous stores of one Durable Object instance
+#[derive(Default)]
+pub struct QueueSchema(Rc<Cell<Schema>>);
+
+impl QueueSchema {
+    /// Binds storage without materializing an unknown queue
+    pub fn open(&self, sql: SqlStorage) -> SqliteQueueStore {
+        SqliteQueueStore {
+            sql,
+            schema: Rc::clone(&self.0),
+            header: OnceCell::new(),
+        }
+    }
 }
 
 /// Durable Object SQLite storage for exactly one queue
@@ -59,24 +80,20 @@ enum Schema {
 /// identity from leaving durable storage behind.
 pub struct SqliteQueueStore {
     sql: SqlStorage,
-    schema: Cell<Schema>,
+    schema: Rc<Cell<Schema>>,
+    // one synchronous phase only: a new store after an await sees intervening writes
+    header: OnceCell<QueueRow>,
 }
 
 impl SqliteQueueStore {
-    /// Binds the store without reading or writing durable storage
-    #[must_use]
-    pub fn open(sql: SqlStorage) -> Self {
-        Self {
-            sql,
-            schema: Cell::new(Schema::Unknown),
-        }
-    }
-
     /// Creates the durable schema if it does not already exist
     ///
     /// This is the only write an object accepts before it holds a queue, so the
     /// caller must have proven admin authority first.
     pub fn create_schema(&mut self) -> Result<(), StoreError> {
+        if matches!(self.schema.get(), Schema::Ready) {
+            return Ok(());
+        }
         for statement in SCHEMA {
             self.execute(statement, None)?;
         }
@@ -86,7 +103,7 @@ impl SqliteQueueStore {
 
     /// Adds current tables to an initialized queue without materializing an unknown object
     pub fn migrate_existing_schema(&mut self) -> Result<(), StoreError> {
-        if !self.schema_present()? {
+        if matches!(self.schema.get(), Schema::Ready) || !self.schema_present()? {
             return Ok(());
         }
 
@@ -207,6 +224,28 @@ impl SqliteQueueStore {
             }
             self.record_migration(7)?;
         }
+        if !applied.contains(&8) {
+            self.execute(
+                "CREATE TABLE IF NOT EXISTS queue_policy (
+                    request_digest TEXT PRIMARY KEY, policy TEXT NOT NULL
+                )",
+                None,
+            )?;
+            self.project_policy()?;
+            self.record_migration(8)?;
+        }
+        self.schema.set(Schema::Ready);
+        Ok(())
+    }
+
+    // the definition never changes, so project it once for existing queues
+    // and once on creation, not when a lease or a control changes
+    fn project_policy(&self) -> Result<(), StoreError> {
+        self.execute(
+            "INSERT OR REPLACE INTO queue_policy (request_digest, policy)
+             SELECT request_digest, json_remove(request, '$.workload_payload') FROM queue",
+            None,
+        )?;
         Ok(())
     }
 
@@ -221,7 +260,7 @@ impl SqliteQueueStore {
     /// Returns whether the durable schema exists, asking storage at most once
     fn schema_present(&self) -> Result<bool, StoreError> {
         match self.schema.get() {
-            Schema::Present => return Ok(true),
+            Schema::Present | Schema::Ready => return Ok(true),
             Schema::Absent => return Ok(false),
             Schema::Unknown => {}
         }
@@ -291,20 +330,53 @@ impl SqliteQueueStore {
 
 impl QueueStore for SqliteQueueStore {
     fn queue(&self) -> Result<Option<QueueRow>, StoreError> {
-        self.query_one::<QueueDto>(
-            "SELECT q.queue_id, q.request_digest, q.request, q.protocol, q.state, q.credential_hash, \
+        if let Some(header) = self.header.get() {
+            return Ok(Some(header.clone()));
+        }
+        let row = self.query_one::<QueueDto>(
+            "SELECT q.queue_id, q.request_digest, p.policy, q.protocol, q.state, q.credential_hash, \
              q.worker_source, q.managed_pool_id, \
              q.created_at, q.updated_at, c.max_active_leases, c.claim_mode \
-             FROM queue AS q LEFT JOIN queue_controls AS c ON c.singleton = q.singleton \
+             FROM queue AS q LEFT JOIN queue_policy AS p ON p.request_digest = q.request_digest \
+             LEFT JOIN queue_controls AS c ON c.singleton = q.singleton \
              WHERE q.singleton = 0",
             None,
         )?
         .map(QueueDto::into_row)
-        .transpose()
+        .transpose()?;
+        if let Some(queue) = &row {
+            self.header
+                .set(queue.clone())
+                .expect("header is not loaded yet");
+        }
+        Ok(row)
     }
 
-    fn put_queue(&mut self, queue: &QueueRow) -> Result<(), StoreError> {
-        let (worker_source, managed_pool_id, credential_hash) = match &queue.worker_source {
+    fn queue_request(&self, queue: &QueueRow) -> Result<QueueRequest, StoreError> {
+        let row = self
+            .query_one::<RequestDto>(
+                "SELECT request FROM queue WHERE singleton = 0 AND request_digest = ?",
+                Some(vec![queue.request_digest.as_str().into()]),
+            )?
+            .ok_or(StoreError::Corrupt("missing queue request"))?;
+        let request: QueueRequest = serde_json::from_str(&row.request)
+            .map_err(|_| StoreError::Corrupt("stored queue request is not valid"))?;
+        if request.queue_id != queue.queue_id || QueuePolicy::from(&request) != queue.policy {
+            return Err(StoreError::Corrupt(
+                "stored queue request differs from its header",
+            ));
+        }
+        Ok(request)
+    }
+
+    fn create_queue(
+        &mut self,
+        request: &QueueRequest,
+        digest: RequestDigest,
+        source: &QueueWorkerSource,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let (worker_source, managed_pool_id, credential_hash) = match source {
             QueueWorkerSource::External(credential_hash) => {
                 ("external", None, credential_hash.to_hex())
             }
@@ -320,23 +392,39 @@ impl QueueStore for SqliteQueueStore {
             ),
         };
         self.write(
-            "INSERT OR REPLACE INTO queue (singleton, queue_id, request_digest, request, protocol, state, \
+            "INSERT INTO queue (singleton, queue_id, request_digest, request, protocol, state, \
              credential_hash, worker_source, managed_pool_id, created_at, updated_at) \
              VALUES (0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             Some(vec![
-                queue.queue_id.as_str().into(),
-                queue.request_digest.as_str().into(),
-                serde_json::to_string(&queue.request)
+                request.queue_id.as_str().into(),
+                digest.as_str().into(),
+                serde_json::to_string(request)
                     .map_err(StoreError::backend)?
                     .into(),
-                serde_json::to_string(&queue.protocol)
+                serde_json::to_string(&request.protocol)
                     .map_err(StoreError::backend)?
                     .into(),
-                queue_state_label(queue.state).into(),
+                "active".into(),
                 credential_hash.into(),
                 worker_source.into(),
                 managed_pool_id.map_or(SqlStorageValue::Null, Into::into),
-                queue.created_at.into(),
+                now.into(),
+                now.into(),
+            ]),
+        )?;
+        self.project_policy()?;
+        self.write(
+            "INSERT INTO queue_controls (singleton, max_active_leases, claim_mode) VALUES (0, ?, 'open')",
+            Some(vec![i64::from(request.max_active_leases.get()).into()]),
+        )
+    }
+
+    fn put_queue(&mut self, queue: &QueueRow) -> Result<(), StoreError> {
+        self.header.take();
+        self.write(
+            "UPDATE queue SET state = ?, updated_at = ? WHERE singleton = 0",
+            Some(vec![
+                queue_state_label(queue.state).into(),
                 queue.updated_at.into(),
             ]),
         )?;
@@ -369,9 +457,51 @@ impl QueueStore for SqliteQueueStore {
         .collect()
     }
 
+    fn unit_lease(&self, id: &WorkUnitId) -> Result<Option<UnitLease>, StoreError> {
+        self.query_one::<UnitLeaseDto>(
+            "SELECT state, active_lease_id, progress_total FROM units WHERE unit_id = ?",
+            Some(vec![id.as_str().into()]),
+        )?
+        .map(UnitLeaseDto::into_row)
+        .transpose()
+    }
+
+    fn cancel_unit(&mut self, id: &WorkUnitId, lease: LeaseId, now: i64) -> Result<(), StoreError> {
+        self.write(
+            "UPDATE units SET state = 'cancelled', active_lease_id = NULL, updated_at = ?
+             WHERE unit_id = ? AND active_lease_id = ?",
+            Some(vec![
+                now.into(),
+                id.as_str().into(),
+                lease.to_string().into(),
+            ]),
+        )
+    }
+
+    fn remaining_progress(&self) -> Result<u64, StoreError> {
+        // a million 53-bit totals can overflow both SQLite SUM and a JS number
+        // sum two limbs with at most 27 bits each before saturating in Rust
+        let row = self
+            .query_one::<RemainingDto>(
+                "WITH progress AS (
+                SELECT MAX(0, u.progress_total - COALESCE(l.progress_completed, 0)) AS remaining
+                FROM units u LEFT JOIN leases l
+                  ON u.state = 'leased' AND u.active_lease_id = l.lease_id AND l.status = 'active'
+                WHERE u.state IN ('pending', 'leased') AND u.progress_total IS NOT NULL
+             )
+             SELECT COALESCE(SUM(remaining >> 26), 0) AS high,
+                    COALESCE(SUM(remaining & ((1 << 26) - 1)), 0) AS low FROM progress",
+                None,
+            )?
+            .ok_or(StoreError::Corrupt("missing remaining progress aggregate"))?;
+        Ok(row.high.saturating_mul(1 << 26).saturating_add(row.low))
+    }
+
     fn unit_stats(&self) -> Result<Vec<UnitStats>, StoreError> {
         self.query::<UnitStatsDto>(
-            &format!("SELECT {UNIT_STATS_COLUMNS} FROM units ORDER BY ordinal ASC"),
+            "SELECT state, COUNT(*) AS count, SUM(attempt_count) AS attempt_count,
+                    SUM(MAX(0, attempt_count - 1)) AS reschedule_count
+             FROM units GROUP BY state",
             None,
         )?
         .into_iter()
@@ -1214,10 +1344,15 @@ fn integer(value: u64) -> Result<SqlStorageValue, StoreError> {
 }
 
 #[derive(Deserialize)]
+struct RequestDto {
+    request: String,
+}
+
+#[derive(Deserialize)]
 struct QueueDto {
     queue_id: String,
     request_digest: String,
-    request: String,
+    policy: Option<String>,
     protocol: Option<String>,
     state: String,
     credential_hash: String,
@@ -1231,8 +1366,12 @@ struct QueueDto {
 
 impl QueueDto {
     fn into_row(self) -> Result<QueueRow, StoreError> {
-        let request: QueueRequest = serde_json::from_str(&self.request)
-            .map_err(|_| StoreError::Corrupt("stored queue request is not valid"))?;
+        let policy: QueuePolicy = serde_json::from_str(
+            self.policy
+                .as_deref()
+                .ok_or(StoreError::Corrupt("missing queue policy"))?,
+        )
+        .map_err(|_| StoreError::Corrupt("stored queue policy is not valid"))?;
         let protocol = self
             .protocol
             .as_deref()
@@ -1240,19 +1379,18 @@ impl QueueDto {
             .transpose()
             .map_err(|_| StoreError::Corrupt("stored queue protocol is not valid"))?
             .unwrap_or_else(QueueProtocol::legacy_v2);
-        if protocol != request.protocol {
+        if protocol != policy.protocol {
             return Err(StoreError::Corrupt(
                 "stored queue protocol does not match its request",
             ));
         }
         let max_active_leases =
-            active_lease_limit(request.max_active_leases, self.max_active_leases)?;
+            active_lease_limit(policy.max_active_leases, self.max_active_leases)?;
 
         Ok(QueueRow {
             queue_id: parse(&self.queue_id, "queue id")?,
             request_digest: parse(&self.request_digest, "queue request digest")?,
-            request,
-            protocol,
+            policy,
             controls: QueueControlRow {
                 max_active_leases,
                 claim_mode: self
@@ -1412,7 +1550,20 @@ impl UnitDto {
 #[derive(Deserialize)]
 struct UnitStatsDto {
     state: String,
+    count: u64,
     attempt_count: u64,
+    reschedule_count: u64,
+}
+
+#[derive(Deserialize)]
+struct RemainingDto {
+    high: u64,
+    low: u64,
+}
+
+#[derive(Deserialize)]
+struct UnitLeaseDto {
+    state: String,
     progress_total: Option<u64>,
     active_lease_id: Option<String>,
 }
@@ -1480,7 +1631,17 @@ impl UnitStatsDto {
     fn into_stats(self) -> Result<UnitStats, StoreError> {
         Ok(UnitStats {
             state: parse_unit_state(&self.state)?,
+            count: self.count,
             attempt_count: self.attempt_count,
+            reschedule_count: self.reschedule_count,
+        })
+    }
+}
+
+impl UnitLeaseDto {
+    fn into_row(self) -> Result<UnitLease, StoreError> {
+        Ok(UnitLease {
+            state: parse_unit_state(&self.state)?,
             progress_total: self.progress_total.and_then(NonZeroU64::new),
             active_lease_id: parse_optional(self.active_lease_id.as_deref(), "active lease id")?,
         })

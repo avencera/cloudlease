@@ -1,5 +1,6 @@
-import { SELF } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { env } from "cloudflare:workers";
+import { evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
+import { describe, expect, it, vi } from "vitest";
 import {
   ADMIN,
   BASE,
@@ -208,6 +209,86 @@ describe("cloudlease queue protocol in miniflare", () => {
       expect(status.summary).toMatchObject({ state: "completed", total_units: 2, completed_units: 2, failed_units: 0 });
     });
   }
+
+  it("checks migrations once per instance and renews without reading either payload", async () => {
+    const queue = await createQueue({ units: 1 });
+    const workerId = "renew-worker";
+    const assignment = await claim(queue.token, 3, queue.queueId, workerId);
+    if (!assignment) throw new Error("missing assignment");
+    const stub = env.QUEUES.get(env.QUEUES.idFromName(queue.queueId));
+    await evictDurableObject(stub);
+    const statements: string[] = [];
+    await runInDurableObject(stub, (_, state) => {
+      const sql = state.storage.sql;
+      const execute = sql.exec.bind(sql);
+      vi.spyOn(sql, "exec").mockImplementation((query, ...args) => {
+        statements.push(query);
+        return execute(query, ...args);
+      });
+    });
+    try {
+      for (const cold of [true, false]) {
+        statements.length = 0;
+        const result = await expectWork(queue.token, 3, "renew", {
+          lease: lease(queue.queueId, workerId, assignment), mutation_id: uuidv7(), progress: null,
+        }, "renewed");
+        expect(result.queue_cancelled).toBe(false);
+        const reads = statements.filter((sql) => /^SELECT/i.test(sql));
+        expect(reads.filter((sql) => /FROM schema_migrations/i.test(sql))).toHaveLength(cold ? 1 : 0);
+        if (!cold) expect(statements.join(" ")).not.toMatch(/sqlite_master|schema_migrations/i);
+        expect(reads.filter((sql) => /FROM queue AS q/i.test(sql))).toHaveLength(2);
+        expect(reads.join(" ")).toMatch(/active_lease_id.*progress_total.*FROM units/is);
+        expect(reads.join(" ")).not.toMatch(/\b(request|payload|result|artifact_access_specs)\b|SELECT \*/i);
+      }
+      statements.length = 0;
+      const summary = await expectWork(queue.token, 3, "queue_summary", { queue_id: queue.queueId }, "queue_summary");
+      expect(summary.leased_units).toBe(1);
+      expect(statements.some((sql) => /FROM units GROUP BY state/i.test(sql))).toBe(true);
+
+      await expectWork(OPERATOR, 3, "cancel", { queue_id: queue.queueId, mutation_id: uuidv7() }, "cancelled");
+      statements.length = 0;
+      const cancelled = await expectWork(queue.token, 3, "renew", {
+        lease: lease(queue.queueId, workerId, assignment), mutation_id: uuidv7(), progress: null,
+      }, "renewed");
+      expect(cancelled.queue_cancelled).toBe(true);
+      expect(statements.join(" ")).not.toMatch(/\b(request|payload|result|artifact_access_specs)\b|SELECT \*/i);
+      expect(await expectWork(queue.token, 3, "queue_summary", { queue_id: queue.queueId }, "queue_summary"))
+        .toMatchObject({ state: "cancelled", cancelled_units: 1 });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("groups exact counts by state and subtracts only active progress from the estimate", async () => {
+    const fixture = await queueFixture({ units: 7 });
+    fixture.request.progress_unit = "items";
+    const token = workerToken();
+    await json(await call("POST", "/v1/queues", ADMIN, { request: fixture.request, units: fixture.units, worker_token: token }));
+    const workerId = "progress-worker";
+    const assignment = await claim(token, 3, fixture.queueId, workerId);
+    if (!assignment) throw new Error("missing assignment");
+    const stub = env.QUEUES.get(env.QUEUES.idFromName(fixture.queueId));
+    await runInDurableObject(stub, (_, state) => {
+      state.storage.sql.exec(`UPDATE units SET progress_total = 100,
+        state = CASE ordinal WHEN 3 THEN 'completed' WHEN 4 THEN 'failed' WHEN 5 THEN 'cancelled' ELSE state END,
+        attempt_count = CASE ordinal WHEN 0 THEN 1 WHEN 1 THEN 3 WHEN 3 THEN 2 WHEN 4 THEN 1 ELSE 0 END`);
+      state.storage.sql.exec("UPDATE units SET progress_total = NULL WHERE ordinal = 6");
+    });
+    await expectWork(token, 3, "renew", {
+      lease: lease(fixture.queueId, workerId, assignment), mutation_id: uuidv7(),
+      progress: { completed_units: 30, total_units: 100, rate: 2 },
+    }, "renewed");
+    const summary = () => expectWork(token, 3, "queue_summary", { queue_id: fixture.queueId }, "queue_summary");
+    expect(await summary()).toMatchObject({
+      total_units: 7, pending_units: 3, leased_units: 1, completed_units: 1, failed_units: 1, cancelled_units: 1,
+      attempt_count: 7, reschedule_count: 3, eta_seconds: 135,
+    });
+    // two individually safe totals cross the JS integer boundary before division
+    await runInDurableObject(stub, (_, state) => {
+      state.storage.sql.exec("UPDATE units SET progress_total = ? WHERE ordinal IN (1, 2)", Number.MAX_SAFE_INTEGER);
+    });
+    expect((await summary()).eta_seconds).toBe(Number.MAX_SAFE_INTEGER + 35);
+  });
 
   it("keeps worker and operator authority apart", async () => {
     const queue = await createQueue();
