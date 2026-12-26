@@ -49,6 +49,7 @@ pub(crate) struct LogSink {
 struct LogSinkInner {
     lines: VecDeque<WorkerLogChunk>,
     dropped: u64,
+    idle: bool,
 }
 
 impl LogSink {
@@ -58,9 +59,22 @@ impl LogSink {
             inner: Arc::new(Mutex::new(LogSinkInner {
                 lines: VecDeque::new(),
                 dropped: 0,
+                idle: false,
             })),
             next_sequence: Arc::new(AtomicU64::new(sequence_seed())),
         }
+    }
+
+    /// Pauses telemetry and records the start of each idle period once
+    pub(crate) fn enter_idle(&self) {
+        if !std::mem::replace(&mut self.lock().idle, true) {
+            self.push(WorkerLogStream::System, "idle: no work available");
+        }
+    }
+
+    /// Resumes telemetry when the next assignment arrives
+    pub(crate) fn leave_idle(&self) {
+        self.lock().idle = false;
     }
 
     /// Sanitizes and enqueues one text block, splitting it into single lines
@@ -179,7 +193,12 @@ async fn observability_loop(
     loop {
         let telemetry = tokio::select! {
             _ = log_tick.tick() => None,
-            _ = telemetry_tick.tick() => sample_gpu(GPU_SAMPLE_TIMEOUT).await,
+            _ = telemetry_tick.tick() => {
+                if sink.lock().idle {
+                    continue;
+                }
+                sample_gpu(GPU_SAMPLE_TIMEOUT).await
+            }
         };
 
         // resend an unacknowledged batch before draining new lines, so a transient
@@ -499,6 +518,23 @@ mod tests {
         assert_eq!(
             sanitize_line("\u{1b}[1mhello\u{1b}[0m\tworld\u{7}"),
             "hello world"
+        );
+    }
+
+    #[test]
+    fn a_new_assignment_rearms_idle_logging_and_telemetry() {
+        let sink = LogSink::new();
+        sink.enter_idle();
+        sink.enter_idle();
+        assert!(sink.lock().idle);
+        sink.leave_idle();
+        assert!(!sink.lock().idle);
+        sink.enter_idle();
+        let logs = sink.drain(10);
+        assert_eq!(logs.len(), 2);
+        assert!(
+            logs.iter()
+                .all(|line| line.text == "idle: no work available")
         );
     }
 

@@ -20,8 +20,9 @@ One call to `WorkRuntime::run_workload` performs this order:
 3. Run the handler's local self-check.
 4. Register the worker identity.
 5. Start the background observability task.
-6. Claim one unit at a time. With no assignment, the worker waits for the idle
-   poll interval and claims again.
+6. Claim one unit at a time. Even an empty claim refreshes worker liveness.
+   With no assignment, the worker checks the queue summary for a terminal
+   state, then waits for the idle poll interval before it claims again.
 7. While the handler runs, renew the lease and forward the latest progress
    observation. Before the lease safety deadline, signal cooperative
    cancellation and wait for the handler to return before reporting anything.
@@ -77,9 +78,9 @@ second.
 
 | Setting | Default |
 | --- | --- |
-| Renew interval | 1 second |
+| Renew interval | One third of the time to expiry, at most 15 seconds |
 | Lease safety margin | 2 seconds |
-| Idle poll interval | 2 seconds |
+| Idle poll interval | 5 seconds |
 | Consecutive local failures before stopping | 5 |
 | Telemetry sample interval | 5 seconds |
 | Log flush interval | 2 seconds |
@@ -87,6 +88,14 @@ second.
 
 `with_observability(enabled, telemetry_interval, log_flush_interval)` changes
 the two cadences or turns the background task off.
+
+The default renewal timer uses the latest expiry, including any shorter queue
+deadline. It normally waits at least one second, but never more than half the
+time left before the safety margin. For example, a fresh 5-second lease renews
+after 1.5 seconds and a 60-second lease after 15 seconds. This also sets how
+often a running handler learns about cancellation. The default retry delay
+stays at 2 seconds. `new` uses the specified fixed renewal interval and keeps
+the specified idle interval for retries.
 
 The lease safety margin is the time the runtime reserves before lease expiry to
 cancel the handler and reconcile the lease. A lease shorter than that margin is
@@ -102,8 +111,10 @@ and pushes both with `publish_worker_observation`. Absent or unreadable hardware
 is not an error: the sample is dropped and the log push continues.
 
 The runtime writes its own lifecycle lines to the sink as the `system` stream:
-worker registered, unit claimed with its attempt, unit completed or failed, idle
-polls, terminal exits, and recovery from a push outage. The `stdout` and
+worker registered, unit claimed with its attempt, unit completed or failed,
+entry into idle, terminal exits, and recovery from a push outage. While idle,
+the worker pauses GPU sampling but still flushes pending logs. The next
+assignment resumes sampling and starts a new work period. The `stdout` and
 `stderr` streams belong to workers that capture application output through the
 protocol directly; this crate does not capture a handler's process output.
 

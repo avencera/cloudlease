@@ -14,9 +14,9 @@ use std::{
 use cloudlease_client::{WorkClient, WorkClientError, WorkEndpoint};
 use cloudlease_queue::{
     AcceptedCapability, ActiveLeaseIdentity, ClaimWorkRequest, CompleteLeaseRequest,
-    FailLeaseRequest, HeartbeatRequest, MutationId, QueueState, QueueSummaryRequest,
-    RegisterWorkerRequest, RenewLeaseRequest, WorkAssignment, WorkErrorCode, WorkFailureCategory,
-    WorkFailureReason, WorkHandshakeRequest, WorkPayloadDigest, WorkProgress, WorkProtocolError,
+    FailLeaseRequest, MutationId, QueueState, QueueSummaryRequest, RegisterWorkerRequest,
+    RenewLeaseRequest, WorkAssignment, WorkErrorCode, WorkFailureCategory, WorkFailureReason,
+    WorkHandshakeRequest, WorkPayloadDigest, WorkProgress, WorkProtocolError,
     WorkProtocolValueError, WorkProtocolVersion, WorkQueueId, WorkResultBody, WorkerId,
     WorkerLogStream,
 };
@@ -32,11 +32,19 @@ use crate::{
 const DEFAULT_TELEMETRY_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_LOG_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 const DEFAULT_ARTIFACT_RENEWAL_THRESHOLD: Duration = Duration::from_secs(5);
+const MAX_DEFAULT_RENEW_INTERVAL: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenewCadence {
+    Lease,
+    Fixed(Duration),
+}
 
 /// Timing and local-failure policy for one worker loop
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkRuntimeConfig {
-    renew_interval: Duration,
+    renew_cadence: RenewCadence,
+    retry_interval: Duration,
     lease_safety_margin: Duration,
     idle_poll_interval: Duration,
     max_consecutive_local_failures: NonZeroU8,
@@ -73,7 +81,8 @@ impl WorkRuntimeConfig {
         };
 
         Ok(Self {
-            renew_interval,
+            renew_cadence: RenewCadence::Fixed(renew_interval),
+            retry_interval: idle_poll_interval,
             lease_safety_margin,
             idle_poll_interval,
             max_consecutive_local_failures,
@@ -133,10 +142,27 @@ impl WorkRuntimeConfig {
         self.log_flush_interval
     }
 
-    /// Returns the interval between active-lease renewals
+    /// Returns the configured interval, or the ceiling for lease-based renewal
     #[must_use]
     pub const fn renew_interval(self) -> Duration {
-        self.renew_interval
+        match self.renew_cadence {
+            RenewCadence::Lease => MAX_DEFAULT_RENEW_INTERVAL,
+            RenewCadence::Fixed(interval) => interval,
+        }
+    }
+
+    fn next_renewal(self, handler_remaining: Duration) -> Duration {
+        match self.renew_cadence {
+            RenewCadence::Fixed(interval) => interval.min(handler_remaining),
+            RenewCadence::Lease => {
+                // use the actual expiry, not the original grant: claim replay, transport
+                // delays and the queue deadline can all shorten the available window
+                let ttl = handler_remaining.saturating_add(self.lease_safety_margin);
+                (ttl / 3)
+                    .clamp(Duration::from_secs(1), MAX_DEFAULT_RENEW_INTERVAL)
+                    .min(handler_remaining / 2)
+            }
+        }
     }
 
     /// Returns the time reserved between handler termination and lease expiry
@@ -187,9 +213,10 @@ impl WorkRuntimeConfig {
 impl Default for WorkRuntimeConfig {
     fn default() -> Self {
         Self {
-            renew_interval: Duration::from_secs(1),
+            renew_cadence: RenewCadence::Lease,
+            retry_interval: Duration::from_secs(2),
             lease_safety_margin: Duration::from_secs(2),
-            idle_poll_interval: Duration::from_secs(2),
+            idle_poll_interval: Duration::from_secs(5),
             max_consecutive_local_failures: NonZeroU8::new(5)
                 .expect("default local failure limit is nonzero"),
             artifact_renewal_threshold: DEFAULT_ARTIFACT_RENEWAL_THRESHOLD,
@@ -465,7 +492,10 @@ impl WorkRuntime {
                 .next_assignment(&mut claims, &mut local_failures)
                 .await?
             {
-                ClaimStep::Assignment(assignment) => *assignment,
+                ClaimStep::Assignment(assignment) => {
+                    sink.leave_idle();
+                    *assignment
+                }
                 ClaimStep::Terminal(exit) => return Ok(self.log_exit(&sink, exit)),
                 ClaimStep::Idle => match self.idle_once(&sink, &mut local_failures).await? {
                     Some(exit) => return Ok(self.log_exit(&sink, exit)),
@@ -592,7 +622,7 @@ impl WorkRuntime {
                 }
                 Err(error) if error.is_retryable() => {
                     self.record_local_failure(local_failures, error)?;
-                    sleep(self.config.idle_poll_interval).await;
+                    sleep(self.config.retry_interval).await;
                 }
                 Err(error) if error.is_queue_closed() => {
                     return Ok(ClaimStep::Terminal(self.queue_terminal_exit().await?));
@@ -627,22 +657,8 @@ impl WorkRuntime {
             Err(error) => return Err(error.into()),
         }
 
-        let heartbeat = HeartbeatRequest {
-            queue_id: self.endpoint.queue_id().clone(),
-            worker_id: self.worker_id.clone(),
-            mutation_id: MutationId::new(),
-        };
-        match self.client.heartbeat(&self.endpoint, heartbeat).await {
-            Ok(_) => *local_failures = 0,
-            Err(error) if error.is_retryable() => {
-                self.record_local_failure(local_failures, error)?;
-            }
-            Err(error) if error.is_queue_closed() => {
-                return self.queue_terminal_exit().await.map(Some);
-            }
-            Err(error) => return Err(error.into()),
-        }
-        sink.push(WorkerLogStream::System, "idle: no work available");
+        // even an empty claim refreshes worker liveness and admission
+        sink.enter_idle();
         sleep(self.config.idle_poll_interval).await;
         Ok(None)
     }
@@ -698,7 +714,7 @@ impl WorkRuntime {
             if remaining.is_zero() {
                 break HandlerPhase::Deadline;
             }
-            let next_renewal = remaining.min(self.config.renew_interval);
+            let next_renewal = self.config.next_renewal(remaining);
 
             tokio::select! {
                 result = &mut execution => break HandlerPhase::Finished(result),
@@ -991,7 +1007,7 @@ impl WorkRuntime {
                         return Ok(AssignmentDisposition::Exit(WorkRuntimeExit::LeaseLost));
                     }
                     self.record_local_failure(local_failures, error)?;
-                    sleep(self.config.idle_poll_interval).await;
+                    sleep(self.config.retry_interval).await;
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -1040,7 +1056,7 @@ impl WorkRuntime {
                         return Ok(AssignmentDisposition::Exit(WorkRuntimeExit::LeaseLost));
                     }
                     self.record_local_failure(local_failures, error)?;
-                    sleep(self.config.idle_poll_interval).await;
+                    sleep(self.config.retry_interval).await;
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -1343,6 +1359,143 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeated_empty_claims_publish_one_idle_line_and_no_heartbeats() {
+        use crate::{WorkContext, WorkRuntimeExit, WorkloadHandler};
+        use cloudlease_queue::{
+            ClaimOutcome, MutationReceipt, QueueState, QueueSummary, WorkAction, WorkAssignment,
+            WorkFailureReason, WorkProtocolRequest, WorkProtocolResponse, WorkResult,
+        };
+
+        struct IdleHandler;
+        impl WorkloadHandler for IdleHandler {
+            fn capabilities(&self) -> WorkloadCapabilities {
+                dual_protocol_capabilities()
+            }
+
+            async fn self_check(&self) -> Result<(), WorkFailureReason> {
+                Ok(())
+            }
+
+            async fn execute(
+                &self,
+                _: WorkAssignment,
+                _: WorkContext,
+            ) -> Result<WorkHandlerResult, WorkHandlerFailure> {
+                panic!("empty claims must not start a handler")
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut runtime = test_runtime();
+        runtime.endpoint = WorkEndpoint::loopback_http(
+            format!("http://{}", listener.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+            queue_id(),
+            WorkCredential::new("a".repeat(32)).unwrap(),
+        )
+        .unwrap();
+        runtime.config.idle_poll_interval = Duration::from_millis(50);
+        runtime.config.log_flush_interval = Duration::from_millis(10);
+        let server = thread::spawn(move || {
+            let mut claims = 0;
+            let mut heartbeats = 0;
+            let mut idle_batches = 0;
+            let mut logs = Vec::new();
+            for (index, stream) in listener.incoming().enumerate() {
+                let mut stream = stream.unwrap();
+                let body = read_http_body(&mut stream);
+                if index == 0 {
+                    let request: WorkHandshakeRequest = serde_json::from_slice(&body).unwrap();
+                    let accepted = AcceptedCapability::new(
+                        request.capabilities.negotiate(3).unwrap(),
+                        CapabilityDigest::from_sha256([3; 32]),
+                        false,
+                    );
+                    let response = WorkHandshakeResponse::for_version(
+                        request.version,
+                        WorkHandshakeResult::Accepted(accepted),
+                    );
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        serde_json::to_vec(&response).unwrap(),
+                    );
+                    continue;
+                }
+                let request: WorkProtocolRequest = serde_json::from_slice(&body).unwrap();
+                let result = match request.action {
+                    WorkAction::Register(r) => WorkResult::Registered(MutationReceipt {
+                        mutation_id: r.mutation_id,
+                    }),
+                    WorkAction::Claim(r) => {
+                        claims += 1;
+                        WorkResult::Claimed(ClaimOutcome {
+                            mutation_id: r.mutation_id,
+                            assignment: None,
+                        })
+                    }
+                    WorkAction::QueueSummary(_) => WorkResult::QueueSummary(QueueSummary {
+                        queue_id: queue_id(),
+                        state: if claims == 5 {
+                            QueueState::Completed
+                        } else {
+                            QueueState::Active
+                        },
+                        total_units: 1,
+                        pending_units: 0,
+                        leased_units: u64::from(claims < 5),
+                        completed_units: u64::from(claims == 5),
+                        failed_units: 0,
+                        cancelled_units: 0,
+                        reschedule_count: 0,
+                        attempt_count: 1,
+                        active_workers: 2,
+                        stale_workers: 0,
+                        aggregate_rate: None,
+                        eta_seconds: None,
+                    }),
+                    WorkAction::Heartbeat(r) => {
+                        heartbeats += 1;
+                        WorkResult::Heartbeat(MutationReceipt {
+                            mutation_id: r.mutation_id,
+                        })
+                    }
+                    WorkAction::PublishWorkerObservation(r) => {
+                        if r.logs.iter().any(|line| line.text.starts_with("idle:")) {
+                            idle_batches += 1;
+                        }
+                        logs.extend(r.logs.into_iter().map(|line| line.text));
+                        WorkResult::WorkerObservationPublished(MutationReceipt {
+                            mutation_id: r.mutation_id,
+                        })
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                let done = claims == 5 && matches!(result, WorkResult::QueueSummary(_));
+                let response = WorkProtocolResponse::for_version(request.version, result).unwrap();
+                write_http_response(
+                    &mut stream,
+                    "200 OK",
+                    serde_json::to_vec(&response).unwrap(),
+                );
+                if done {
+                    break;
+                }
+            }
+            (claims, heartbeats, idle_batches, logs)
+        });
+        let exit = tokio::time::timeout(Duration::from_secs(5), runtime.run_workload(IdleHandler))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(exit, WorkRuntimeExit::QueueTerminal(QueueState::Completed));
+        let (claims, heartbeats, idle_batches, logs) = server.join().unwrap();
+        assert_eq!((claims, heartbeats, idle_batches), (5, 0, 1));
+        assert_eq!(logs, ["worker registered", "idle: no work available"]);
+    }
+
+    #[tokio::test]
     async fn stop_handler_reports_unconfirmed_for_an_uncooperative_handler() {
         let runtime = test_runtime();
         let (cancellation, _context, _channel) = lease_channels();
@@ -1392,6 +1545,33 @@ mod tests {
         assert_eq!(claims.current().mutation_id, uncertain);
         claims.advance_after_definitive_result();
         assert_ne!(claims.current().mutation_id, uncertain);
+    }
+
+    #[test]
+    fn renewal_tracks_remaining_ttl_and_leaves_room_for_retry() {
+        let config = WorkRuntimeConfig::default();
+        assert_eq!(config.idle_poll_interval(), Duration::from_secs(5));
+        for (ttl, millis) in [(3, 500), (5, 1500), (12, 4000), (60, 15000), (86400, 15000)] {
+            let remaining = Duration::from_secs(ttl) - config.lease_safety_margin();
+            let interval = config.next_renewal(remaining);
+            assert_eq!(interval, Duration::from_millis(millis));
+            assert!(interval * 2 <= remaining);
+        }
+        let fixed = WorkRuntimeConfig::new(
+            Duration::from_secs(7),
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+            5,
+        )
+        .unwrap();
+        assert_eq!(
+            fixed.next_renewal(Duration::from_secs(58)),
+            Duration::from_secs(7)
+        );
+        assert_eq!(
+            fixed.next_renewal(Duration::from_secs(3)),
+            Duration::from_secs(3)
+        );
     }
 
     #[test]
