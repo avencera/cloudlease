@@ -15,7 +15,9 @@ use super::{
     decode_result_digest, failure_category_label, mutation_request_digest, parse_unit_state,
     unit_state_label,
 };
-use crate::store::{LeaseRow, LeaseStatus, NewUnitEvent, QueueStore, UnitEventKind, UnitRow};
+use crate::store::{
+    LeaseRow, LeaseStatus, NewUnitEvent, QueueStore, UnitEventKind, UnitLease, UnitRow,
+};
 
 impl<S: QueueStore + ?Sized> QueueService<'_, S> {
     /// Extends one active lease and replaces its latest monotonic progress
@@ -58,7 +60,8 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         }
 
         self.require_live_lease(&lease)?;
-        let unit = self.require_leased_unit(&lease)?;
+        let unit = self.require_unit_lease(&lease)?;
+        check_ownership(&unit, &lease)?;
         let (progress_completed, rate) = match request.progress {
             Some(progress) => {
                 if progress.completed_units() > MAX_SAFE_COUNT {
@@ -81,7 +84,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
             None => (lease.progress_completed, lease.rate_per_second),
         };
 
-        let expires_at = self.lease_expiry(&queue.request)?;
+        let expires_at = self.lease_expiry(&queue.policy)?;
         lease.expires_at = expires_at;
         lease.last_observed_at = self.now;
         lease.progress_completed = progress_completed;
@@ -144,7 +147,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
             return Err(ServiceError::QueueClosed);
         }
         let retained = retained_result(
-            queue.request.result_policy,
+            queue.policy.result_policy,
             request.result.as_ref(),
             &request.result_digest,
         )?;
@@ -229,9 +232,9 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         let mut unit = self.require_leased_unit(&lease)?;
 
         let retry = queue.state == QueueState::Active
-            && queue.request.retry_policy.retries(request.category)
-            && lease.attempt < u64::from(queue.request.retry_policy.max_attempts())
-            && queue.request.deadline_unix_seconds > self.now;
+            && queue.policy.retry_policy.retries(request.category)
+            && lease.attempt < u64::from(queue.policy.retry_policy.max_attempts())
+            && queue.policy.deadline_unix_seconds > self.now;
         let unit_state = if retry {
             WorkUnitState::Pending
         } else {
@@ -308,9 +311,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
     /// Returns the unit a lease still owns
     fn require_leased_unit(&self, lease: &LeaseRow) -> Result<UnitRow, ServiceError> {
         let unit = self.require_owned_unit(&lease.unit_id)?;
-        if unit.state != WorkUnitState::Leased || unit.active_lease_id != Some(lease.lease_id) {
-            return Err(ServiceError::LeaseExpired);
-        }
+        check_ownership(&UnitLease::from(&unit), lease)?;
         Ok(unit)
     }
 
@@ -334,6 +335,13 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
             },
         }))
     }
+}
+
+fn check_ownership(unit: &UnitLease, lease: &LeaseRow) -> Result<(), ServiceError> {
+    if unit.state != WorkUnitState::Leased || unit.active_lease_id != Some(lease.lease_id) {
+        return Err(ServiceError::LeaseExpired);
+    }
+    Ok(())
 }
 
 fn accepted_completion(

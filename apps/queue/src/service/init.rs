@@ -1,7 +1,7 @@
 //! Idempotent queue initialization
 
 use cloudlease_queue::{
-    BootstrapClaims, LaunchId, ManagedPoolId, ManagedReusePolicy, QueueRequest, QueueState,
+    BootstrapClaims, LaunchId, ManagedPoolId, ManagedReusePolicy, QueueRequest,
     WorkProtocolVersion, WorkUnitSpec, WorkUnitState, WorkerCredential, WorkerCredentialHash,
     WorkerId,
 };
@@ -9,8 +9,8 @@ use cloudlease_queue::{
 use super::{MAX_SAFE_COUNT, QueueService, ServiceError};
 use crate::store::{
     ManagedClaimsCloseReason, ManagedWorkerAdmissionRow, ManagedWorkerAdmissionState,
-    ManagedWorkerLeaseActivity, NewUnitEvent, QueueControlRow, QueueRow, QueueStore,
-    QueueWorkerSource, UnitEventKind, UnitRow,
+    ManagedWorkerLeaseActivity, NewUnitEvent, QueueStore, QueueWorkerSource, UnitEventKind,
+    UnitRow,
 };
 use crate::wire::{
     ManagedClaimsCloseReasonWire, ManagedPoolReconcileResponse, ManagedWorkerActivity,
@@ -102,20 +102,8 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
             ));
         }
 
-        self.store.put_queue(&QueueRow {
-            queue_id: request.queue_id.clone(),
-            request_digest,
-            request: request.clone(),
-            protocol: request.protocol.clone(),
-            controls: QueueControlRow {
-                max_active_leases: request.max_active_leases,
-                claim_mode: cloudlease_queue::QueueClaimMode::Open,
-            },
-            state: QueueState::Active,
-            worker_source: worker_source.clone(),
-            created_at: self.now,
-            updated_at: self.now,
-        })?;
+        self.store
+            .create_queue(request, request_digest, worker_source, self.now)?;
         for unit in units {
             self.store.put_unit(&UnitRow {
                 unit_id: unit.unit_id.clone(),

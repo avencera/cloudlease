@@ -2843,8 +2843,9 @@ fn write_human(stdout: &mut dyn Write, value: &Value) -> io::Result<()> {
             )?;
         }
         if let Some(workers) = object.get("workers").and_then(Value::as_array) {
+            let now = unix_seconds().ok();
             for worker in workers {
-                writeln!(stdout, "{}", human_worker(worker))?;
+                writeln!(stdout, "{}", human_worker(worker, now))?;
             }
         }
         if let Some(lines) = object.get("lines").and_then(Value::as_array) {
@@ -2941,7 +2942,7 @@ fn write_human(stdout: &mut dyn Write, value: &Value) -> io::Result<()> {
     writeln!(stdout, "{}", value)
 }
 
-fn human_worker(value: &Value) -> String {
+fn human_worker(value: &Value, now: Option<u64>) -> String {
     let mut line = format!(
         "worker {} state={}",
         value
@@ -2958,6 +2959,14 @@ fn human_worker(value: &Value) -> String {
     };
     if let Some(name) = telemetry.get("gpu_name").and_then(Value::as_str) {
         line.push_str(&format!(" gpu={name}"));
+    }
+    // idle claims refresh liveness without replacing the last GPU sample
+    let observed = telemetry
+        .get("observed_at_unix_seconds")
+        .and_then(Value::as_u64);
+    match now.zip(observed).and_then(|(now, at)| now.checked_sub(at)) {
+        Some(age) => line.push_str(&format!(" sample_age={age}s")),
+        None => line.push_str(" sample_age=unknown"),
     }
     if let Some(percent) = telemetry
         .get("gpu_utilization_percent")
@@ -3362,31 +3371,34 @@ mod tests {
     }
 
     #[test]
-    fn human_worker_row_shows_telemetry_columns() {
-        let row = human_worker(&json!({
-            "worker_id": "worker-1",
-            "state": "active",
-            "last_seen_unix_seconds": 1_755_000_061_i64,
-            "telemetry": {
-                "gpu_name": "RTX 4090",
-                "gpu_utilization_percent": 97,
-                "gpu_temperature_celsius": 71,
-                "gpu_memory_used_mib": 18_000,
-                "gpu_memory_total_mib": 24_564,
-                "provider_instance_id": "vast-42",
-                "observed_at_unix_seconds": 1_755_000_061_i64,
-            },
-        }));
+    fn human_worker_distinguishes_a_fresh_claim_from_an_old_gpu_sample() {
+        let row = human_worker(
+            &json!({
+                "worker_id": "worker-1",
+                "state": "active",
+                "last_seen_unix_seconds": 1_755_000_061_i64,
+                "telemetry": {
+                    "gpu_name": "RTX 4090",
+                    "gpu_utilization_percent": 97,
+                    "gpu_temperature_celsius": 71,
+                    "gpu_memory_used_mib": 18_000,
+                    "gpu_memory_total_mib": 24_564,
+                    "provider_instance_id": "vast-42",
+                    "observed_at_unix_seconds": 1_755_000_001_i64,
+                },
+            }),
+            Some(1_755_000_061),
+        );
 
         assert_eq!(
             row,
-            "worker worker-1 state=active last_seen=12:01:01 gpu=RTX 4090 util=97% temp=71C memory=18000/24564MiB instance=vast-42"
+            "worker worker-1 state=active last_seen=12:01:01 gpu=RTX 4090 sample_age=60s util=97% temp=71C memory=18000/24564MiB instance=vast-42"
         );
     }
 
     #[test]
     fn human_worker_row_without_telemetry_keeps_the_short_form() {
-        let row = human_worker(&json!({"worker_id": "worker-1", "state": "stale"}));
+        let row = human_worker(&json!({"worker_id": "worker-1", "state": "stale"}), None);
 
         assert_eq!(row, "worker worker-1 state=stale");
     }

@@ -5,7 +5,7 @@
 //! for the at-least-once Durable Object alarm and for the claim path, which
 //! reaps before it looks for eligible work.
 
-use cloudlease_queue::{QueueRequest, QueueState, WorkFailureCategory, WorkUnitState};
+use cloudlease_queue::{QueueState, WorkFailureCategory, WorkUnitState};
 
 use super::{
     MUTATION_RETENTION_SECONDS, QueueService, RETAINED_OBSERVABILITY_SECONDS, ServiceError,
@@ -23,10 +23,10 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
     pub fn reap_expired(&mut self) -> Result<u64, ServiceError> {
         let mut queue = self.require_queue()?;
         let reaped = self.reap_with_queue(&mut queue)?;
-        let retention = mutation_retention_seconds(&queue.request);
+        let retention = mutation_retention_seconds(&queue.policy);
         self.store
             .prune_renew_mutations(self.now.saturating_sub(retention))?;
-        if queue.request.required_capability.is_some() {
+        if queue.policy.required_capability.is_some() {
             self.store.prune_expired_worker_admissions(self.now)?;
         }
         self.purge_stale_observability(&queue)?;
@@ -50,7 +50,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
 
     /// Reaps using a queue row the caller continues to observe
     pub(super) fn reap_with_queue(&mut self, queue: &mut QueueRow) -> Result<u64, ServiceError> {
-        let deadline_elapsed = queue.request.deadline_unix_seconds <= self.now;
+        let deadline_elapsed = queue.policy.deadline_unix_seconds <= self.now;
         if deadline_elapsed {
             self.fail_pending_units_at_deadline()?;
         }
@@ -96,7 +96,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
             self.store.expired_active_leases(self.now)?
         };
         let cancelling = queue.state == QueueState::Cancelling;
-        let max_attempts = u64::from(queue.request.retry_policy.max_attempts());
+        let max_attempts = u64::from(queue.policy.retry_policy.max_attempts());
 
         let mut reaped = 0;
         for mut lease in due {
@@ -175,12 +175,12 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
             Some(
                 self.store
                     .earliest_active_lease_expiry()?
-                    .map_or(queue.request.deadline_unix_seconds, |expiry| {
-                        expiry.min(queue.request.deadline_unix_seconds)
+                    .map_or(queue.policy.deadline_unix_seconds, |expiry| {
+                        expiry.min(queue.policy.deadline_unix_seconds)
                     }),
             )
         };
-        let admission_target = if queue.request.required_capability.is_some() {
+        let admission_target = if queue.policy.required_capability.is_some() {
             self.store.earliest_worker_admission_expiry()?
         } else {
             None
@@ -211,7 +211,7 @@ fn observability_purge_at(queue: &QueueRow) -> i64 {
 /// lease may run far longer than the flat retention floor, so the window scales
 /// with the queue's lease duration. Two lease durations covers the renewal and
 /// the delivery that follows it.
-fn mutation_retention_seconds(request: &QueueRequest) -> i64 {
+fn mutation_retention_seconds(request: &crate::store::QueuePolicy) -> i64 {
     let leases = i64::from(request.lease_duration_seconds.get()).saturating_mul(2);
     MUTATION_RETENTION_SECONDS.max(leases)
 }

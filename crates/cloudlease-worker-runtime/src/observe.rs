@@ -49,6 +49,7 @@ pub(crate) struct LogSink {
 struct LogSinkInner {
     lines: VecDeque<WorkerLogChunk>,
     dropped: u64,
+    idle: bool,
 }
 
 impl LogSink {
@@ -58,9 +59,22 @@ impl LogSink {
             inner: Arc::new(Mutex::new(LogSinkInner {
                 lines: VecDeque::new(),
                 dropped: 0,
+                idle: false,
             })),
             next_sequence: Arc::new(AtomicU64::new(sequence_seed())),
         }
+    }
+
+    /// Records the start of each idle period once
+    pub(crate) fn enter_idle(&self) {
+        if !std::mem::replace(&mut self.lock().idle, true) {
+            self.push(WorkerLogStream::System, "idle: no work available");
+        }
+    }
+
+    /// Resumes telemetry when the next assignment arrives
+    pub(crate) fn leave_idle(&self) {
+        self.lock().idle = false;
     }
 
     /// Sanitizes and enqueues one text block, splitting it into single lines
@@ -131,6 +145,26 @@ pub(crate) struct ObservabilitySettings {
     pub log_flush_interval: Duration,
 }
 
+// the dashboard learns the provider instance id only from an accepted sample,
+// even when a worker's first claim is empty
+#[derive(Clone, Copy)]
+enum TelemetryPublication {
+    AwaitingFirstSample,
+    Published,
+}
+
+impl TelemetryPublication {
+    fn should_sample(self, sink: &LogSink) -> bool {
+        matches!(self, Self::AwaitingFirstSample) || !sink.lock().idle
+    }
+
+    fn acknowledged(&mut self, sent_sample: bool) {
+        if sent_sample {
+            *self = Self::Published;
+        }
+    }
+}
+
 /// Aborts the observability task when the runtime drops it
 pub(crate) struct ObservabilityGuard {
     handle: JoinHandle<()>,
@@ -175,11 +209,17 @@ async fn observability_loop(
     telemetry_tick.tick().await;
 
     let mut pending_logs: Vec<WorkerLogChunk> = Vec::new();
+    let mut publication = TelemetryPublication::AwaitingFirstSample;
     let mut consecutive_failures: u32 = 0;
     loop {
         let telemetry = tokio::select! {
             _ = log_tick.tick() => None,
-            _ = telemetry_tick.tick() => sample_gpu(GPU_SAMPLE_TIMEOUT).await,
+            _ = telemetry_tick.tick() => {
+                if !publication.should_sample(&sink) {
+                    continue;
+                }
+                sample_gpu(GPU_SAMPLE_TIMEOUT).await
+            }
         };
 
         // resend an unacknowledged batch before draining new lines, so a transient
@@ -191,6 +231,7 @@ async fn observability_loop(
             continue;
         }
 
+        let sent_sample = telemetry.is_some();
         let request = PublishWorkerObservationRequest {
             queue_id: queue_id.clone(),
             worker_id: worker_id.clone(),
@@ -200,6 +241,7 @@ async fn observability_loop(
         };
         let error = match client.publish_observation(&endpoint, request).await {
             Ok(_) => {
+                publication.acknowledged(sent_sample);
                 pending_logs.clear();
                 if consecutive_failures > 0 {
                     // the outage is only visible to an operator once it reaches
@@ -499,6 +541,40 @@ mod tests {
         assert_eq!(
             sanitize_line("\u{1b}[1mhello\u{1b}[0m\tworld\u{7}"),
             "hello world"
+        );
+    }
+
+    #[test]
+    fn initial_idle_keeps_sampling_until_the_first_accepted_gpu_report() {
+        let sink = LogSink::new();
+        let mut publication = super::TelemetryPublication::AwaitingFirstSample;
+        sink.enter_idle();
+        assert!(publication.should_sample(&sink));
+        publication.acknowledged(false);
+        assert!(
+            publication.should_sample(&sink),
+            "a log-only push has no instance id"
+        );
+        publication.acknowledged(true);
+        assert!(!publication.should_sample(&sink));
+        sink.leave_idle();
+        assert!(publication.should_sample(&sink));
+    }
+
+    #[test]
+    fn a_new_assignment_rearms_idle_logging_and_telemetry() {
+        let sink = LogSink::new();
+        sink.enter_idle();
+        sink.enter_idle();
+        assert!(sink.lock().idle);
+        sink.leave_idle();
+        assert!(!sink.lock().idle);
+        sink.enter_idle();
+        let logs = sink.drain(10);
+        assert_eq!(logs.len(), 2);
+        assert!(
+            logs.iter()
+                .all(|line| line.text == "idle: no work available")
         );
     }
 

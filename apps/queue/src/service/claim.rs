@@ -34,7 +34,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         }
         if queue.state != QueueState::Active
             || queue.controls.claim_mode == QueueClaimMode::Paused
-            || queue.request.deadline_unix_seconds <= self.now
+            || queue.policy.deadline_unix_seconds <= self.now
             || self.store.active_lease_count()? >= u64::from(queue.controls.max_active_leases.get())
         {
             return Ok(empty_claim(mutation_id));
@@ -43,6 +43,8 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
             return Ok(empty_claim(mutation_id));
         };
 
+        // read the definition before committing any changes to the unit
+        let request = self.store.queue_request(&queue)?;
         let lease = LeaseRow {
             lease_id: cloudlease_queue::LeaseId::new()?,
             unit_id: unit.unit_id.clone(),
@@ -50,7 +52,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
             claim_mutation_id: mutation_id.clone(),
             issued_at: self.now,
             last_observed_at: self.now,
-            expires_at: self.lease_expiry(&queue.request)?,
+            expires_at: self.lease_expiry(&queue.policy)?,
             attempt: unit
                 .attempt_count
                 .checked_add(1)
@@ -85,7 +87,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
 
         Ok(WorkResult::Claimed(ClaimOutcome {
             mutation_id: mutation_id.clone(),
-            assignment: Some(self.assignment(&queue.queue_id, &queue.request, &unit, &lease)?),
+            assignment: Some(self.assignment(&queue.queue_id, &request, &unit, &lease)?),
         }))
     }
 
@@ -102,7 +104,12 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         let unit = self.require_owned_unit(&lease.unit_id)?;
         Ok(WorkResult::Claimed(ClaimOutcome {
             mutation_id: mutation_id.clone(),
-            assignment: Some(self.assignment(&queue.queue_id, &queue.request, &unit, lease)?),
+            assignment: Some(self.assignment(
+                &queue.queue_id,
+                &self.store.queue_request(queue)?,
+                &unit,
+                lease,
+            )?),
         }))
     }
 }

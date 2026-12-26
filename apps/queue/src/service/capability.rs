@@ -22,9 +22,9 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         if request.queue_id != queue.queue_id {
             return Err(ServiceError::QueueNotFound);
         }
-        if request.version != queue.protocol.version {
+        if request.version != queue.policy.protocol.version {
             return Err(ServiceError::ProtocolVersionMismatch {
-                expected: queue.protocol.version,
+                expected: queue.policy.protocol.version,
                 actual: request.version,
             });
         }
@@ -54,7 +54,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         credential_hash: WorkerCredentialHash,
     ) -> Result<(), ServiceError> {
         let queue = self.require_queue()?;
-        if queue.request.required_capability.is_none() {
+        if queue.policy.required_capability.is_none() {
             return Ok(());
         }
         let Some(worker_id) = action_worker_id(action) else {
@@ -74,7 +74,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
         credential_hash: WorkerCredentialHash,
     ) -> Result<(), ServiceError> {
         let queue = self.require_queue()?;
-        if queue.request.required_capability.is_none()
+        if queue.policy.required_capability.is_none()
             || !self.live_admission(&queue, worker_id, credential_hash)?
         {
             return Ok(());
@@ -97,7 +97,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
             return Ok(false);
         };
         let required_digest = queue
-            .request
+            .policy
             .required_capability
             .as_ref()
             .map(|required| &required.capability_digest);
@@ -111,7 +111,7 @@ impl<S: QueueStore + ?Sized> QueueService<'_, S> {
     }
 
     fn admission_expiry(&self, queue: &QueueRow) -> i64 {
-        let lease_seconds = i64::from(queue.request.lease_duration_seconds.get());
+        let lease_seconds = i64::from(queue.policy.lease_duration_seconds.get());
         let ttl = lease_seconds
             .saturating_mul(2)
             .max(MIN_ADMISSION_TTL_SECONDS);
@@ -124,25 +124,25 @@ fn accept_capabilities(
     request: &WorkHandshakeRequest,
 ) -> Result<AcceptedCapability, ServiceError> {
     let digest = capability_digest(&request.capabilities);
-    let identity = match &queue.request.required_capability {
+    let identity = match &queue.policy.required_capability {
         Some(required) => {
             required.verify(&digest, &request.capabilities)?;
             required.identity.clone()
         }
         None => request
             .capabilities
-            .negotiate_version(queue.protocol.version)?,
+            .negotiate_version(queue.policy.protocol.version)?,
     };
-    let retained_result_bytes = match queue.request.result_policy {
+    let retained_result_bytes = match queue.policy.result_policy {
         ResultPolicy::RetainJson { max_bytes } => max_bytes.get(),
         ResultPolicy::DigestOnly => 0,
     };
     request
         .capabilities
-        .accepts_sizes(queue.request.max_payload_bytes.get(), retained_result_bytes)?;
+        .accepts_sizes(queue.policy.max_payload_bytes.get(), retained_result_bytes)?;
     Ok(AcceptedCapability::new(
         identity,
         digest,
-        queue.request.required_capability.is_some(),
+        queue.policy.required_capability.is_some(),
     ))
 }
