@@ -266,7 +266,7 @@ own `scope` (the token's role) is `auth_scope`.
 | `cloudlease queue pause`, `resume`, `cancel --yes <queue>` | stops or resumes new claims, or cancels pending work |
 | `cloudlease queue pools status <pool>`, `queue pools cancel <pool> --yes` | shows (operator or admin token) or drains (operator token) a Vast.ai or Modal managed pool |
 | `cloudlease queue profiles list [--after <profile>]`, `queue profiles show <profile>` | shows the immutable worker profiles managed pools launch from (operator or admin token) |
-| `cloudlease worker list <queue>`, `worker logs <worker> --queue <queue> [--follow]` | shows workers and their retained log tail |
+| `cloudlease worker list <queue>`, `worker logs <worker> --queue <queue> [--follow]` | shows workers, the age of each GPU sample, and retained logs |
 | `cloudlease unit inspect <unit> [--queue <queue>]` | shows a unit and its events |
 | `cloudlease cleanup --plan <toml>` | waits for a queue, stops its exact provider instances and keeps its results |
 
