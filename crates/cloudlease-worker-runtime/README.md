@@ -113,8 +113,10 @@ is not an error: the sample is dropped and the log push continues.
 The runtime writes its own lifecycle lines to the sink as the `system` stream:
 worker registered, unit claimed with its attempt, unit completed or failed,
 entry into idle, terminal exits, and recovery from a push outage. While idle,
-the worker pauses GPU sampling but still flushes pending logs. The next
-assignment resumes sampling and starts a new work period. The `stdout` and
+the worker still flushes pending logs. It pauses GPU sampling only after the
+first successful GPU report, so the dashboard can show the instance ID even
+if the first claim is empty. The next assignment resumes sampling.
+The `stdout` and
 `stderr` streams belong to workers that capture application output through the
 protocol directly; this crate does not capture a handler's process output.
 
